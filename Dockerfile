@@ -1,10 +1,15 @@
-FROM node:24-bookworm-slim
+ARG NODE_IMAGE=node:24-bookworm-slim
+FROM ${NODE_IMAGE}
 
 # yt-dlp and ffmpeg are installed in the image, not in the application.
-RUN apt-get update \
+ARG DEBIAN_MIRROR=http://mirrors.aliyun.com
+RUN sed -i "s|http://deb.debian.org/|${DEBIAN_MIRROR}/|g" /etc/apt/sources.list.d/debian.sources \
+  && apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates ffmpeg python3 python3-pip \
-  && python3 -m pip install --no-cache-dir --break-system-packages --upgrade 'yt-dlp[default]' \
   && rm -rf /var/lib/apt/lists/*
+
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+RUN python3 -m pip install --index-url "$PIP_INDEX_URL" --no-cache-dir --break-system-packages --upgrade 'yt-dlp[default]'
 
 WORKDIR /app
 
