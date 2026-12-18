@@ -1,0 +1,1165 @@
+/**
+ * Standalone YouTube library server.
+ *
+ * The process owns one HTTP port and the `/data` directory:
+ *
+ * - static web UI in `public/`
+ * - `GET    /api/health`
+ * - `GET    /api/videos`
+ * - `POST   /api/download`
+ * - `GET    /api/jobs`
+ * - `POST   /api/jobs/:id/dismiss`
+ * - `POST   /api/delete`
+ * - `GET    /api/videos/:id/thumbnail`
+ * - `GET    /api/videos/:id/stream` (HTTP Range supported)
+ *
+ * yt-dlp and ffmpeg are installed in the container image instead of being
+ * downloaded at runtime. The server has no npm dependencies; Node's built-in
+ * HTTP, stream, and process APIs are sufficient.
+ */
+
+import { spawn, spawnSync } from 'node:child_process'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import {
+  createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
+  rmSync, statSync, writeFileSync,
+} from 'node:fs'
+import { createServer } from 'node:http'
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const PUBLIC_DIR = path.join(HERE, 'public')
+const API_PREFIX = '/api/'
+const DEFAULT_YTDLP_ARGS = ['--js-runtimes', 'node']
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
+const YOUTUBE_HOSTS = new Set(['youtube.com', 'youtu.be', 'www.youtu.be', 'youtube-nocookie.com'])
+const CSP = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data:",
+  "media-src 'self'",
+  "connect-src 'self'",
+  "base-uri 'none'",
+  "form-action 'self'",
+  "frame-ancestors 'none'",
+].join('; ')
+const MIME_BY_EXTENSION = new Map([
+  ['.mp4', 'video/mp4'],
+  ['.m4v', 'video/mp4'],
+  ['.webm', 'video/webm'],
+  ['.mkv', 'video/x-matroska'],
+  ['.mov', 'video/quicktime'],
+  ['.3gp', 'video/3gpp'],
+  ['.jpg', 'image/jpeg'],
+  ['.jpeg', 'image/jpeg'],
+  ['.png', 'image/png'],
+  ['.webp', 'image/webp'],
+  ['.gif', 'image/gif'],
+  ['.svg', 'image/svg+xml'],
+  ['.html', 'text/html; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.js', 'text/javascript; charset=utf-8'],
+  ['.mjs', 'text/javascript; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.ico', 'image/x-icon'],
+  ['.txt', 'text/plain; charset=utf-8'],
+])
+const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif'])
+
+class AppError extends Error {
+  constructor(code, detail = null, status = 400) {
+    super(detail ? `${code}: ${detail}` : code)
+    this.name = 'AppError'
+    this.code = code
+    this.detail = detail
+    this.status = status
+  }
+}
+
+function isYouTubeHost(hostname) {
+  return YOUTUBE_HOSTS.has(hostname)
+    || hostname.endsWith('.youtube.com')
+    || hostname.endsWith('.youtube-nocookie.com')
+}
+
+/**
+ * Extract a YouTube video id from a watch, share, Shorts, live, or embed URL.
+ * Links without a scheme are accepted when they start with a YouTube host.
+ * @param {unknown} input - user supplied URL.
+ * @returns {string} the 11-character video id.
+ */
+export function parseYouTubeVideoId(input) {
+  if (typeof input !== 'string') throw new AppError('invalid_url')
+  let text = input.trim().replace(/^<+|>+$/g, '')
+  if (text.length === 0) throw new AppError('invalid_url')
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
+    if (/^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(text)) {
+      text = `https://${text}`
+    }
+  }
+  let url
+  try {
+    url = new URL(text)
+  } catch {
+    throw new AppError('invalid_url')
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new AppError('invalid_url')
+  const host = url.hostname.toLowerCase()
+  if (!isYouTubeHost(host)) throw new AppError('invalid_url')
+  const parts = url.pathname.split('/').filter(Boolean)
+  let id = null
+  if (host === 'youtu.be' || host === 'www.youtu.be') {
+    id = parts[0] ?? null
+  } else if (parts[0] === 'watch') {
+    id = url.searchParams.get('v')
+  } else if (parts[0] === 'shorts' || parts[0] === 'embed' || parts[0] === 'live' || parts[0] === 'v') {
+    id = parts[1] ?? null
+  }
+  if (typeof id !== 'string' || !VIDEO_ID.test(id)) throw new AppError('invalid_url')
+  return id
+}
+
+function canonicalVideoUrl(id) {
+  return `https://www.youtube.com/watch?v=${id}`
+}
+
+function clampNumber(value, fallback, minimum, maximum) {
+  const number = Number(value)
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(maximum, Math.max(minimum, Math.trunc(number)))
+}
+
+function resolveExecutable(value) {
+  if (typeof value !== 'string' || value.trim() === '') return ''
+  const trimmed = value.trim()
+  return trimmed.includes('/') || trimmed.includes('\\') ? path.resolve(trimmed) : trimmed
+}
+
+function normalizeArgs(override, environmentValue) {
+  if (Array.isArray(override)) return override.filter(argument => typeof argument === 'string')
+  if (typeof environmentValue === 'string' && environmentValue.trim() !== '') {
+    try {
+      const parsed = JSON.parse(environmentValue)
+      if (Array.isArray(parsed)) return parsed.filter(argument => typeof argument === 'string')
+    } catch {
+      // An invalid optional value should not prevent the service from starting.
+    }
+  }
+  return []
+}
+
+function resolveOptions(overrides = {}) {
+  const env = process.env
+  const rawPort = overrides.port ?? env.PORT ?? 3000
+  const port = Number.isInteger(Number(rawPort)) && Number(rawPort) >= 0 && Number(rawPort) <= 65535
+    ? Number(rawPort)
+    : 3000
+  return {
+    dataDir: path.resolve(overrides.dataDir ?? env.DATA_DIR ?? './data'),
+    host: overrides.host ?? env.HOST ?? '0.0.0.0',
+    port,
+    ytDlpPath: resolveExecutable(overrides.ytDlpPath ?? env.YTDLP_PATH ?? 'yt-dlp') || 'yt-dlp',
+    ffmpegPath: resolveExecutable(overrides.ffmpegPath ?? env.FFMPEG_PATH ?? 'ffmpeg') || 'ffmpeg',
+    ytDlpArgs: normalizeArgs(overrides.ytDlpArgs, env.YTDLP_ARGS),
+    maxConcurrent: clampNumber(overrides.maxConcurrent ?? env.MAX_CONCURRENT, 2, 1, 4),
+    metadataTimeoutMs: clampNumber(overrides.metadataTimeoutMs ?? env.METADATA_TIMEOUT_MS, 60_000, 1_000, 600_000),
+    basicAuthUser: overrides.basicAuthUser ?? env.BASIC_AUTH_USER ?? 'admin',
+    basicAuthPassword: overrides.basicAuthPassword ?? env.BASIC_AUTH_PASSWORD ?? '',
+    logger: overrides.logger ?? console,
+  }
+}
+
+function cleanText(value, maxLength) {
+  if (typeof value !== 'string') return ''
+  return value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLength)
+}
+
+function cleanDetail(value) {
+  const text = String(value ?? '').replace(/\u001b\[[0-9;]*m/g, '').trim()
+  if (text.length === 0) return null
+  const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0)
+  return lines.slice(-6).join('\n').slice(-1500)
+}
+
+function toErrorPayload(error) {
+  if (error instanceof AppError) return { code: error.code, detail: error.detail ?? null }
+  return {
+    code: 'internal_error',
+    detail: cleanDetail(error instanceof Error ? error.message : String(error)),
+  }
+}
+
+function resolveInside(root, relative) {
+  const base = path.resolve(root)
+  const absolute = path.resolve(base, relative)
+  if (absolute !== base && !absolute.startsWith(base + path.sep)) {
+    throw new AppError('internal_error', 'resolved path leaves the data directory', 500)
+  }
+  return absolute
+}
+
+function executableWorks(command, args) {
+  if (!command) return false
+  try {
+    const result = spawnSync(command, args, { stdio: 'ignore', timeout: 15_000, windowsHide: true })
+    return result.status === 0
+  } catch {
+    return false
+  }
+}
+
+function sendJson(res, status, body, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded) return
+  const data = JSON.stringify(body)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(data),
+    'cache-control': 'no-store',
+    'x-content-type-options': 'nosniff',
+    ...extraHeaders,
+  })
+  res.end(data)
+}
+
+function safeEqual(left, right) {
+  const leftHash = createHash('sha256').update(left).digest()
+  const rightHash = createHash('sha256').update(right).digest()
+  return timingSafeEqual(leftHash, rightHash)
+}
+
+/**
+ * Create the HTTP handler and its owned download/file resources.
+ * @param {object} [overrides] - configuration overrides (used by tests and deployment).
+ */
+export function createApp(overrides = {}) {
+  const options = resolveOptions(overrides)
+  const logger = options.logger
+  const activeChildren = new Set()
+  const jobs = new Map()
+  const queue = []
+  let activeCount = 0
+  let jobSequence = 0
+  let disposed = false
+  let dirsCache = null
+  let ytDlpCache = null
+  let ffmpegChecked = false
+  let ffmpegCache = null
+
+  function logWarning(message) {
+    logger.warn?.(`[youtube-library] ${message}`)
+  }
+
+  function dirsOf() {
+    if (dirsCache) return dirsCache
+    const root = options.dataDir
+    const dirs = {
+      root,
+      videos: path.join(root, 'videos'),
+      thumbnails: path.join(root, 'thumbnails'),
+      tmp: path.join(root, 'tmp'),
+    }
+    for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
+    dirsCache = dirs
+    return dirs
+  }
+
+  // Anything left in tmp belongs to a previous process and can be discarded.
+  const initialDirs = dirsOf()
+  try {
+    for (const entry of readdirSync(initialDirs.tmp)) {
+      rmSync(path.join(initialDirs.tmp, entry), { recursive: true, force: true })
+    }
+  } catch (error) {
+    logWarning(`could not clear the temporary directory: ${error instanceof Error ? error.message : String(error)}`)
+  }
+
+  function libraryPath() {
+    return path.join(dirsOf().root, 'library.json')
+  }
+
+  function readLibrary() {
+    const file = libraryPath()
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return []
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new AppError('library_corrupt', null, 500)
+    }
+    const list = Array.isArray(parsed) ? parsed : parsed && parsed.videos
+    if (!Array.isArray(list)) throw new AppError('library_corrupt', null, 500)
+    return list.filter(record => record && typeof record === 'object'
+      && typeof record.id === 'string'
+      && typeof record.title === 'string'
+      && typeof record.filename === 'string'
+      && typeof record.createdAt === 'string')
+  }
+
+  function writeLibrary(videos) {
+    const file = libraryPath()
+    const temporary = `${file}.${process.pid}.tmp`
+    writeFileSync(temporary, JSON.stringify({ version: 1, videos }, null, 2), 'utf8')
+    renameSync(temporary, file)
+  }
+
+  function publicVideo(record) {
+    return {
+      id: record.id,
+      title: record.title,
+      channel: typeof record.channel === 'string' && record.channel.length > 0 ? record.channel : null,
+      duration: typeof record.duration === 'number' ? record.duration : null,
+      size: typeof record.size === 'number' ? record.size : null,
+      mime: typeof record.mime === 'string' ? record.mime : null,
+      url: typeof record.url === 'string' ? record.url : canonicalVideoUrl(record.id),
+      createdAt: record.createdAt,
+      hasThumbnail: typeof record.thumbnail === 'string' && record.thumbnail.length > 0,
+    }
+  }
+
+  function listVideos() {
+    return readLibrary()
+      .map(publicVideo)
+      .sort((left, right) => {
+        const leftTime = Date.parse(left.createdAt)
+        const rightTime = Date.parse(right.createdAt)
+        return (Number.isFinite(rightTime) ? rightTime : 0) - (Number.isFinite(leftTime) ? leftTime : 0)
+      })
+  }
+
+  function removeRecordFiles(dirs, record) {
+    for (const relative of [record.filename, record.thumbnail]) {
+      if (typeof relative !== 'string' || relative.length === 0) continue
+      try {
+        rmSync(resolveInside(dirs.root, relative), { force: true })
+      } catch (error) {
+        logWarning(`could not remove ${relative}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+
+  function deleteVideos(ids) {
+    const wanted = new Set(ids)
+    const videos = readLibrary()
+    const dirs = dirsOf()
+    const kept = []
+    let deleted = 0
+    for (const record of videos) {
+      if (wanted.has(record.id)) {
+        removeRecordFiles(dirs, record)
+        deleted += 1
+      } else {
+        kept.push(record)
+      }
+    }
+    if (deleted > 0) writeLibrary(kept)
+    return deleted
+  }
+
+  function publicJob(job) {
+    return {
+      id: job.id,
+      videoId: job.videoId,
+      url: job.url,
+      status: job.status,
+      phase: job.phase,
+      progress: job.progress,
+      title: job.title,
+      error: job.error,
+      createdAt: job.createdAt,
+      updatedAt: job.updatedAt,
+    }
+  }
+
+  function updateJob(job, patch) {
+    Object.assign(job, patch)
+    job.updatedAt = new Date().toISOString()
+  }
+
+  function pruneJobs() {
+    const now = Date.now()
+    for (const [id, job] of jobs) {
+      const age = now - Date.parse(job.updatedAt)
+      if (job.status === 'done' && age > 30_000) jobs.delete(id)
+      if (job.status === 'error' && age > 30 * 60_000) jobs.delete(id)
+    }
+  }
+
+  function failJob(job, error) {
+    const payload = toErrorPayload(error)
+    updateJob(job, { status: 'error', phase: 'error', error: payload })
+    logWarning(`download ${job.videoId} failed: ${payload.code}${payload.detail ? ` (${payload.detail})` : ''}`)
+  }
+
+  function resolveYtDlp() {
+    if (ytDlpCache) return ytDlpCache
+    const candidates = [options.ytDlpPath]
+    if (options.ytDlpPath !== 'yt-dlp') candidates.push('yt-dlp')
+    for (const candidate of candidates) {
+      if (candidate && executableWorks(candidate, ['--version'])) {
+        ytDlpCache = candidate
+        return ytDlpCache
+      }
+    }
+    throw new AppError('ytdlp_not_found', options.ytDlpPath)
+  }
+
+  function findFfmpeg() {
+    if (ffmpegChecked) return ffmpegCache
+    ffmpegChecked = true
+    const candidates = [options.ffmpegPath]
+    if (options.ffmpegPath !== 'ffmpeg') candidates.push('ffmpeg')
+    for (const candidate of candidates) {
+      if (candidate && executableWorks(candidate, ['-version'])) {
+        ffmpegCache = candidate
+        return ffmpegCache
+      }
+    }
+    logWarning('ffmpeg was not found; downloads will use pre-merged formats, usually up to 720p')
+    return null
+  }
+
+  function runProcess(command, args, processOptions = {}) {
+    const {
+      maxBuffer = 256 * 1024,
+      errorCode = 'download_failed',
+      onStdout,
+      onStderr,
+      timeoutMs = 0,
+    } = processOptions
+    return new Promise((resolve, reject) => {
+      let child
+      try {
+        child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
+      } catch (error) {
+        reject(new AppError('spawn_failed', cleanDetail(error instanceof Error ? error.message : String(error))))
+        return
+      }
+      activeChildren.add(child)
+      let stdout = ''
+      let stderr = ''
+      let settled = false
+      let timeoutHandle = null
+      const clearTimer = () => {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle)
+          timeoutHandle = null
+        }
+      }
+      if (timeoutMs > 0) {
+        timeoutHandle = setTimeout(() => {
+          timeoutHandle = null
+          try { child.kill('SIGKILL') } catch { /* already gone */ }
+          if (settled) return
+          settled = true
+          activeChildren.delete(child)
+          reject(new AppError(errorCode, `yt-dlp timed out after ${String(Math.round(timeoutMs / 1000))} seconds`))
+        }, timeoutMs)
+      }
+      const capture = (previous, chunk) => {
+        const next = previous + chunk
+        return next.length > maxBuffer ? next.slice(-maxBuffer) : next
+      }
+      child.stdout.setEncoding('utf8')
+      child.stderr.setEncoding('utf8')
+      child.stdout.on('data', chunk => {
+        stdout = capture(stdout, chunk)
+        try { onStdout?.(chunk) } catch { /* progress parsing must never break a download */ }
+      })
+      child.stderr.on('data', chunk => {
+        stderr = capture(stderr, chunk)
+        try { onStderr?.(chunk) } catch { /* progress parsing must never break a download */ }
+      })
+      child.on('error', error => {
+        if (settled) return
+        settled = true
+        clearTimer()
+        activeChildren.delete(child)
+        reject(new AppError('spawn_failed', cleanDetail(error.message)))
+      })
+      child.on('close', code => {
+        if (settled) return
+        settled = true
+        clearTimer()
+        activeChildren.delete(child)
+        if (code === 0) {
+          resolve({ stdout, stderr })
+          return
+        }
+        reject(new AppError(errorCode, cleanDetail(stderr || stdout) || `yt-dlp exited with code ${String(code)}`))
+      })
+    })
+  }
+
+  async function fetchVideoInfo(ytDlp, url) {
+    const args = [
+      ...DEFAULT_YTDLP_ARGS,
+      ...options.ytDlpArgs,
+      '--dump-single-json',
+      '--skip-download',
+      '--no-playlist',
+      '--no-warnings',
+      '--no-colors',
+      '--socket-timeout',
+      '20',
+      '--extractor-retries',
+      '2',
+      url,
+    ]
+    const { stdout } = await runProcess(ytDlp, args, {
+      maxBuffer: 16 * 1024 * 1024,
+      errorCode: 'metadata_failed',
+      timeoutMs: options.metadataTimeoutMs,
+    })
+    const start = stdout.indexOf('{')
+    const end = stdout.lastIndexOf('}')
+    if (start < 0 || end <= start) throw new AppError('metadata_failed', 'yt-dlp returned no video information')
+    let info
+    try {
+      info = JSON.parse(stdout.slice(start, end + 1))
+    } catch {
+      throw new AppError('metadata_failed', 'yt-dlp returned unreadable video information')
+    }
+    if (!info || typeof info !== 'object') throw new AppError('metadata_failed')
+    return info
+  }
+
+  function chooseFormat(info, hasFfmpeg) {
+    const formats = Array.isArray(info.formats) ? info.formats : []
+    const hasMuxed = formats.some(format => format
+      && typeof format.vcodec === 'string' && format.vcodec !== 'none'
+      && typeof format.acodec === 'string' && format.acodec !== 'none')
+    if (hasFfmpeg) return 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+    if (hasMuxed || formats.length === 0) {
+      return 'b[ext=mp4][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]'
+    }
+    throw new AppError('no_compatible_format')
+  }
+
+  function progressFromLine(line) {
+    const match = /(\d{1,3}(?:\.\d+)?)%/.exec(line)
+    if (!match) return null
+    const value = Number(match[1])
+    return Number.isFinite(value) ? Math.max(0, Math.min(99, value)) : null
+  }
+
+  async function downloadMedia(ytDlp, job, selector, tmpDir) {
+    let pending = ''
+    const consume = chunk => {
+      pending += chunk
+      const lines = pending.split(/\r?\n/)
+      pending = lines.pop() ?? ''
+      for (const line of lines) {
+        const progress = progressFromLine(line)
+        if (progress !== null && progress > job.progress) updateJob(job, { progress })
+      }
+    }
+    const args = [
+      ...DEFAULT_YTDLP_ARGS,
+      ...options.ytDlpArgs,
+      '--no-playlist',
+      '--newline',
+      '--no-warnings',
+      '--no-colors',
+      '--retries',
+      '3',
+      '--fragment-retries',
+      '3',
+      '--socket-timeout',
+      '20',
+      '-f',
+      selector,
+      '--merge-output-format',
+      'mp4',
+      '--restrict-filenames',
+      '--no-mtime',
+      '--progress',
+      '--write-thumbnail',
+      '-o',
+      path.join(tmpDir, 'video.%(ext)s'),
+      job.url,
+    ]
+    await runProcess(ytDlp, args, {
+      maxBuffer: 2 * 1024 * 1024,
+      errorCode: 'download_failed',
+      onStdout: consume,
+      onStderr: consume,
+    })
+  }
+
+  function findDownloadedFile(tmpDir) {
+    const candidates = readdirSync(tmpDir, { withFileTypes: true })
+      .filter(entry => entry.isFile()
+        && entry.name.startsWith('video.')
+        && !IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+        && !entry.name.endsWith('.part')
+        && !entry.name.endsWith('.ytdl'))
+      .map(entry => {
+        const file = path.join(tmpDir, entry.name)
+        return { file, size: statSync(file).size }
+      })
+      .filter(entry => entry.size > 0)
+      .sort((left, right) => right.size - left.size)
+    if (candidates.length === 0) throw new AppError('download_failed', 'yt-dlp finished without a video file')
+    return candidates[0].file
+  }
+
+  function findDownloadedThumbnail(tmpDir) {
+    const candidates = readdirSync(tmpDir, { withFileTypes: true })
+      .filter(entry => entry.isFile()
+        && entry.name.startsWith('video.')
+        && IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase()))
+      .map(entry => {
+        const file = path.join(tmpDir, entry.name)
+        return { file, size: statSync(file).size }
+      })
+      .sort((left, right) => right.size - left.size)
+    return candidates[0]?.file ?? null
+  }
+
+  async function saveThumbnail(videoId, dirs, tmpDir) {
+    const localThumbnail = findDownloadedThumbnail(tmpDir)
+    if (localThumbnail) {
+      try {
+        const extension = path.extname(localThumbnail).toLowerCase()
+        const filename = `${videoId}${extension}`
+        renameSync(localThumbnail, path.join(dirs.thumbnails, filename))
+        return `thumbnails/${filename}`
+      } catch (error) {
+        logWarning(`could not save the yt-dlp thumbnail: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+    for (const thumbnailName of ['maxresdefault.jpg', 'hqdefault.jpg']) {
+      const url = `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/${thumbnailName}`
+      try {
+        const response = await fetch(url, {
+          signal: AbortSignal.timeout(10_000),
+          headers: { 'user-agent': 'Mozilla/5.0 (compatible; youtube-library/1.0)' },
+        })
+        if (!response.ok) continue
+        const type = response.headers.get('content-type') ?? ''
+        if (!type.toLowerCase().startsWith('image/')) continue
+        const bytes = Buffer.from(await response.arrayBuffer())
+        if (bytes.length < 100 || bytes.length > 5 * 1024 * 1024) continue
+        if (bytes[0] !== 0xff || bytes[1] !== 0xd8) continue
+        const filename = `${videoId}.jpg`
+        writeFileSync(path.join(dirs.thumbnails, filename), bytes)
+        return `thumbnails/${filename}`
+      } catch {
+        // A missing cover never fails a download; the UI shows a local placeholder.
+      }
+    }
+    return null
+  }
+
+  async function runJob(job) {
+    updateJob(job, { status: 'running', phase: 'metadata', progress: 0, error: null })
+    const dirs = dirsOf()
+    const tmpDir = path.join(dirs.tmp, job.id)
+    let targetAbs = null
+    let thumbnailAbs = null
+    let saved = false
+    try {
+      rmSync(tmpDir, { recursive: true, force: true })
+      mkdirSync(tmpDir, { recursive: true })
+      const ytDlp = resolveYtDlp()
+      const info = await fetchVideoInfo(ytDlp, job.url)
+      const title = cleanText(info.title, 300) || `YouTube ${job.videoId}`
+      const channel = cleanText(info.channel || info.uploader, 200) || null
+      const duration = typeof info.duration === 'number' && Number.isFinite(info.duration)
+        ? Math.max(0, Math.round(info.duration))
+        : null
+      updateJob(job, { title })
+      const ffmpeg = findFfmpeg()
+      const selector = chooseFormat(info, ffmpeg !== null)
+      updateJob(job, { phase: 'downloading', progress: 0 })
+      await downloadMedia(ytDlp, job, selector, tmpDir)
+      updateJob(job, { phase: 'finalize', progress: 100 })
+      const file = findDownloadedFile(tmpDir)
+      let extension = path.extname(file).slice(1).toLowerCase()
+      if (!/^[a-z0-9]{1,5}$/.test(extension)) extension = 'mp4'
+      const relative = `videos/${job.videoId}.${extension}`
+      targetAbs = resolveInside(dirs.root, relative)
+      rmSync(targetAbs, { force: true })
+      renameSync(file, targetAbs)
+      const thumbnail = await saveThumbnail(job.videoId, dirs, tmpDir)
+      if (thumbnail) thumbnailAbs = resolveInside(dirs.root, thumbnail)
+      const record = {
+        id: job.videoId,
+        title,
+        channel,
+        duration,
+        size: statSync(targetAbs).size,
+        mime: MIME_BY_EXTENSION.get(`.${extension}`) || 'application/octet-stream',
+        url: job.url,
+        filename: relative,
+        thumbnail,
+        createdAt: new Date().toISOString(),
+      }
+      const videos = readLibrary().filter(video => video.id !== job.videoId)
+      videos.push(record)
+      writeLibrary(videos)
+      saved = true
+      updateJob(job, { status: 'done', phase: 'done', progress: 100, error: null })
+    } catch (error) {
+      if (targetAbs && !saved) {
+        try { rmSync(targetAbs, { force: true }) } catch { /* best effort */ }
+        if (thumbnailAbs) {
+          try { rmSync(thumbnailAbs, { force: true }) } catch { /* best effort */ }
+        }
+      }
+      failJob(job, error)
+    } finally {
+      try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* best effort */ }
+    }
+  }
+
+  function pump() {
+    while (!disposed && activeCount < options.maxConcurrent && queue.length > 0) {
+      const id = queue.shift()
+      const job = jobs.get(id)
+      if (!job) continue
+      activeCount += 1
+      void runJob(job).finally(() => {
+        activeCount -= 1
+        pump()
+      })
+    }
+  }
+
+  function startDownload(rawUrl) {
+    if (disposed) throw new AppError('internal_error', 'the server is shutting down', 500)
+    const videoId = parseYouTubeVideoId(rawUrl)
+    const existing = readLibrary().find(record => record.id === videoId)
+    if (existing) return { existing: publicVideo(existing) }
+    for (const job of jobs.values()) {
+      if (job.videoId === videoId && (job.status === 'queued' || job.status === 'running')) {
+        return { job: publicJob(job) }
+      }
+    }
+    const now = new Date().toISOString()
+    jobSequence += 1
+    const job = {
+      id: `job-${Date.now().toString(36)}-${jobSequence.toString(36)}`,
+      videoId,
+      url: canonicalVideoUrl(videoId),
+      status: 'queued',
+      phase: 'queued',
+      progress: 0,
+      title: null,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    }
+    jobs.set(job.id, job)
+    queue.push(job.id)
+    pump()
+    return { job: publicJob(job) }
+  }
+
+  async function readJsonBody(req) {
+    const chunks = []
+    let total = 0
+    for await (const chunk of req) {
+      const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
+      total += bytes.length
+      if (total > 64 * 1024) throw new AppError('body_too_large', null, 413)
+      chunks.push(bytes)
+    }
+    const raw = Buffer.concat(chunks).toString('utf8')
+    if (raw.length === 0) return {}
+    try {
+      return JSON.parse(raw)
+    } catch {
+      throw new AppError('invalid_json')
+    }
+  }
+
+  function sendRangeNotSatisfiable(res, size) {
+    res.writeHead(416, {
+      'content-range': `bytes */${String(size)}`,
+      'accept-ranges': 'bytes',
+      'content-length': '0',
+      'cache-control': 'no-store',
+    })
+    res.end()
+  }
+
+  function streamVideo(req, res, record) {
+    const dirs = dirsOf()
+    const absolute = resolveInside(dirs.root, record.filename)
+    let stats
+    try {
+      stats = statSync(absolute)
+    } catch {
+      throw new AppError('not_found', null, 404)
+    }
+    if (!stats.isFile()) throw new AppError('not_found', null, 404)
+    const size = stats.size
+    const range = typeof req.headers.range === 'string' ? req.headers.range.trim() : ''
+    let start = 0
+    let end = size - 1
+    let status = 200
+    let contentRange = null
+    if (range.length > 0) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range)
+      if (!match || size === 0) {
+        sendRangeNotSatisfiable(res, size)
+        return
+      }
+      if (match[1] === '') {
+        const suffix = Number(match[2])
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) {
+          sendRangeNotSatisfiable(res, size)
+          return
+        }
+        start = Math.max(0, size - suffix)
+      } else {
+        start = Number(match[1])
+        const requestedEnd = match[2] === '' ? size - 1 : Number(match[2])
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(requestedEnd)
+          || start > requestedEnd || start >= size) {
+          sendRangeNotSatisfiable(res, size)
+          return
+        }
+        end = Math.min(requestedEnd, size - 1)
+      }
+      status = 206
+      contentRange = `bytes ${String(start)}-${String(end)}/${String(size)}`
+    }
+    if (size === 0) {
+      status = 200
+      start = 0
+      end = -1
+    }
+    const extension = path.extname(absolute).toLowerCase()
+    const headers = {
+      'content-type': typeof record.mime === 'string' && record.mime.length > 0
+        ? record.mime
+        : MIME_BY_EXTENSION.get(extension) || 'application/octet-stream',
+      'content-length': String(size === 0 ? 0 : end - start + 1),
+      'accept-ranges': 'bytes',
+      'cache-control': 'private, max-age=3600',
+      'x-content-type-options': 'nosniff',
+    }
+    if (contentRange) headers['content-range'] = contentRange
+    res.writeHead(status, headers)
+    if (req.method === 'HEAD' || size === 0) {
+      res.end()
+      return
+    }
+    const stream = createReadStream(absolute, { start, end })
+    stream.on('error', () => { res.destroy() })
+    res.on('close', () => { stream.destroy() })
+    stream.pipe(res)
+  }
+
+  function sendThumbnail(req, res, record) {
+    if (typeof record.thumbnail !== 'string' || record.thumbnail.length === 0) {
+      throw new AppError('not_found', null, 404)
+    }
+    const dirs = dirsOf()
+    const absolute = resolveInside(dirs.root, record.thumbnail)
+    let stats
+    try {
+      stats = statSync(absolute)
+    } catch {
+      throw new AppError('not_found', null, 404)
+    }
+    if (!stats.isFile()) throw new AppError('not_found', null, 404)
+    const extension = path.extname(absolute).toLowerCase()
+    res.writeHead(200, {
+      'content-type': MIME_BY_EXTENSION.get(extension) || 'application/octet-stream',
+      'content-length': String(stats.size),
+      'cache-control': 'private, max-age=3600',
+      'x-content-type-options': 'nosniff',
+    })
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    const stream = createReadStream(absolute)
+    stream.on('error', () => { res.destroy() })
+    res.on('close', () => { stream.destroy() })
+    stream.pipe(res)
+  }
+
+  function findVideo(videoId) {
+    return readLibrary().find(record => record.id === videoId)
+  }
+
+  function decodeSegment(segment) {
+    try {
+      return decodeURIComponent(segment)
+    } catch {
+      throw new AppError('not_found', null, 404)
+    }
+  }
+
+  function serveStatic(req, res, pathname) {
+    let relative = pathname === '/' ? 'index.html' : pathname.slice(1)
+    try {
+      relative = decodeURIComponent(relative)
+    } catch {
+      throw new AppError('bad_request', null, 400)
+    }
+    if (relative.length === 0 || relative.includes('\0')) throw new AppError('not_found', null, 404)
+    const absolute = path.resolve(PUBLIC_DIR, relative)
+    if (absolute !== PUBLIC_DIR && !absolute.startsWith(PUBLIC_DIR + path.sep)) {
+      throw new AppError('not_found', null, 404)
+    }
+    let stats
+    try {
+      stats = statSync(absolute)
+    } catch {
+      throw new AppError('not_found', null, 404)
+    }
+    if (!stats.isFile()) throw new AppError('not_found', null, 404)
+    const extension = path.extname(absolute).toLowerCase()
+    const headers = {
+      'content-type': MIME_BY_EXTENSION.get(extension) || 'application/octet-stream',
+      'content-length': String(stats.size),
+      'cache-control': 'no-cache',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    }
+    if (extension === '.html') {
+      headers['content-security-policy'] = CSP
+      headers['x-frame-options'] = 'DENY'
+    }
+    res.writeHead(200, headers)
+    if (req.method === 'HEAD') {
+      res.end()
+      return
+    }
+    const stream = createReadStream(absolute)
+    stream.on('error', () => { res.destroy() })
+    res.on('close', () => { stream.destroy() })
+    stream.pipe(res)
+  }
+
+  function isAuthorized(req, res) {
+    if (!options.basicAuthPassword) return true
+    const header = typeof req.headers.authorization === 'string' ? req.headers.authorization : ''
+    if (header.startsWith('Basic ')) {
+      let decoded = ''
+      try {
+        decoded = Buffer.from(header.slice(6), 'base64').toString('utf8')
+      } catch {
+        decoded = ''
+      }
+      const separator = decoded.indexOf(':')
+      if (separator >= 0) {
+        const user = decoded.slice(0, separator)
+        const password = decoded.slice(separator + 1)
+        if (safeEqual(user, options.basicAuthUser) && safeEqual(password, options.basicAuthPassword)) {
+          return true
+        }
+      }
+    }
+    res.writeHead(401, {
+      'www-authenticate': 'Basic realm="YouTube Library", charset="UTF-8"',
+      'content-type': 'text/plain; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+    })
+    res.end('Authentication required')
+    return false
+  }
+
+  function healthBody() {
+    let ytDlp = true
+    try {
+      resolveYtDlp()
+    } catch {
+      ytDlp = false
+    }
+    return { ok: ytDlp, ytDlp, ffmpeg: findFfmpeg() !== null }
+  }
+
+  function sendHealth(res) {
+    const body = healthBody()
+    sendJson(res, body.ok ? 200 : 503, body)
+  }
+
+  async function handleApi(req, res, url) {
+    const segments = url.pathname.slice(API_PREFIX.length).split('/').filter(Boolean)
+
+    if (req.method === 'GET' && segments.length === 1 && segments[0] === 'videos') {
+      sendJson(res, 200, { videos: listVideos() })
+      return
+    }
+    if (req.method === 'POST' && segments.length === 1 && segments[0] === 'download') {
+      const body = await readJsonBody(req)
+      const result = startDownload(body.url)
+      sendJson(res, 200, result)
+      return
+    }
+    if (req.method === 'GET' && segments.length === 1 && segments[0] === 'jobs') {
+      pruneJobs()
+      const list = [...jobs.values()]
+        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+        .map(publicJob)
+      sendJson(res, 200, { jobs: list })
+      return
+    }
+    if (req.method === 'POST' && segments.length === 3 && segments[0] === 'jobs' && segments[2] === 'dismiss') {
+      const id = decodeSegment(segments[1])
+      const job = jobs.get(id)
+      if (!job) throw new AppError('not_found', null, 404)
+      if (job.status === 'queued' || job.status === 'running') {
+        throw new AppError('job_active', null, 409)
+      }
+      jobs.delete(id)
+      sendJson(res, 200, { dismissed: true })
+      return
+    }
+    if (req.method === 'POST' && segments.length === 1 && segments[0] === 'delete') {
+      const body = await readJsonBody(req)
+      const ids = Array.isArray(body.ids)
+        ? body.ids.filter(id => typeof id === 'string' && id.length > 0)
+        : []
+      if (ids.length === 0) throw new AppError('nothing_selected')
+      const deleted = deleteVideos(ids)
+      sendJson(res, 200, { deleted })
+      return
+    }
+    if ((req.method === 'GET' || req.method === 'HEAD') && segments.length === 3 && segments[0] === 'videos') {
+      const videoId = decodeSegment(segments[1])
+      const record = findVideo(videoId)
+      if (!record) throw new AppError('not_found', null, 404)
+      if (segments[2] === 'stream') {
+        streamVideo(req, res, record)
+        return
+      }
+      if (segments[2] === 'thumbnail') {
+        sendThumbnail(req, res, record)
+        return
+      }
+    }
+    throw new AppError('not_found', null, 404)
+  }
+
+  async function handler(req, res) {
+    try {
+      const url = new URL(req.url ?? '/', 'http://localhost')
+      if (req.method === 'GET' && url.pathname === '/api/health') {
+        sendHealth(res)
+        return
+      }
+      if (!isAuthorized(req, res)) return
+      if (url.pathname.startsWith(API_PREFIX)) {
+        await handleApi(req, res, url)
+        return
+      }
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        sendJson(res, 405, { error: { code: 'method_not_allowed', detail: 'only GET and HEAD are supported' } }, { allow: 'GET, HEAD' })
+        return
+      }
+      serveStatic(req, res, url.pathname)
+    } catch (error) {
+      const payload = toErrorPayload(error)
+      const status = error instanceof AppError ? error.status : 500
+      if (status >= 500) logWarning(`request failed: ${payload.code}${payload.detail ? ` (${payload.detail})` : ''}`)
+      if (res.headersSent) {
+        res.destroy()
+        return
+      }
+      sendJson(res, status, { error: payload })
+    }
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    queue.length = 0
+    for (const child of activeChildren) {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+    }
+    activeChildren.clear()
+  }
+
+  return { handler, dispose, options }
+}
+
+/**
+ * Start the HTTP listener.
+ * @param {object} [overrides] - configuration overrides.
+ */
+export async function startServer(overrides = {}) {
+  const app = createApp(overrides)
+  const server = createServer(app.handler)
+  const { host, port } = app.options
+  await new Promise((resolve, reject) => {
+    const onError = error => {
+      server.off('listening', onListening)
+      reject(error)
+    }
+    const onListening = () => {
+      server.off('error', onError)
+      resolve()
+    }
+    server.once('error', onError)
+    server.once('listening', onListening)
+    server.listen(port, host)
+  }).catch(error => {
+    app.dispose()
+    throw error
+  })
+  const address = server.address()
+  const actualPort = address && typeof address === 'object' ? address.port : port
+  const displayHost = host === '0.0.0.0' || host === '::' ? 'localhost' : host
+  return {
+    app,
+    server,
+    host,
+    port: actualPort,
+    url: `http://${displayHost}:${actualPort}`,
+    async close() {
+      app.dispose()
+      await new Promise(resolve => {
+        const timer = setTimeout(() => {
+          if (typeof server.closeAllConnections === 'function') server.closeAllConnections()
+        }, 1000)
+        timer.unref?.()
+        server.close(() => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+    },
+  }
+}
+
+const isMain = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
+
+if (isMain) {
+  startServer().then(async result => {
+    console.log(`[youtube-library] listening on ${result.url}`)
+    let shuttingDown = false
+    const shutdown = async () => {
+      if (shuttingDown) return
+      shuttingDown = true
+      try {
+        await result.close()
+        process.exit(0)
+      } catch (error) {
+        console.error('[youtube-library] shutdown failed:', error)
+        process.exit(1)
+      }
+    }
+    process.on('SIGINT', () => { void shutdown() })
+    process.on('SIGTERM', () => { void shutdown() })
+  }).catch(error => {
+    console.error('[youtube-library] failed to start:', error)
+    process.exit(1)
+  })
+}

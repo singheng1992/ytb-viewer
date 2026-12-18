@@ -1,0 +1,24 @@
+services:
+  ytb-viewer:
+    build: .
+    container_name: ytb-viewer
+    init: true
+    restart: unless-stopped
+    ports:
+      # Local-only by default. Change to "8787:3000" to expose it on the LAN
+      # and enable BASIC_AUTH_PASSWORD (or put it behind an authenticating proxy).
+      - "127.0.0.1:8787:3000"
+    environment:
+      DATA_DIR: /data
+      # BASIC_AUTH_USER: admin
+      # BASIC_AUTH_PASSWORD: change-me
+      # MAX_CONCURRENT: "2"
+      # METADATA_TIMEOUT_MS: "60000"
+      # YTDLP_ARGS: '["--proxy","http://host.docker.internal:7890"]'
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ytb-data:/data
+
+volumes:
+  ytb-data:

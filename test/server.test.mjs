@@ -1,0 +1,351 @@
+import assert from 'node:assert/strict'
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import { parseYouTubeVideoId, startServer } from '../index.js'
+
+const TEST_VIDEO_ID = 'TestVideo01'
+const FAKE_VIDEO = Buffer.from('FAKE-VIDEO-BYTES-0123456789abcdefghijklmnopqrstuvwxyz')
+const FAKE_THUMBNAIL = Buffer.from('FAKE-THUMBNAIL-WEBP-0123456789abcdefghijklmnopqrstuvwxyz')
+const silentLogger = { warn() {}, info() {} }
+
+function writeExecutable(directory, filename, source) {
+  const file = path.join(directory, filename)
+  writeFileSync(file, source, 'utf8')
+  chmodSync(file, 0o755)
+  return file
+}
+
+function fakeYtDlpSource({ writeThumbnail = true } = {}) {
+  return `#!${process.execPath}
+const { writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('fake yt-dlp 1.0\\n')
+  process.exit(0)
+}
+if (args.includes('--dump-single-json')) {
+  process.stdout.write(JSON.stringify({
+    title: 'Test video',
+    channel: 'Test channel',
+    duration: 42,
+    formats: [
+      { format_id: '18', vcodec: 'avc1', acodec: 'mp4a', ext: 'mp4' },
+      { format_id: '137', vcodec: 'avc1', acodec: 'none', ext: 'mp4' },
+    ],
+  }))
+  process.exit(0)
+}
+const outputIndex = args.indexOf('-o')
+const template = outputIndex >= 0 ? args[outputIndex + 1] : undefined
+if (!template) {
+  process.stderr.write('missing output template\\n')
+  process.exit(1)
+}
+process.stdout.write('[download]  25.0% of 1.00MiB\\n')
+writeFileSync(template.replace('%(ext)s', 'mp4'), Buffer.from('${FAKE_VIDEO.toString('utf8')}'))
+if (args.includes('--write-thumbnail') && ${writeThumbnail ? 'true' : 'false'}) {
+  writeFileSync(template.replace('%(ext)s', 'webp'), Buffer.from('${FAKE_THUMBNAIL.toString('utf8')}'))
+}
+process.stdout.write('[download] 100.0% of 1.00MiB\\n')
+`
+}
+
+function failingYtDlp(directory) {
+  return writeExecutable(directory, 'failing-yt-dlp', `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('fake yt-dlp 1.0\\n')
+  process.exit(0)
+}
+if (args.includes('--dump-single-json')) {
+  process.stdout.write(JSON.stringify({
+    title: 'Broken video',
+    formats: [{ format_id: '18', vcodec: 'avc1', acodec: 'mp4a', ext: 'mp4' }],
+  }))
+  process.exit(0)
+}
+process.stderr.write('ERROR: simulated download failure\\n')
+process.exit(1)
+`)
+}
+
+function stallingYtDlp(directory) {
+  return writeExecutable(directory, 'stalling-yt-dlp', `#!${process.execPath}
+const args = process.argv.slice(2)
+if (args.includes('--version')) {
+  process.stdout.write('fake yt-dlp 1.0\\n')
+  process.exit(0)
+}
+if (args.includes('--dump-single-json')) {
+  setInterval(() => {}, 1000)
+} else {
+  process.exit(1)
+}
+`)
+}
+
+async function waitForJob(base, jobId, timeoutMs = 10_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    const body = await (await fetch(`${base}/api/jobs`)).json()
+    const job = body.jobs.find(candidate => candidate.id === jobId)
+    if (job && (job.status === 'done' || job.status === 'error')) return job
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error(`job ${jobId} did not settle`)
+}
+
+async function launch(options) {
+  return startServer({
+    host: '127.0.0.1',
+    port: 0,
+    logger: silentLogger,
+    ...options,
+  })
+}
+
+test('parseYouTubeVideoId accepts common YouTube link shapes', () => {
+  const cases = new Map([
+    [`https://www.youtube.com/watch?v=${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`https://youtube.com/watch?v=${TEST_VIDEO_ID}&t=42s`, TEST_VIDEO_ID],
+    [`https://youtu.be/${TEST_VIDEO_ID}?si=abc`, TEST_VIDEO_ID],
+    [`https://www.youtube.com/shorts/${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`https://www.youtube.com/embed/${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`https://www.youtube.com/live/${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`https://m.youtube.com/watch?v=${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`youtube.com/watch?v=${TEST_VIDEO_ID}`, TEST_VIDEO_ID],
+    [`<https://www.youtube.com/watch?v=${TEST_VIDEO_ID}>`, TEST_VIDEO_ID],
+  ])
+  for (const [input, expected] of cases) assert.equal(parseYouTubeVideoId(input), expected)
+
+  for (const input of [
+    `https://example.com/watch?v=${TEST_VIDEO_ID}`,
+    'https://www.youtube.com/watch?v=short',
+    'https://www.youtube.com/watch',
+    `https://youtube.com.evil.example/watch?v=${TEST_VIDEO_ID}`,
+    'javascript:alert(1)',
+    '',
+    null,
+  ]) {
+    assert.throws(() => parseYouTubeVideoId(input), error => error && error.code === 'invalid_url')
+  }
+})
+
+test('serves the standalone UI, static assets, health, and CSP', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const binaryDir = path.join(workspace, 'bin')
+  mkdirSync(binaryDir, { recursive: true })
+  const app = await launch({
+    dataDir: path.join(workspace, 'data'),
+    ytDlpPath: writeExecutable(binaryDir, 'fake-yt-dlp', fakeYtDlpSource()),
+  })
+  try {
+    const page = await fetch(`${app.url}/`)
+    assert.equal(page.status, 200)
+    assert.match(page.headers.get('content-type') || '', /text\/html/)
+    assert.match(page.headers.get('content-security-policy') || '', /default-src 'self'/)
+    const html = await page.text()
+    assert.match(html, /YouTube 视频库/)
+    assert.match(html, /id="content"/)
+    assert.match(html, /src="\/app\.js"/)
+
+    const script = await fetch(`${app.url}/app.js`)
+    assert.equal(script.status, 200)
+    assert.match(script.headers.get('content-type') || '', /javascript/)
+    assert.match(await script.text(), /download-form/)
+
+    const styles = await fetch(`${app.url}/styles.css`)
+    assert.equal(styles.status, 200)
+    assert.match(styles.headers.get('content-type') || '', /text\/css/)
+
+    const health = await (await fetch(`${app.url}/api/health`)).json()
+    assert.equal(health.ok, true)
+    assert.equal(health.ytDlp, true)
+
+    const missing = await fetch(`${app.url}/missing.txt`)
+    assert.equal(missing.status, 404)
+    const traversal = await fetch(`${app.url}/..%2findex.js`)
+    assert.equal(traversal.status, 404)
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('downloads, lists, streams, and deletes a video', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const dataDir = path.join(workspace, 'data')
+  const binaryDir = path.join(workspace, 'bin')
+  mkdirSync(binaryDir, { recursive: true })
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(binaryDir, 'fake-yt-dlp', fakeYtDlpSource()),
+    maxConcurrent: 1,
+  })
+  try {
+    assert.deepEqual((await (await fetch(`${app.url}/api/videos`)).json()).videos, [])
+
+    const invalid = await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://example.com/nope' }),
+    })
+    assert.equal(invalid.status, 400)
+    assert.equal((await invalid.json()).error.code, 'invalid_url')
+
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${TEST_VIDEO_ID}` }),
+    })).json()
+    assert.equal(started.job.videoId, TEST_VIDEO_ID)
+    const job = await waitForJob(app.url, started.job.id)
+    assert.equal(job.status, 'done')
+    assert.equal(job.title, 'Test video')
+    assert.equal(job.progress, 100)
+
+    const listed = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.equal(listed.videos.length, 1)
+    const video = listed.videos[0]
+    assert.equal(video.id, TEST_VIDEO_ID)
+    assert.equal(video.title, 'Test video')
+    assert.equal(video.channel, 'Test channel')
+    assert.equal(video.duration, 42)
+    assert.equal(video.size, FAKE_VIDEO.length)
+    assert.equal(video.hasThumbnail, true)
+    assert.equal(video.filename, undefined)
+
+    const duplicate = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    assert.equal(duplicate.existing.id, TEST_VIDEO_ID)
+    assert.equal(duplicate.job, undefined)
+
+    const thumbnail = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/thumbnail`)
+    assert.equal(thumbnail.status, 200)
+    assert.equal(thumbnail.headers.get('content-type'), 'image/webp')
+    assert.deepEqual(Buffer.from(await thumbnail.arrayBuffer()), FAKE_THUMBNAIL)
+
+    const partial = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/stream`, {
+      headers: { range: 'bytes=0-3' },
+    })
+    assert.equal(partial.status, 206)
+    assert.equal(partial.headers.get('accept-ranges'), 'bytes')
+    assert.equal(partial.headers.get('content-range'), `bytes 0-3/${FAKE_VIDEO.length}`)
+    assert.deepEqual(Buffer.from(await partial.arrayBuffer()), FAKE_VIDEO.subarray(0, 4))
+
+    const whole = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/stream`)
+    assert.equal(whole.status, 200)
+    assert.equal(whole.headers.get('content-type'), 'video/mp4')
+    assert.deepEqual(Buffer.from(await whole.arrayBuffer()), FAKE_VIDEO)
+
+    const head = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/stream`, { method: 'HEAD' })
+    assert.equal(head.status, 200)
+    assert.equal(head.headers.get('content-length'), String(FAKE_VIDEO.length))
+
+    const deleted = await (await fetch(`${app.url}/api/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [TEST_VIDEO_ID] }),
+    })).json()
+    assert.equal(deleted.deleted, 1)
+    assert.deepEqual((await (await fetch(`${app.url}/api/videos`)).json()).videos, [])
+    assert.deepEqual(readdirSync(path.join(dataDir, 'videos')), [])
+    assert.deepEqual(readdirSync(path.join(dataDir, 'thumbnails')), [])
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('a failed download is reported without adding a library record', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const dataDir = path.join(workspace, 'data')
+  const binaryDir = path.join(workspace, 'bin')
+  mkdirSync(binaryDir, { recursive: true })
+  const app = await launch({
+    dataDir,
+    ytDlpPath: failingYtDlp(binaryDir),
+    maxConcurrent: 1,
+  })
+  try {
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${TEST_VIDEO_ID}` }),
+    })).json()
+    const job = await waitForJob(app.url, started.job.id)
+    assert.equal(job.status, 'error')
+    assert.equal(job.error.code, 'download_failed')
+    assert.match(job.error.detail, /simulated download failure/)
+    assert.deepEqual((await (await fetch(`${app.url}/api/videos`)).json()).videos, [])
+    assert.deepEqual(readdirSync(path.join(dataDir, 'videos')), [])
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('a stalled metadata lookup is stopped by the configured timeout', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const dataDir = path.join(workspace, 'data')
+  const binaryDir = path.join(workspace, 'bin')
+  mkdirSync(binaryDir, { recursive: true })
+  const app = await launch({
+    dataDir,
+    ytDlpPath: stallingYtDlp(binaryDir),
+    maxConcurrent: 1,
+    metadataTimeoutMs: 1000,
+  })
+  try {
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${TEST_VIDEO_ID}` }),
+    })).json()
+    const job = await waitForJob(app.url, started.job.id)
+    assert.equal(job.status, 'error')
+    assert.equal(job.error.code, 'metadata_failed')
+    assert.match(job.error.detail, /timed out after 1 seconds/)
+    assert.deepEqual((await (await fetch(`${app.url}/api/videos`)).json()).videos, [])
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('optional Basic Auth protects the UI and API while health stays public', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const binaryDir = path.join(workspace, 'bin')
+  mkdirSync(binaryDir, { recursive: true })
+  const app = await launch({
+    dataDir: path.join(workspace, 'data'),
+    ytDlpPath: writeExecutable(binaryDir, 'fake-yt-dlp', fakeYtDlpSource()),
+    basicAuthUser: 'alice',
+    basicAuthPassword: 's3cret',
+  })
+  const authorization = `Basic ${Buffer.from('alice:s3cret').toString('base64')}`
+  try {
+    const denied = await fetch(`${app.url}/`)
+    assert.equal(denied.status, 401)
+    assert.match(denied.headers.get('www-authenticate') || '', /^Basic realm=/)
+    const health = await fetch(`${app.url}/api/health`)
+    assert.equal(health.status, 200)
+    const allowed = await fetch(`${app.url}/`, { headers: { authorization } })
+    assert.equal(allowed.status, 200)
+    const wrong = await fetch(`${app.url}/api/videos`, {
+      headers: { authorization: `Basic ${Buffer.from('alice:wrong').toString('base64')}` },
+    })
+    assert.equal(wrong.status, 401)
+    const api = await fetch(`${app.url}/api/videos`, { headers: { authorization } })
+    assert.equal(api.status, 200)
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
