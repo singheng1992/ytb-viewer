@@ -48,6 +48,7 @@ const CSP = [
   "frame-ancestors 'none'",
 ].join('; ')
 const MIME_BY_EXTENSION = new Map([
+  ['.mp3', 'audio/mpeg'],
   ['.mp4', 'video/mp4'],
   ['.m4v', 'video/mp4'],
   ['.webm', 'video/webm'],
@@ -344,6 +345,7 @@ export function createApp(overrides = {}) {
   function publicVideo(record) {
     return {
       id: record.id,
+      type: record.type ?? 'video',
       title: record.title,
       channel: typeof record.channel === 'string' && record.channel.length > 0 ? record.channel : null,
       duration: typeof record.duration === 'number' ? record.duration : null,
@@ -398,6 +400,7 @@ export function createApp(overrides = {}) {
     return {
       id: job.id,
       videoId: job.videoId,
+      type: job.type,
       url: job.url,
       status: job.status,
       phase: job.phase,
@@ -607,8 +610,10 @@ export function createApp(overrides = {}) {
       '20',
       '-f',
       selector,
-      '--merge-output-format',
-      'mp4',
+      ...(job.type === 'audio'
+        ? ['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0']
+        : ['--merge-output-format', 'mp4']),
+      ...(ffmpegCache && ffmpegCache !== 'ffmpeg' ? ['--ffmpeg-location', ffmpegCache] : []),
       '--restrict-filenames',
       '--no-mtime',
       '--progress',
@@ -625,10 +630,11 @@ export function createApp(overrides = {}) {
     })
   }
 
-  function findDownloadedFile(tmpDir) {
+  function findDownloadedFile(tmpDir, type) {
     const candidates = readdirSync(tmpDir, { withFileTypes: true })
       .filter(entry => entry.isFile()
         && entry.name.startsWith('video.')
+        && (type !== 'audio' || entry.name === 'video.mp3')
         && !IMAGE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
         && !entry.name.endsWith('.part')
         && !entry.name.endsWith('.ytdl'))
@@ -655,7 +661,7 @@ export function createApp(overrides = {}) {
     return candidates[0]?.file ?? null
   }
 
-  async function saveThumbnail({ videoId, platform }, dirs, tmpDir) {
+  async function saveThumbnail({ videoId, sourceId, platform }, dirs, tmpDir) {
     const localThumbnail = findDownloadedThumbnail(tmpDir)
     if (localThumbnail) {
       try {
@@ -669,7 +675,7 @@ export function createApp(overrides = {}) {
     }
     if (platform !== 'YouTube') return null
     for (const thumbnailName of ['maxresdefault.jpg', 'hqdefault.jpg']) {
-      const url = `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/${thumbnailName}`
+      const url = `https://i.ytimg.com/vi/${encodeURIComponent(sourceId)}/${thumbnailName}`
       try {
         const response = await fetch(url, {
           signal: AbortSignal.timeout(10_000),
@@ -702,19 +708,20 @@ export function createApp(overrides = {}) {
       rmSync(tmpDir, { recursive: true, force: true })
       mkdirSync(tmpDir, { recursive: true })
       const ytDlp = resolveYtDlp()
+      const ffmpeg = findFfmpeg()
+      if (job.type === 'audio' && !ffmpeg) throw new AppError('ffmpeg_required')
       const info = await fetchVideoInfo(ytDlp, job.url)
-      const title = cleanText(info.title, 300) || `${job.platform} ${job.videoId}`
+      const title = cleanText(info.title, 300) || `${job.platform} ${job.sourceId}`
       const channel = cleanText(info.channel || info.uploader, 200) || null
       const duration = typeof info.duration === 'number' && Number.isFinite(info.duration)
         ? Math.max(0, Math.round(info.duration))
         : null
       updateJob(job, { title })
-      const ffmpeg = findFfmpeg()
-      const selector = chooseFormat(info, ffmpeg !== null)
+      const selector = job.type === 'audio' ? 'bestaudio/best' : chooseFormat(info, ffmpeg !== null)
       updateJob(job, { phase: 'downloading', progress: 0 })
       await downloadMedia(ytDlp, job, selector, tmpDir)
       updateJob(job, { phase: 'finalize', progress: 100 })
-      const file = findDownloadedFile(tmpDir)
+      const file = findDownloadedFile(tmpDir, job.type)
       let extension = path.extname(file).slice(1).toLowerCase()
       if (!/^[a-z0-9]{1,5}$/.test(extension)) extension = 'mp4'
       const relative = `videos/${job.videoId}.${extension}`
@@ -725,6 +732,7 @@ export function createApp(overrides = {}) {
       if (thumbnail) thumbnailAbs = resolveInside(dirs.root, thumbnail)
       const record = {
         id: job.videoId,
+        type: job.type,
         title,
         channel,
         duration,
@@ -766,9 +774,11 @@ export function createApp(overrides = {}) {
     }
   }
 
-  function startDownload(rawUrl) {
+  function startDownload(rawUrl, type = 'video') {
     if (disposed) throw new AppError('internal_error', 'the server is shutting down', 500)
-    const { videoId, url, platform } = parseVideo(rawUrl)
+    if (type !== 'audio' && type !== 'video') throw new AppError('invalid_type')
+    const { videoId: sourceId, url, platform } = parseVideo(rawUrl)
+    const videoId = type === 'audio' ? `audio-${sourceId}` : sourceId
     const existing = readLibrary().find(record => record.id === videoId)
     if (existing) return { existing: publicVideo(existing) }
     for (const job of jobs.values()) {
@@ -781,6 +791,8 @@ export function createApp(overrides = {}) {
     const job = {
       id: `job-${Date.now().toString(36)}-${jobSequence.toString(36)}`,
       videoId,
+      sourceId,
+      type,
       url,
       platform,
       status: 'queued',
@@ -1031,7 +1043,7 @@ export function createApp(overrides = {}) {
     }
     if (req.method === 'POST' && segments.length === 1 && segments[0] === 'download') {
       const body = await readJsonBody(req)
-      const result = startDownload(body.url)
+      const result = startDownload(body.url, body.type)
       sendJson(res, 200, result)
       return
     }

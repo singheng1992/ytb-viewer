@@ -49,6 +49,7 @@
     network: '无法连接到服务，请检查网络或确认服务正在运行。',
     unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
     invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
+    ffmpeg_required: '下载 MP3 音频需要在服务器安装 ffmpeg。',
     invalid_json: '请求内容无法解析。',
     body_too_large: '请求内容过大。',
     nothing_selected: '请先选择要操作的项目。',
@@ -334,7 +335,7 @@
     const failedJobs = state.jobs.filter(job => job.status === 'error')
     const formHtml = `
       <div class="card">
-        <h2 class="section-title">下载视频</h2>
+        <h2 class="section-title">新建下载</h2>
         <form class="form" id="download-form" novalidate>
           <label class="field-label" for="video-url">YouTube 或 Bilibili 视频链接</label>
           <div class="form-row">
@@ -351,14 +352,15 @@
               aria-invalid="${state.formError ? 'true' : 'false'}"
               aria-describedby="${describedBy}"
             >
-            <button type="submit" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>
-              ${state.submitting ? '正在开始…' : '下载'}
-            </button>
+            <div class="download-actions">
+              <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>${state.submitting === 'video' ? '提交中…' : '下载视频'}</button>
+              <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="audio-button" title="下载 MP3 音频"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio' ? '提交中…' : '下载音频'}</button>
+            </div>
           </div>
           ${state.formError
             ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(state.formError)}</p>`
             : ''}
-          <p id="download-hint" class="hint">下载与合并由独立服务端的 yt-dlp 和 ffmpeg 完成。</p>
+          <p id="download-hint" class="hint">视频保留原声，音频单独保存为 MP3。</p>
         </form>
       </div>
     `
@@ -381,7 +383,7 @@
   }
 
   function renderJob(job) {
-    const title = job.title || job.url
+    const title = mediaTitle(job)
     const percent = Math.max(0, Math.min(100, Number(job.progress) || 0))
     const unfinished = job.phase === 'queued' || job.phase === 'metadata'
     const indeterminate = unfinished || percent <= 0
@@ -406,7 +408,7 @@
   }
 
   function renderFailedJob(job) {
-    const title = job.title || job.url
+    const title = mediaTitle(job)
     const retrying = state.retryingId === job.id
     return `
       <div class="error-card">
@@ -463,7 +465,7 @@
         <div class="state">
           <span class="state-icon">${ICONS.film}</span>
           <h2>库存还是空的</h2>
-          <p>暂无已下载的视频。</p>
+          <p>暂无已下载的视频或音频。</p>
           <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">去下载</button>
         </div>
       `
@@ -489,8 +491,8 @@
           aria-describedby="confirm-body"
         >
           <div class="confirm-text">
-            <strong id="confirm-title">删除 ${selectedCount} 个视频？</strong>
-            <p id="confirm-body">视频文件和封面会从磁盘移除，此操作无法撤销。</p>
+            <strong id="confirm-title">删除 ${selectedCount} 项？</strong>
+            <p id="confirm-body">媒体文件和封面会从磁盘移除，此操作无法撤销。</p>
           </div>
           <div class="confirm-actions">
             <button type="button" class="btn btn-secondary btn-small" data-action="cancel-delete"${state.deleting ? ' disabled' : ''}>取消</button>
@@ -505,8 +507,8 @@
       ${errorBanner}
       <div class="library-head">
         <div class="library-head-main">
-          <h2 class="section-title">已下载视频</h2>
-          <p class="muted">共 ${state.videos.length} 个视频</p>
+          <h2 class="section-title">已下载</h2>
+          <p class="muted">共 ${state.videos.length} 项</p>
         </div>
         <div class="toolbar">
           <label class="check-label">
@@ -537,7 +539,13 @@
     `
   }
 
+  function mediaTitle(item) {
+    return (item.type === 'audio' ? 'MP3 · ' : '') + (item.title || item.url || item.videoId)
+  }
+
   function renderPlayer(video) {
+    const audio = video.type === 'audio'
+    const tag = audio ? 'audio' : 'video'
     const created = formatDateTime(video.createdAt)
     const poster = video.hasThumbnail
       ? ` poster="${escapeHtml(videoThumbnailUrl(video.id))}"`
@@ -552,23 +560,23 @@
         <button type="button" class="back-btn" data-action="back" data-focus="player-back">
           ${ICONS.back}返回库存
         </button>
-        <div class="player-frame">
-          <video
+        <div class="${audio ? 'audio-frame' : 'player-frame'}">
+          <${tag}
             id="player-video"
-            class="video"
+            class="${tag}"
             data-focus="player-video"
-            src="${escapeHtml(videoStreamUrl(video.id))}"${poster}
+            src="${escapeHtml(videoStreamUrl(video.id))}"${audio ? '' : poster}
             controls
             autoplay
             playsinline
             preload="metadata"
-            aria-label="视频播放器：${escapeHtml(video.title)}"
-          ></video>
+            aria-label="播放器：${escapeHtml(mediaTitle(video))}"
+          ></${tag}>
         </div>
         ${state.videoError
-          ? '<p class="inline-error player-error" role="alert">无法播放这个视频。文件可能已损坏，或编码不受当前浏览器支持。</p>'
+          ? '<p class="inline-error player-error" role="alert">无法播放该文件。文件可能已损坏，或编码不受当前浏览器支持。</p>'
           : ''}
-        <h2 class="player-title">${escapeHtml(video.title)}</h2>
+        <h2 class="player-title">${escapeHtml(mediaTitle(video))}</h2>
         <p class="player-meta">${metaParts.join('')}</p>
       </div>
     `
@@ -578,7 +586,7 @@
     const id = video.id
     const selected = state.selected.has(id)
     const created = formatDateTime(video.createdAt)
-    const titleAttribute = escapeHtml(video.title)
+    const titleAttribute = escapeHtml(mediaTitle(video))
     const thumbnail = video.hasThumbnail
       ? `<img class="cover-img" src="${escapeHtml(videoThumbnailUrl(id))}" alt="" loading="lazy" decoding="async">`
       : ''
@@ -623,7 +631,7 @@
               data-video-id="${escapeHtml(id)}"
               data-focus="video-title-${escapeHtml(id)}"
               title="${titleAttribute}"
-            >${escapeHtml(video.title)}</button>
+            >${titleAttribute}</button>
           </h3>
           <p class="video-meta">
             <span class="video-created">
@@ -691,7 +699,7 @@
     renderBackground()
   }
 
-  async function submitDownload() {
+  async function submitDownload(type) {
     if (state.submitting) return
     const raw = state.url.trim()
     if (raw.length === 0) {
@@ -701,10 +709,10 @@
     }
     state.formError = null
     clearNotice()
-    state.submitting = true
+    state.submitting = type
     render({ key: 'url-input', selection: 'end' })
     try {
-      const data = await api('/download', postJson({ url: raw }))
+      const data = await api('/download', postJson({ url: raw, type }))
       if (data.existing) {
         state.url = ''
         state.submitting = false
@@ -713,7 +721,7 @@
         state.videoError = false
         state.confirmDelete = false
         state.restoreScroll = 0
-        applyNotice('info', `已在库存中：${data.existing.title}`)
+        applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
         render({ key: 'tab-library' })
         void loadVideos(false)
         return
@@ -757,10 +765,10 @@
     try {
       await api(`/jobs/${encodeURIComponent(jobId)}/dismiss`, { method: 'POST' })
       state.jobs = state.jobs.filter(candidate => candidate.id !== jobId)
-      const data = await api('/download', postJson({ url: job.url }))
+      const data = await api('/download', postJson({ url: job.url, type: job.type }))
       state.retryingId = null
       if (data.existing) {
-        applyNotice('info', `已在库存中：${data.existing.title}`)
+        applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
         render({ key: 'tab-download' })
         return
       }
@@ -803,7 +811,7 @@
       state.selected = new Set()
       state.confirmDelete = false
       state.deleting = false
-      applyNotice('success', `已删除 ${typeof data.deleted === 'number' ? data.deleted : ids.length} 个视频。`)
+      applyNotice('success', `已删除 ${typeof data.deleted === 'number' ? data.deleted : ids.length} 项。`)
       render({ key: 'tab-library' })
       void loadVideos(false)
     } catch (error) {
@@ -901,11 +909,11 @@
       }
       if (completed) {
         needsRefresh = true
-        applyNotice('success', `下载完成：${completed.title || completed.videoId}`)
+        applyNotice('success', `下载完成：${mediaTitle(completed)}`)
         changed = true
       }
       if (failedJob) {
-        applyNotice('error', `下载失败：${failedJob.title || failedJob.videoId}`)
+        applyNotice('error', `下载失败：${mediaTitle(failedJob)}`)
         changed = true
       }
       if (needsRefresh) {
@@ -983,7 +991,7 @@
     const form = event.target
     if (!(form instanceof HTMLFormElement) || form.id !== 'download-form') return
     event.preventDefault()
-    void submitDownload()
+    void submitDownload(event.submitter?.value || 'video')
   }
 
   function handleInput(event) {
@@ -1028,7 +1036,7 @@
 
   function handleMediaError(event) {
     const target = event.target
-    if (target instanceof HTMLVideoElement && target.id === 'player-video') {
+    if (target instanceof HTMLMediaElement && target.id === 'player-video') {
       if (state.playingId !== null && !state.videoError) {
         state.videoError = true
         render()

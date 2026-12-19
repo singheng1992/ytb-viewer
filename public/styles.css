@@ -320,10 +320,21 @@ button {
   border-color: var(--danger);
 }
 
-.download-btn {
-  flex: 0 0 auto;
+.audio {
+  width: 100%;
+}
+
+.download-actions {
+  display: flex;
+  gap: 10px;
+  flex: 1 0 220px;
+  max-width: 100%;
+}
+
+.download-actions .download-btn {
+  flex: 1 1 0;
   height: 42px;
-  padding: 0 22px;
+  padding: 0 10px;
 }
 
 .hint {

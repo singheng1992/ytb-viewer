@@ -45,7 +45,12 @@ if (!template) {
   process.exit(1)
 }
 process.stdout.write('[download]  25.0% of 1.00MiB\\n')
-writeFileSync(template.replace('%(ext)s', 'mp4'), Buffer.from('${FAKE_VIDEO.toString('utf8')}'))
+if (args.includes('--extract-audio')) {
+  if (args[args.indexOf('-f') + 1] !== 'bestaudio/best' || args[args.indexOf('--audio-format') + 1] !== 'mp3') process.exit(1)
+  writeFileSync(template.replace('%(ext)s', 'mp3'), 'FAKE-MP3')
+} else {
+  writeFileSync(template.replace('%(ext)s', 'mp4'), Buffer.from('${FAKE_VIDEO.toString('utf8')}'))
+}
 if (args.includes('--write-thumbnail') && ${writeThumbnail ? 'true' : 'false'}) {
   writeFileSync(template.replace('%(ext)s', 'webp'), Buffer.from('${FAKE_THUMBNAIL.toString('utf8')}'))
 }
@@ -155,7 +160,11 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     const script = await fetch(`${app.url}/app.js`)
     assert.equal(script.status, 200)
     assert.match(script.headers.get('content-type') || '', /javascript/)
-    assert.match(await script.text(), /download-form/)
+    const source = await script.text()
+    assert.match(source, /download-form/)
+    assert.match(source, /下载视频/)
+    assert.match(source, /下载音频/)
+    new Function(source)
 
     const styles = await fetch(`${app.url}/styles.css`)
     assert.equal(styles.status, 200)
@@ -200,6 +209,45 @@ test('Bilibili downloads strip tracking, deduplicate and preserve separate parts
     assert.equal((await waitForJob(app.url, second.job.id)).status, 'done')
     assert.equal((await submit(`${base}?p=0`)).error.code, 'invalid_url')
     assert.equal((await submit('https://www.bilibili.com.evil.example/video/BV18Ekxz5ENM')).error.code, 'invalid_url')
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('MP3 and video downloads coexist and can be deleted independently', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const app = await launch({
+    dataDir: path.join(workspace, 'data'),
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}\nprocess.exit(0)`),
+  })
+  const post = async (route, body) => (await fetch(`${app.url}/api/${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })).json()
+  try {
+    const url = `https://youtu.be/${TEST_VIDEO_ID}`
+    const audio = { url, type: 'audio' }
+    assert.equal((await post('download', { url, type: 'unknown' })).error.code, 'invalid_type')
+    const videoJob = (await post('download', { url })).job
+    const audioJob = (await post('download', audio)).job
+    assert.equal(audioJob.type, 'audio')
+    assert.equal(videoJob.type, 'video')
+    assert.notEqual(videoJob.videoId, audioJob.videoId)
+    for (const job of [videoJob, audioJob]) {
+      const result = await waitForJob(app.url, job.id)
+      assert.equal(result.status, 'done', JSON.stringify(result.error))
+    }
+    const { existing } = await post('download', audio)
+    assert.equal(existing.type, 'audio')
+    assert.equal(existing.id, audioJob.videoId)
+    const stream = await fetch(`${app.url}/api/videos/${existing.id}/stream`)
+    assert.equal(stream.headers.get('content-type'), 'audio/mpeg')
+    assert.equal(await stream.text(), 'FAKE-MP3')
+    assert.equal((await post('delete', { ids: [existing.id] })).deleted, 1)
+    for (const route of ['stream', 'thumbnail']) {
+      assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/${route}`)).status, 200)
+    }
   } finally {
     await app.close()
     rmSync(workspace, { recursive: true, force: true })
