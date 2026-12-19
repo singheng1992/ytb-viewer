@@ -254,6 +254,38 @@ test('MP3 and video downloads coexist and can be deleted independently', async (
   }
 })
 
+test('manual uploads transfer media and cover between libraries without replacing duplicates', async t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-transfer-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const uploadToken = 'test-upload-only'
+  const dest = await launch({ dataDir: path.join(base, 'dest'), uploadToken, basicAuthUser: 'test', basicAuthPassword: 'pass' })
+  const src = await launch({ dataDir: path.join(base, 'src'), uploadToken, cloudUrl: dest.url,
+    ytDlpPath: writeExecutable(base, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: writeExecutable(base, 'fake-ffmpeg', `#!${process.execPath}\nprocess.exit(0)`),
+  })
+  const post = (route, body) => fetch(`${src.url}/api/${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const get = route => fetch(`${dest.url}/api/videos${route}`, { headers: { authorization: `Basic ${Buffer.from('test:pass').toString('base64')}` } })
+  try {
+    assert.equal((await fetch(`${dest.url}/api/import`, { method: 'POST' })).status, 401)
+    for (const type of ['video', 'audio']) {
+      const { job } = await (await post('download', { url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type })).json()
+      assert.equal((await waitForJob(src.url, job.id)).status, 'done')
+      const id = job.videoId
+      assert.deepEqual(await (await post('upload', { id })).json(), { existing: false })
+      assert.deepEqual(await (await post('upload', { id })).json(), { existing: true })
+      assert.deepEqual(Buffer.from(await (await get(`/${id}/stream`)).arrayBuffer()), type === 'video' ? FAKE_VIDEO : Buffer.from('FAKE-MP3'))
+      assert.deepEqual(Buffer.from(await (await get(`/${id}/thumbnail`)).arrayBuffer()), FAKE_THUMBNAIL)
+    }
+    assert.equal((await (await get('')).json()).videos.length, 2)
+    assert.equal((await (await fetch(`${src.url}/api/videos`)).json()).videos.length, 2)
+  } finally {
+    await src.close()
+    await dest.close()
+  }
+})
+
 test('downloads, lists, streams, and deletes a video', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
   const dataDir = path.join(workspace, 'data')

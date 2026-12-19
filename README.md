@@ -50,6 +50,14 @@ docker compose -f docker-compose.yml -f compose.mac.yaml up -d --build
 
 在夸克网盘 Mac 客户端中，如支持文件夹自动备份，选择 `~/Movies/YouTube` 并确认删除本地文件不会同步删除云端副本。否则可手动上传该文件夹。应用本身不登录夸克，也不确认上传状态。删除库存条目会删除对应的 Mac 本地文件。
 
+## 从库存手动上传到另一台服务器
+
+两台机器部署同一版本，不需要切换模式。两端都可下载和播放。在两端的 Compose 环境中设置相同的 `UPLOAD_TOKEN`（可用 `openssl rand -hex 32` 生成一次，私下保存，不要提交）。仅发送端需要设置 `CLOUD_URL=https://video.example.com`，替换为接收端的 HTTPS 站点根地址。设置后重新创建容器。
+
+在发送端库存中勾选一项或多项，点击「上传」。保持页面打开，文件按顺序发送，包含封面和标题。已存在的同一媒体 ID 会跳过，不覆盖、不删除本地文件。刷新接收端库存即可播放。未设置令牌时接收接口关闭。
+
+公网部署务必启用 HTTPS 和访问认证。`POST /api/import` 使用独立 Bearer 令牌，反向代理必须转发 Authorization，不能再对该路径要求 Basic Auth。按需调整代理请求体限制和超时，应用单文件上限 20 GiB、最长 1 小时；大文件建议关闭代理请求缓冲。不要将令牌写进镜像或前端。
+
 ## 配置
 
 在 `docker-compose.yml` 的 `environment` 中修改：

@@ -29,6 +29,8 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { copyFile } from 'node:fs/promises'
+import { createWriteStream, mkdtempSync } from 'node:fs'
+import { pipeline } from 'node:stream/promises'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = path.join(HERE, 'public')
@@ -189,6 +191,8 @@ function resolveOptions(overrides = {}) {
     metadataTimeoutMs: clampNumber(overrides.metadataTimeoutMs ?? env.METADATA_TIMEOUT_MS, 60_000, 1_000, 600_000),
     basicAuthUser: overrides.basicAuthUser ?? env.BASIC_AUTH_USER ?? 'admin',
     basicAuthPassword: overrides.basicAuthPassword ?? env.BASIC_AUTH_PASSWORD ?? '',
+    cloudUrl: overrides.cloudUrl ?? env.CLOUD_URL ?? '',
+    uploadToken: overrides.uploadToken ?? env.UPLOAD_TOKEN ?? '',
     logger: overrides.logger ?? console,
   }
 }
@@ -270,6 +274,7 @@ export function createApp(overrides = {}) {
   const logger = options.logger
   const activeChildren = new Set()
   const jobs = new Map()
+  const receiving = new Set()
   const queue = []
   let activeCount = 0
   let jobSequence = 0
@@ -779,6 +784,7 @@ export function createApp(overrides = {}) {
     if (type !== 'audio' && type !== 'video') throw new AppError('invalid_type')
     const { videoId: sourceId, url, platform } = parseVideo(rawUrl)
     const videoId = type === 'audio' ? `audio-${sourceId}` : sourceId
+    if (receiving.has(videoId)) throw new AppError('job_active', null, 409)
     const existing = readLibrary().find(record => record.id === videoId)
     if (existing) return { existing: publicVideo(existing) }
     for (const job of jobs.values()) {
@@ -1034,8 +1040,124 @@ export function createApp(overrides = {}) {
     sendJson(res, body.ok ? 200 : 503, body)
   }
 
+  async function uploadItem(id) {
+    if (!options.cloudUrl || !options.uploadToken) throw new AppError('upload_config')
+    const record = findVideo(id)
+    if (!record) throw new AppError('not_found', null, 404)
+    let endpoint
+    try { endpoint = new URL('/api/import', options.cloudUrl) } catch { throw new AppError('upload_config') }
+    if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && endpoint.hostname === '127.0.0.1')) {
+      throw new AppError('upload_config')
+    }
+    const file = resolveInside(dirsOf().root, record.filename)
+    const cover = record.thumbnail && resolveInside(dirsOf().root, record.thumbnail)
+    const meta = {
+      ...publicVideo(record), ext: path.extname(file), size: statSync(file).size,
+      coverExt: cover ? path.extname(cover) : '', coverSize: cover ? statSync(cover).size : 0,
+    }
+    async function* body() {
+      if (cover) yield* createReadStream(cover)
+      yield* createReadStream(file)
+    }
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST', redirect: 'error', duplex: 'half', body: body(),
+        signal: AbortSignal.timeout(3600000),
+        headers: {
+          authorization: `Bearer ${options.uploadToken}`,
+          'content-length': String(meta.size + meta.coverSize),
+          'x-media': Buffer.from(JSON.stringify(meta)).toString('base64url'),
+        },
+      })
+      if (response.status === 401 || response.status === 403) throw new AppError('upload_denied')
+      if (response.status === 413) throw new AppError('upload_size')
+      if (!response.ok) throw new AppError('upload_failed')
+      const result = await response.json()
+      if (result.id !== id) throw new AppError('upload_failed')
+      return { existing: result.existing === true }
+    } catch (error) {
+      if (error instanceof AppError) throw error
+      throw new AppError('upload_failed', null, 502)
+    }
+  }
+
+  async function importItem(req, res) {
+    if (!options.uploadToken || !safeEqual(req.headers.authorization ?? '', `Bearer ${options.uploadToken}`)) {
+      throw new AppError('unauthorized', null, 401)
+    }
+    let meta
+    try { meta = JSON.parse(Buffer.from(req.headers['x-media'], 'base64url').toString()) }
+    catch { throw new AppError('invalid_upload') }
+    const source = parseVideo(meta?.url)
+    const { type, size, ext, coverSize, coverExt } = meta
+    const id = type === 'audio' ? `audio-${source.videoId}` : source.videoId
+    const mime = MIME_BY_EXTENSION.get(ext)
+    if (id !== meta.id || !cleanText(meta.title, 300) || !['video', 'audio'].includes(type)
+      || !mime?.startsWith(`${type}/`) || !Number.isSafeInteger(size) || size < 1
+      || !Number.isSafeInteger(coverSize) || coverSize < 0 || coverSize > 10 * 1024 * 1024
+      || (coverSize && !IMAGE_EXTENSIONS.has(coverExt)) || req.headers['transfer-encoding']
+      || Number(req.headers['content-length']) !== size + coverSize) throw new AppError('invalid_upload')
+    if (size > 20 * 1024 ** 3) throw new AppError('upload_size', null, 413)
+    if (findVideo(id)) {
+      req.resume()
+      return sendJson(res, 200, { id, existing: true })
+    }
+    if (receiving.has(id) || [...jobs.values()].some(job => job.videoId === id && ['running', 'queued'].includes(job.status))) {
+      throw new AppError('job_active', null, 409)
+    }
+    const dirs = dirsOf()
+    const tmp = mkdtempSync(path.join(dirs.tmp, 'import-'))
+    receiving.add(id)
+    const filename = `videos/${id}${ext}`
+    const thumbnail = coverSize ? `thumbnails/${id}${coverExt}` : null
+    const saved = []
+    try {
+      // The optional bounded cover precedes the media stream.
+      const cover = Buffer.alloc(coverSize)
+      let offset = 0
+      async function* media() {
+        for await (const chunk of req) {
+          const n = Math.min(chunk.length, coverSize - offset)
+          if (n) offset += chunk.copy(cover, offset, 0, n)
+          if (n < chunk.length) yield chunk.subarray(n)
+        }
+      }
+      const tempFile = path.join(tmp, 'media')
+      await pipeline(media(), createWriteStream(tempFile))
+      if (statSync(tempFile).size !== size) throw new AppError('invalid_upload')
+      const target = resolveInside(dirs.root, filename)
+      if (existsSync(target) || (thumbnail && existsSync(resolveInside(dirs.root, thumbnail)))) throw new AppError('file_exists', null, 409)
+      await storeTemporaryFile(tempFile, target)
+      saved.push(target)
+      if (thumbnail) {
+        const image = resolveInside(dirs.root, thumbnail)
+        writeFileSync(image, cover, { flag: 'wx' })
+        saved.push(image)
+      }
+      writeLibrary([...readLibrary(), {
+        id, type, url: source.url, mime, size, filename, thumbnail,
+        title: cleanText(meta.title, 300), channel: cleanText(meta.channel, 200) || null,
+        duration: Number.isFinite(meta.duration) ? meta.duration : null, createdAt: new Date().toISOString(),
+      }])
+    } catch (error) {
+      for (const file of saved) rmSync(file, { force: true })
+      throw error
+    } finally {
+      receiving.delete(id)
+      rmSync(tmp, { recursive: true, force: true })
+    }
+    sendJson(res, 201, { id, existing: false })
+  }
+
   async function handleApi(req, res, url) {
     const segments = url.pathname.slice(API_PREFIX.length).split('/').filter(Boolean)
+
+    if (req.method === 'POST' && url.pathname === '/api/upload') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const { id } = await readJsonBody(req)
+      sendJson(res, 200, await uploadItem(id))
+      return
+    }
 
     if (req.method === 'GET' && segments.length === 1 && segments[0] === 'videos') {
       sendJson(res, 200, { videos: listVideos() })
@@ -1099,6 +1221,10 @@ export function createApp(overrides = {}) {
         sendHealth(res)
         return
       }
+      if (req.method === 'POST' && url.pathname === '/api/import') {
+        await importItem(req, res)
+        return
+      }
       if (!isAuthorized(req, res)) return
       if (url.pathname.startsWith(API_PREFIX)) {
         await handleApi(req, res, url)
@@ -1141,6 +1267,7 @@ export function createApp(overrides = {}) {
 export async function startServer(overrides = {}) {
   const app = createApp(overrides)
   const server = createServer(app.handler)
+  server.requestTimeout = 3600000
   const { host, port } = app.options
   await new Promise((resolve, reject) => {
     const onError = error => {

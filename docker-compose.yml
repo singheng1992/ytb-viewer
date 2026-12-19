@@ -10,6 +10,8 @@ services:
       - "127.0.0.1:8787:3000"
     environment:
       DATA_DIR: /data
+      CLOUD_URL: ${CLOUD_URL:-}
+      UPLOAD_TOKEN: ${UPLOAD_TOKEN:-}
       # BASIC_AUTH_USER: admin
       # BASIC_AUTH_PASSWORD: change-me
       # MAX_CONCURRENT: "2"

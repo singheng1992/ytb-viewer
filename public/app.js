@@ -23,6 +23,7 @@
     jobsSignature: '',
     url: '',
     submitting: false,
+    uploadProgress: '',
     formError: null,
     notice: null,
     selected: new Set(),
@@ -50,6 +51,10 @@
     unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
     invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
     ffmpeg_required: '下载 MP3 音频需要在服务器安装 ffmpeg。',
+    upload_config: '请配置接收端的 HTTPS 地址 CLOUD_URL 和上传令牌 UPLOAD_TOKEN。',
+    upload_denied: '接收端拒绝上传，请检查两端的 UPLOAD_TOKEN。',
+    upload_size: '文件超过接收端或反向代理的大小限制。',
+    upload_failed: '上传失败，请检查接收端地址、网络和可用空间。',
     invalid_json: '请求内容无法解析。',
     body_too_large: '请求内容过大。',
     nothing_selected: '请先选择要操作的项目。',
@@ -523,12 +528,17 @@
             <span>全选</span>
           </label>
           <span class="selected-count" aria-live="polite">已选 ${selectedCount} 个</span>
+          <button type="button" class="btn btn-primary btn-small" data-action="upload-selected" data-focus="upload-selected"
+            ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete ? 'disabled' : ''}>
+            <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-7 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
+            ${state.uploadProgress || '上传'}
+          </button>
           <button
             type="button"
             class="btn btn-danger btn-small"
             data-action="delete-selected"
             data-focus="delete-selected"
-            ${selectedCount === 0 || state.deleting ? 'disabled' : ''}
+            ${selectedCount === 0 || state.deleting || state.uploadProgress ? 'disabled' : ''}
           >${ICONS.trash}删除所选</button>
         </div>
       </div>
@@ -788,6 +798,33 @@
     }
   }
 
+  async function uploadSelected() {
+    if (state.uploadProgress || state.deleting || state.confirmDelete || !state.selected.size) return
+    const ids = [...state.selected]
+    let uploaded = 0
+    let skipped = 0
+    let failure = ''
+    clearNotice()
+    for (const [i, id] of ids.entries()) {
+      state.uploadProgress = `上传中 ${i + 1}/${ids.length}`
+      renderBackground()
+      try {
+        const result = await api('/upload', postJson({ id }))
+        if (result.existing) skipped++
+        else uploaded++
+        state.selected.delete(id)
+      } catch (error) {
+        failure = errorText(error)
+        if (['upload_config', 'upload_denied'].includes(error.code)) break
+      }
+    }
+    state.uploadProgress = ''
+    const remaining = ids.length - uploaded - skipped
+    const summary = `已上传 ${uploaded} 项，跳过已有 ${skipped} 项。`
+    applyNotice(failure ? 'error' : 'success', remaining ? `${summary}还有 ${remaining} 项未上传。${failure}` : summary)
+    renderBackground()
+  }
+
   function toggleOne(videoId, checked) {
     if (checked) state.selected.add(videoId)
     else state.selected.delete(videoId)
@@ -962,6 +999,10 @@
     }
     if (action === 'refresh-library') {
       void loadVideos(false)
+      return
+    }
+    if (action === 'upload-selected') {
+      void uploadSelected()
       return
     }
     if (action === 'delete-selected') {
