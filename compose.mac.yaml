@@ -1,0 +1,4 @@
+services:
+  ytb-viewer:
+    volumes:
+      - "${HOME:?Set HOME}/Movies/YouTube:/data/videos"

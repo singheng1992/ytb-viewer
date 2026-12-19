@@ -35,6 +35,21 @@ docker compose down                 # 停止服务，保留 ./data 目录
 
 从旧版升级时，原 `ytb-data` 命名卷不会自动迁移。如需保留库存，请先停止旧容器，将旧卷内容复制到 Compose 文件旁的空目录 `./data`，确保容器用户有写入权限，再启动新版。确认数据完整前请保留旧卷。
 
+## Mac 本地下载与夸克网盘
+
+在 Mac 上运行 Docker Desktop 或 OrbStack，在项目目录执行：
+
+```bash
+mkdir -p "$HOME/Movies/YouTube"
+docker compose -f docker-compose.yml -f compose.mac.yaml up -d --build
+```
+
+此配置将 `~/Movies/YouTube` 挂载到 `/data/videos`。请使用专用目录，视频和 MP3 都会保存在这里，封面、索引和下载临时文件仍在项目的 `./data` 中。以后启动也要带上这两个 `-f` 参数。
+
+已有库存时，先停止服务，将 `./data/videos` 中的文件复制到空的 `~/Movies/YouTube`，保留 `./data/library.json` 和封面。挂载不会自动搬迁旧文件。
+
+在夸克网盘 Mac 客户端中，如支持文件夹自动备份，选择 `~/Movies/YouTube` 并确认删除本地文件不会同步删除云端副本。否则可手动上传该文件夹。应用本身不登录夸克，也不确认上传状态。删除库存条目会删除对应的 Mac 本地文件。
+
 ## 配置
 
 在 `docker-compose.yml` 的 `environment` 中修改：
