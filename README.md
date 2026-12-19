@@ -1,8 +1,8 @@
-# ytb-viewer · YouTube 视频库
+# ytb-viewer · YouTube 与 Bilibili 视频库
 
-独立部署的 YouTube 视频库：粘贴视频链接下载、在浏览器中直接观看、按封面、标题和创建时间管理视频，并支持多选批量删除。
+独立部署的视频库：粘贴 YouTube 或 Bilibili 视频链接下载、在浏览器中直接观看、按封面、标题和创建时间管理视频，并支持多选批量删除。
 
-项目不再依赖 DSH：服务端使用 Node.js 内置模块，**没有 npm 运行时依赖**；`yt-dlp` 和 `ffmpeg` 由 Docker 镜像提供，数据保存在独立的数据卷中。
+项目不再依赖 DSH：服务端使用 Node.js 内置模块，**没有 npm 运行时依赖**；`yt-dlp` 和 `ffmpeg` 由 Docker 镜像提供，数据保存在宿主机的 `./data` 目录中。
 
 仓库：<https://github.com/singheng1992/ytb-viewer>
 
@@ -13,7 +13,7 @@
 - **多选删除**：支持单条勾选、全选、取消全选；删除前确认，确认后同时移除视频文件、封面和库存记录。
 - **独立部署**：Node.js 服务 + 静态 Web 页面，一条 `docker compose` 命令启动；`yt-dlp`、`ffmpeg` 和可选择代理都在容器内配置。
 - **可选访问保护**：默认仅绑定本机 `127.0.0.1`；开启 `BASIC_AUTH_PASSWORD` 后启用 HTTP Basic Auth。
-- **本地数据**：视频、封面、`library.json` 持久化在 `/data` 卷中。
+- **本地数据**：宿主机的 `./data` 挂载到容器的 `/data`，保存视频、封面和 `library.json`。
 - **响应式界面**：自动适配浅色/深色主题和窄屏设备。
 
 ## 快速开始
@@ -30,10 +30,10 @@ docker compose up -d --build
 
 ```bash
 docker compose logs -f ytb-viewer   # 查看日志
-docker compose down                 # 停止服务，ytb-data 卷仍然保留
+docker compose down                 # 停止服务，保留 ./data 目录
 ```
 
-视频、封面和库存记录保存在 Compose 创建的 `ytb-data` 卷中（完整名称通常为 `<项目名>_ytb-data`，例如 `ytb-viewer_ytb-data`）。`docker compose down -v` 会同时删除数据卷，请谨慎使用。
+从旧版升级时，原 `ytb-data` 命名卷不会自动迁移。如需保留库存，请先停止旧容器，将旧卷内容复制到 Compose 文件旁的空目录 `./data`，确保容器用户有写入权限，再启动新版。确认数据完整前请保留旧卷。
 
 ## 配置
 
@@ -71,7 +71,7 @@ environment:
 services:
   ytb-viewer:
     volumes:
-      - ytb-data:/data
+      - ./data:/data
       - ./cookies.txt:/run/secrets/yt-dlp-cookies.txt:ro
     environment:
       YTDLP_ARGS: '["--cookies","/run/secrets/yt-dlp-cookies.txt"]'
@@ -79,10 +79,10 @@ services:
 
 ## 网络与限制
 
-- 服务端需要能访问 YouTube；封面优先使用 `yt-dlp` 在下载时写出的缩略图，因此也会走 `YTDLP_ARGS` 中的代理/cookies 配置。缩略图获取失败时，界面会显示本地占位图。
+- 服务端需要能访问对应的视频平台；封面优先使用 `yt-dlp` 在下载时写出的缩略图，因此也会走 `YTDLP_ARGS` 中的代理/cookies 配置。缩略图获取失败时，界面会显示本地占位图。
 - 服务端默认给 `yt-dlp` 传入 `--js-runtimes node`，使用镜像内的 Node.js 运行时处理 YouTube 的 JavaScript 挑战；Dockerfile 安装的是 `yt-dlp[default]`。
 - 如果当前网络无法访问 YouTube，下载会失败并在页面显示 `yt-dlp` 的错误信息。中国大陆等网络环境建议配置 `YTDLP_ARGS` 代理，或使用可访问 YouTube 的部署机器。
-- 只支持单个 YouTube 视频链接，不下载播放列表。
+- 支持单个 YouTube 视频和 Bilibili 的 BV、av 视频页链接，不下载播放列表。B 站分 P 视频可用 `?p=2` 指定第二集，默认下载第一集。
 - Docker 镜像包含 `ffmpeg`，默认下载最佳视频流和音频流并合并为 MP4；本地不使用 Docker 且没有 `ffmpeg` 时，只下载音视频合一的渐进格式（通常最高 720p）。
 - 下载任务队列只保存在内存中，服务重启后未完成的任务会丢失；启动时会清理临时目录。已完成的视频不受影响。
 - 请以单实例方式运行，不要多个容器同时挂载同一个 `DATA_DIR`。

@@ -1,5 +1,5 @@
 /**
- * Standalone YouTube library server.
+ * Standalone YouTube and Bilibili library server.
  *
  * The process owns one HTTP port and the `/data` directory:
  *
@@ -27,6 +27,8 @@ import {
 import { createServer } from 'node:http'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { copyFile } from 'node:fs/promises'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = path.join(HERE, 'public')
@@ -84,18 +86,12 @@ function isYouTubeHost(hostname) {
     || hostname.endsWith('.youtube-nocookie.com')
 }
 
-/**
- * Extract a YouTube video id from a watch, share, Shorts, live, or embed URL.
- * Links without a scheme are accepted when they start with a YouTube host.
- * @param {unknown} input - user supplied URL.
- * @returns {string} the 11-character video id.
- */
-export function parseYouTubeVideoId(input) {
+function parseVideoUrl(input) {
   if (typeof input !== 'string') throw new AppError('invalid_url')
   let text = input.trim().replace(/^<+|>+$/g, '')
   if (text.length === 0) throw new AppError('invalid_url')
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(text)) {
-    if (/^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com)\//i.test(text)) {
+    if (/^(?:(?:www|m|music)\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com|bilibili\.com)\//i.test(text)) {
       text = `https://${text}`
     }
   }
@@ -106,6 +102,14 @@ export function parseYouTubeVideoId(input) {
     throw new AppError('invalid_url')
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new AppError('invalid_url')
+  return url
+}
+
+export function parseYouTubeVideoId(input) {
+  return youtubeId(parseVideoUrl(input))
+}
+
+function youtubeId(url) {
   const host = url.hostname.toLowerCase()
   if (!isYouTubeHost(host)) throw new AppError('invalid_url')
   const parts = url.pathname.split('/').filter(Boolean)
@@ -119,6 +123,23 @@ export function parseYouTubeVideoId(input) {
   }
   if (typeof id !== 'string' || !VIDEO_ID.test(id)) throw new AppError('invalid_url')
   return id
+}
+
+function parseVideo(input) {
+  const url = parseVideoUrl(input)
+  if (['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'].includes(url.hostname)) {
+    const match = /^\/video\/(BV[A-Za-z0-9]{10}|av[1-9]\d{0,18})\/?$/.exec(url.pathname)
+    const page = url.searchParams.get('p') ?? '1'
+    if (!match || !/^[1-9]\d{0,5}$/.test(page)) throw new AppError('invalid_url')
+    const id = match[1]
+    return {
+      videoId: `bilibili-${id}${page === '1' ? '' : `-p${page}`}`,
+      url: `https://www.bilibili.com/video/${id}${page === '1' ? '' : `?p=${page}`}`,
+      platform: 'Bilibili',
+    }
+  }
+  const videoId = youtubeId(url)
+  return { videoId, url: canonicalVideoUrl(videoId), platform: 'YouTube' }
 }
 
 function canonicalVideoUrl(id) {
@@ -188,6 +209,16 @@ function toErrorPayload(error) {
   return {
     code: 'internal_error',
     detail: cleanDetail(error instanceof Error ? error.message : String(error)),
+  }
+}
+
+async function storeTemporaryFile(source, target) {
+  try {
+    renameSync(source, target)
+  } catch (error) {
+    if (error.code !== 'EXDEV') throw error
+    // The job's finally block removes the source after a cross-device copy.
+    await copyFile(source, target)
   }
 }
 
@@ -624,18 +655,19 @@ export function createApp(overrides = {}) {
     return candidates[0]?.file ?? null
   }
 
-  async function saveThumbnail(videoId, dirs, tmpDir) {
+  async function saveThumbnail({ videoId, platform }, dirs, tmpDir) {
     const localThumbnail = findDownloadedThumbnail(tmpDir)
     if (localThumbnail) {
       try {
         const extension = path.extname(localThumbnail).toLowerCase()
         const filename = `${videoId}${extension}`
-        renameSync(localThumbnail, path.join(dirs.thumbnails, filename))
+        await storeTemporaryFile(localThumbnail, path.join(dirs.thumbnails, filename))
         return `thumbnails/${filename}`
       } catch (error) {
         logWarning(`could not save the yt-dlp thumbnail: ${error instanceof Error ? error.message : String(error)}`)
       }
     }
+    if (platform !== 'YouTube') return null
     for (const thumbnailName of ['maxresdefault.jpg', 'hqdefault.jpg']) {
       const url = `https://i.ytimg.com/vi/${encodeURIComponent(videoId)}/${thumbnailName}`
       try {
@@ -671,7 +703,7 @@ export function createApp(overrides = {}) {
       mkdirSync(tmpDir, { recursive: true })
       const ytDlp = resolveYtDlp()
       const info = await fetchVideoInfo(ytDlp, job.url)
-      const title = cleanText(info.title, 300) || `YouTube ${job.videoId}`
+      const title = cleanText(info.title, 300) || `${job.platform} ${job.videoId}`
       const channel = cleanText(info.channel || info.uploader, 200) || null
       const duration = typeof info.duration === 'number' && Number.isFinite(info.duration)
         ? Math.max(0, Math.round(info.duration))
@@ -688,8 +720,8 @@ export function createApp(overrides = {}) {
       const relative = `videos/${job.videoId}.${extension}`
       targetAbs = resolveInside(dirs.root, relative)
       rmSync(targetAbs, { force: true })
-      renameSync(file, targetAbs)
-      const thumbnail = await saveThumbnail(job.videoId, dirs, tmpDir)
+      await storeTemporaryFile(file, targetAbs)
+      const thumbnail = await saveThumbnail(job, dirs, tmpDir)
       if (thumbnail) thumbnailAbs = resolveInside(dirs.root, thumbnail)
       const record = {
         id: job.videoId,
@@ -736,7 +768,7 @@ export function createApp(overrides = {}) {
 
   function startDownload(rawUrl) {
     if (disposed) throw new AppError('internal_error', 'the server is shutting down', 500)
-    const videoId = parseYouTubeVideoId(rawUrl)
+    const { videoId, url, platform } = parseVideo(rawUrl)
     const existing = readLibrary().find(record => record.id === videoId)
     if (existing) return { existing: publicVideo(existing) }
     for (const job of jobs.values()) {
@@ -749,7 +781,8 @@ export function createApp(overrides = {}) {
     const job = {
       id: `job-${Date.now().toString(36)}-${jobSequence.toString(36)}`,
       videoId,
-      url: canonicalVideoUrl(videoId),
+      url,
+      platform,
       status: 'queued',
       phase: 'queued',
       progress: 0,

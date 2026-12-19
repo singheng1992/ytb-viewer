@@ -18,7 +18,4 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
-      - ytb-data:/data
-
-volumes:
-  ytb-data:
+      - ./data:/data

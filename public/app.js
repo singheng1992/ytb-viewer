@@ -48,14 +48,14 @@
   const ERROR_MESSAGES = {
     network: '无法连接到服务，请检查网络或确认服务正在运行。',
     unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
-    invalid_url: '请输入有效的 YouTube 视频链接。',
+    invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
     invalid_json: '请求内容无法解析。',
     body_too_large: '请求内容过大。',
     nothing_selected: '请先选择要操作的项目。',
     not_found: '找不到请求的内容。',
     library_corrupt: '库存文件已损坏，请检查服务端的 data/library.json。',
     ytdlp_not_found: '服务端找不到 yt-dlp，请确认容器镜像或 YTDLP_PATH 配置。',
-    metadata_failed: '无法读取视频信息。请确认服务端网络可以访问 YouTube；如需代理，可在 YTDLP_ARGS 中配置 --proxy。',
+    metadata_failed: '无法读取视频信息。请检查服务器能否访问该视频，以及视频是否需要登录。',
     download_failed: '下载失败。若服务端网络受限，可在 YTDLP_ARGS 中配置 --proxy。',
     no_compatible_format: '这个视频没有可在无 ffmpeg 时保存的音视频合一格式。请安装 ffmpeg 后重试。',
     spawn_failed: '无法启动 yt-dlp 进程。',
@@ -334,10 +334,9 @@
     const failedJobs = state.jobs.filter(job => job.status === 'error')
     const formHtml = `
       <div class="card">
-        <h2 class="section-title">下载 YouTube 视频</h2>
-        <p class="muted">粘贴视频链接，下载完成后会保存到本地库存。</p>
+        <h2 class="section-title">下载视频</h2>
         <form class="form" id="download-form" novalidate>
-          <label class="field-label" for="video-url">YouTube 视频链接</label>
+          <label class="field-label" for="video-url">YouTube 或 Bilibili 视频链接</label>
           <div class="form-row">
             <input
               id="video-url"
@@ -347,7 +346,7 @@
               inputmode="url"
               autocomplete="off"
               spellcheck="false"
-              placeholder="https://www.youtube.com/watch?v=…"
+              placeholder="粘贴 YouTube 或 B 站视频链接"
               value="${escapeHtml(state.url)}"
               aria-invalid="${state.formError ? 'true' : 'false'}"
               aria-describedby="${describedBy}"
@@ -464,7 +463,7 @@
         <div class="state">
           <span class="state-icon">${ICONS.film}</span>
           <h2>库存还是空的</h2>
-          <p>下载的 YouTube 视频会显示在这里，包含封面、标题和创建时间。</p>
+          <p>暂无已下载的视频。</p>
           <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">去下载</button>
         </div>
       `
@@ -696,7 +695,7 @@
     if (state.submitting) return
     const raw = state.url.trim()
     if (raw.length === 0) {
-      state.formError = '请先粘贴 YouTube 视频链接。'
+      state.formError = '请先粘贴视频链接。'
       render({ key: 'url-input', selection: 'end' })
       return
     }

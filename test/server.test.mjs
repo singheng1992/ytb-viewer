@@ -148,7 +148,7 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(page.headers.get('content-type') || '', /text\/html/)
     assert.match(page.headers.get('content-security-policy') || '', /default-src 'self'/)
     const html = await page.text()
-    assert.match(html, /YouTube 视频库/)
+    assert.match(html, /YouTube 与 Bilibili 视频库/)
     assert.match(html, /id="content"/)
     assert.match(html, /src="\/app\.js"/)
 
@@ -169,6 +169,37 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.equal(missing.status, 404)
     const traversal = await fetch(`${app.url}/..%2findex.js`)
     assert.equal(traversal.status, 404)
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('Bilibili downloads strip tracking, deduplicate and preserve separate parts', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-test-'))
+  const app = await launch({
+    dataDir: path.join(workspace, 'data'),
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource({ writeThumbnail: false })),
+  })
+  const submit = async url => (await fetch(`${app.url}/api/download`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ url }),
+  })).json()
+  try {
+    const base = 'https://www.bilibili.com/video/BV18Ekxz5ENM'
+    const { job } = await submit(`${base}?vd_source=abc&spm_id_from=333.788.player.switch`)
+    assert.equal(job.url, base)
+    const completed = await waitForJob(app.url, job.id)
+    assert.equal(completed.status, 'done', JSON.stringify(completed.error))
+    const { existing } = await submit(`${base}/?p=1`)
+    assert.equal(existing.id, job.videoId)
+    assert.equal(existing.hasThumbnail, false)
+    assert.equal((await fetch(`${app.url}/api/videos/${existing.id}/stream`)).status, 200)
+    const second = await submit(`${base}?p=2&foo=bar`)
+    assert.notEqual(second.job.videoId, job.videoId)
+    assert.equal(second.job.url, `${base}?p=2`)
+    assert.equal((await waitForJob(app.url, second.job.id)).status, 'done')
+    assert.equal((await submit(`${base}?p=0`)).error.code, 'invalid_url')
+    assert.equal((await submit('https://www.bilibili.com.evil.example/video/BV18Ekxz5ENM')).error.code, 'invalid_url')
   } finally {
     await app.close()
     rmSync(workspace, { recursive: true, force: true })
@@ -203,7 +234,7 @@ test('downloads, lists, streams, and deletes a video', async () => {
     })).json()
     assert.equal(started.job.videoId, TEST_VIDEO_ID)
     const job = await waitForJob(app.url, started.job.id)
-    assert.equal(job.status, 'done')
+    assert.equal(job.status, 'done', JSON.stringify(job.error))
     assert.equal(job.title, 'Test video')
     assert.equal(job.progress, 100)
 
