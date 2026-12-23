@@ -423,6 +423,15 @@ button {
   outline-offset: 2px;
 }
 
+.summary-panel:focus {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.summary-panel:focus:not(:focus-visible) {
+  outline: none;
+}
+
 .cover:focus-visible {
   outline-offset: -3px;
 }
@@ -608,6 +617,10 @@ button {
   gap: 14px;
 }
 
+.library-type-tabs {
+  align-self: flex-start;
+}
+
 .library-head-main {
   min-width: 0;
 }
@@ -692,6 +705,117 @@ button {
   display: flex;
   flex: none;
   gap: 8px;
+}
+
+.summary-panel {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  box-shadow: var(--shadow-sm);
+}
+
+.summary-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.summary-heading {
+  min-width: 0;
+}
+
+.summary-heading .muted {
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.summary-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.spinner-small {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-width: 2px;
+}
+
+.summary-results {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.summary-result {
+  min-width: 0;
+}
+
+.summary-result h3 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 650;
+}
+
+.subtitle-output,
+.summary-output {
+  width: 100%;
+  height: 300px;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.subtitle-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 6px;
+  line-height: 1.5;
+}
+
+.subtitle-output {
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.subtitle-line:last-child {
+  margin-bottom: 0;
+}
+
+.subtitle-time {
+  flex: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+
+.summary-placeholder {
+  margin: 0;
+  color: var(--text-muted);
 }
 
 .grid {
@@ -999,6 +1123,85 @@ button {
   margin-top: -6px;
 }
 
+.player-analysis {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 14px;
+}
+
+.player-summary,
+.player-subtitles {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.player-summary h3,
+.player-subtitles h3 {
+  margin: 0;
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 650;
+}
+
+.player-summary-output {
+  max-height: 320px;
+  margin: 0;
+  padding: 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.player-subtitle-output {
+  max-height: 320px;
+  padding: 10px 12px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+}
+
+.player-subtitle-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.player-subtitle-line:last-child {
+  margin-bottom: 0;
+}
+
+.player-subtitle-line.is-active {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--text);
+  font-weight: 700;
+}
+
+.player-subtitle-time {
+  flex: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  line-height: 20px;
+}
+
 @media (hover: hover) {
   .tab:hover {
     color: var(--text);
@@ -1079,6 +1282,23 @@ button {
 
   .grid {
     grid-template-columns: 1fr;
+  }
+
+  .summary-panel {
+    padding: 16px;
+  }
+
+  .summary-results {
+    grid-template-columns: 1fr;
+  }
+
+  .player-analysis {
+    grid-template-columns: 1fr;
+  }
+
+  .subtitle-output,
+  .summary-output {
+    height: 260px;
   }
 }
 

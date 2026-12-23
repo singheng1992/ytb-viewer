@@ -9,7 +9,10 @@
 ## 功能
 
 - **下载**：粘贴 YouTube 或 Bilibili 视频链接，选择「下载视频」或「下载音频」。音频需使用 ffmpeg 转为 MP3，同一链接的视频和音频可分别保存、播放和删除。按回车默认下载视频。
-- **库存**：按创建时间倒序展示封面、标题、时长、文件大小和创建时间；点击封面或标题即可在页面内播放。
+- **库存**：分为「视频」和「音频」两个页签，分别按创建时间倒序展示封面、标题、时长、文件大小和创建时间；点击封面或标题即可在页面内播放。
+- **视频转音频**：在视频页签选中一个视频，点击「转为音频」即可提取 MP3 并复用视频封面；已有音频不会重复转换。
+- **内容识别**：在音频页签选中一个音频，使用 OpenAI 兼容 ASR 模型识别字幕，再通过兼容对话模型流式生成内容总结；结果会自动保存，重新选中音频即可查看。
+- **播放页识别结果**：音频播放页会展示已保存的内容总结，并根据播放或拖动进度自动滚动字幕，将当前字幕行高亮加粗。
 - **多选删除**：支持单条勾选、全选、取消全选；删除前确认，确认后同时移除视频文件、封面和库存记录。
 - **独立部署**：Node.js 服务 + 静态 Web 页面，一条 `docker compose` 命令启动；`yt-dlp`、`ffmpeg` 和可选择代理都在容器内配置。
 - **可选访问保护**：默认仅绑定本机 `127.0.0.1`；开启 `BASIC_AUTH_PASSWORD` 后启用 HTTP Basic Auth。
@@ -60,11 +63,15 @@ docker compose -f docker-compose.yml -f compose.mac.yaml up -d --build
 
 ## 配置
 
-在 `docker-compose.yml` 的 `environment` 中修改：
+先复制样例文件，再按需修改 `.env`。Docker Compose 会自动读取该文件；`.env` 已被 Git 忽略，不要提交真实密钥。
+
+```bash
+cp .env.example .env
+```
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`tmp/` 和 `library.json` |
+| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`summaries/`、`tmp/` 和 `library.json` |
 | `HOST` | `0.0.0.0` | 容器内监听地址 |
 | `PORT` | `3000` | 容器内监听端口 |
 | `MAX_CONCURRENT` | `2` | 同时进行的下载任务数，范围 1–4 |
@@ -74,6 +81,16 @@ docker compose -f docker-compose.yml -f compose.mac.yaml up -d --build
 | `YTDLP_ARGS` | 空 | 追加给 `yt-dlp` 的 JSON 字符串数组 |
 | `BASIC_AUTH_USER` | `admin` | Basic Auth 用户名 |
 | `BASIC_AUTH_PASSWORD` | 空 | 设置后启用 Basic Auth；为空表示关闭 |
+| `ASR_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 ASR 服务的基础地址，需包含 `/v1` |
+| `ASR_API_KEY` | 空 | ASR API 密钥；本地服务不要求认证时可留空 |
+| `ASR_MODEL` | `whisper-1` | 用于 `POST /v1/audio/transcriptions` 的语音识别模型 |
+| `ASR_RESPONSE_FORMAT` | 自动 | ASR 响应格式；`whisper-1` 默认 `verbose_json`，`gpt-4o*` 默认 `json`，可手动覆盖 |
+| `ASR_PROMPT` | 空 | 可选 ASR 提示词，用于提供音频上下文、专有名词或术语 |
+| `CHAT_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容对话服务的基础地址，需包含 `/v1` |
+| `CHAT_API_KEY` | 空 | 对话模型 API 密钥；本地服务不要求认证时可留空 |
+| `CHAT_MODEL` | `gpt-4o-mini` | 用于 `POST /v1/chat/completions` 的内容总结模型 |
+| `CHAT_SYSTEM_PROMPT` | 见 `.env.example` | 对话模型的系统提示词；留空时不发送 system 消息 |
+| `CHAT_USER_PROMPT` | 见 `.env.example` | 用户提示词模板，必须包含 `{{transcript}}`，可选 `{{title}}` |
 
 示例：启用认证、调整并发数、使用宿主机代理：
 
@@ -87,6 +104,29 @@ environment:
 ```
 
 `docker-compose.yml` 已经加入 `host.docker.internal:host-gateway`，容器内可以访问宿主机上的代理端口。
+
+### 字幕识别与内容总结
+
+配置 ASR 和对话模型后重新创建容器。例如在 Compose 文件旁的 `.env` 中设置（不要提交真实密钥）：
+
+```dotenv
+ASR_BASE_URL=https://api.openai.com/v1
+ASR_API_KEY=your-asr-api-key
+ASR_MODEL=whisper-1
+CHAT_BASE_URL=https://api.openai.com/v1
+CHAT_API_KEY=your-chat-api-key
+CHAT_MODEL=gpt-4o-mini
+CHAT_SYSTEM_PROMPT=你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。
+CHAT_USER_PROMPT=视频标题：{{title}}\n\n字幕内容：\n{{transcript}}
+```
+
+ASR 与对话服务可以使用不同供应商。基础地址不要重复添加接口路径；服务端分别请求 `${ASR_BASE_URL}/audio/transcriptions` 和 `${CHAT_BASE_URL}/chat/completions`。对话请求启用 `stream: true`，页面以 NDJSON 接收字幕分段和总结增量。使用 `gpt-4o-transcribe` 等模型时会自动改用它们支持的 `json` 响应；这类响应没有时间分段时，页面显示完整识别文本。
+
+提示词均可通过 `.env` 修改。`CHAT_USER_PROMPT` 中的 `{{title}}` 会替换为媒体标题，`{{transcript}}` 会替换为完整字幕；模板必须保留 `{{transcript}}`。提示词中的 `\n` 会转换为换行，`ASR_PROMPT` 留空时不会发送该字段。
+
+在库存的「音频」页签中只选择一项，点击「上传」右侧的「内容识别」。已有 MP3 会直接发送给 ASR 服务；通过服务端接口处理视频时，会先由 ffmpeg 提取并压缩为 16 kHz 单声道 MP3。识别期间按钮显示「识别中…」，随后显示「总结中…」；字幕和内容总结会流式展示。模型上下文长度、音频大小限制及可用模型由所选供应商决定。
+
+识别成功的字幕和总结保存在 `DATA_DIR/summaries/<媒体ID>.json`，服务重启后仍然保留。选中带有已保存结果的音频时会自动加载，无需重新调用模型；再次点击「内容识别」可重新生成并替换结果。删除媒体时，对应的识别结果也会删除。
 
 如果需要登录态或 cookies，可以把 cookies 文件挂载进容器，再通过参数指定：
 
@@ -161,7 +201,10 @@ npm test
 - `POST /api/delete`（`{ "ids": ["..."] }`）
 - `GET /api/videos/:id/thumbnail`
 - `GET /api/videos/:id/stream`（支持 `Range`）
+- `POST /api/videos/:id/audio`（将库存视频转换为 MP3，返回音频库存记录）
+- `GET /api/videos/:id/summary`（读取已保存的字幕、内容总结、模型名称和保存时间）
+- `POST /api/videos/:id/summary`（NDJSON 流式返回字幕分段、总结增量、状态和错误）
 
 ## 测试
 
-`npm test` 使用假的 `yt-dlp` 验证下载任务、库存、封面、Range 播放、批量删除、失败处理、超时和 Basic Auth，不访问真实 YouTube。真实下载能力取决于部署环境能否访问 YouTube，以及 `yt-dlp` 的当前可用性。
+`npm test` 使用假的 `yt-dlp` 和本地模拟 OpenAI 兼容服务，验证下载任务、库存、封面、Range 播放、批量删除、字幕与总结流式输出、中断清理、失败处理、超时和 Basic Auth，不访问真实 YouTube 或模型服务。真实下载能力取决于部署环境能否访问 YouTube，以及 `yt-dlp` 的当前可用性。

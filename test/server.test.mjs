@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -164,6 +165,21 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /download-form/)
     assert.match(source, /下载视频/)
     assert.match(source, /下载音频/)
+    assert.match(source, /内容总结/)
+    assert.match(source, /内容识别/)
+    assert.match(source, /转为音频/)
+    assert.match(source, /转换中/)
+    assert.match(source, /data-action="convert-audio"/)
+    assert.match(source, /识别中/)
+    assert.match(source, /loadSavedSummary/)
+    assert.match(source, /loadPlayerSummary/)
+    assert.match(source, /timeupdate/)
+    assert.match(source, /player-subtitle-line/)
+    assert.match(source, /player-summary-output/)
+    assert.match(source, /playerSummaryText/)
+    assert.match(source, /is-active/)
+    assert.match(source, /data-action="library-type"/)
+    assert.match(source, /state\.libraryType === 'audio'/)
     new Function(source)
 
     const styles = await fetch(`${app.url}/styles.css`)
@@ -254,6 +270,70 @@ test('MP3 and video downloads coexist and can be deleted independently', async (
   }
 })
 
+test('library videos convert to reusable MP3 records with the existing cover', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-convert-'))
+  const dataDir = path.join(workspace, 'data')
+  const countFile = path.join(workspace, 'ffmpeg-conversions')
+  const convertedMp3 = Buffer.from('FAKE-CONVERTED-MP3')
+  const fakeFfmpeg = writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}
+const { existsSync, readFileSync, writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+const countFile = ${JSON.stringify(countFile)}
+const count = existsSync(countFile) ? Number(readFileSync(countFile, 'utf8')) : 0
+writeFileSync(countFile, String(count + 1))
+writeFileSync(args[args.length - 1], ${JSON.stringify(convertedMp3.toString('utf8'))})
+`)
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+  })
+  try {
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    assert.equal((await waitForJob(app.url, started.job.id)).status, 'done')
+
+    const response = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/audio`, { method: 'POST' })
+    assert.equal(response.status, 201)
+    const { audio, existing } = await response.json()
+    assert.equal(existing, false)
+    assert.equal(audio.id, `audio-${TEST_VIDEO_ID}`)
+    assert.equal(audio.type, 'audio')
+    assert.equal(audio.title, 'Test video')
+    assert.equal(audio.channel, 'Test channel')
+    assert.equal(audio.duration, 42)
+    assert.equal(audio.mime, 'audio/mpeg')
+    assert.equal(audio.size, convertedMp3.length)
+    assert.equal(audio.hasThumbnail, true)
+
+    const listed = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.equal(listed.videos.length, 2)
+    assert.equal(listed.videos[0].id, audio.id)
+    assert.equal((await fetch(`${app.url}/api/videos/${audio.id}/stream`)).headers.get('content-type'), 'audio/mpeg')
+    assert.equal(await (await fetch(`${app.url}/api/videos/${audio.id}/stream`)).text(), convertedMp3.toString('utf8'))
+    assert.deepEqual(
+      Buffer.from(await (await fetch(`${app.url}/api/videos/${audio.id}/thumbnail`)).arrayBuffer()),
+      FAKE_THUMBNAIL,
+    )
+
+    const duplicate = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/audio`, { method: 'POST' })
+    assert.equal(duplicate.status, 200)
+    assert.equal((await duplicate.json()).existing, true)
+    assert.equal(readFileSync(countFile, 'utf8'), '1')
+    const invalid = await fetch(`${app.url}/api/videos/${audio.id}/audio`, { method: 'POST' })
+    assert.equal(invalid.status, 400)
+    assert.equal((await invalid.json()).error.code, 'invalid_type')
+    assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
 test('manual uploads transfer media and cover between libraries without replacing duplicates', async t => {
   const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-transfer-'))
   t.after(() => rmSync(base, { recursive: true, force: true }))
@@ -283,6 +363,186 @@ test('manual uploads transfer media and cover between libraries without replacin
   } finally {
     await src.close()
     await dest.close()
+  }
+})
+
+test('content summaries stream ASR subtitles and chat completion deltas', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-summary-'))
+  const dataDir = path.join(workspace, 'data')
+  const requests = []
+  const provider = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks)
+    requests.push({ url: req.url, headers: req.headers, body })
+    if (req.url === '/v1/audio/transcriptions') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        text: '第一句。第二句。',
+        segments: [
+          { start: 0, end: 1.4, text: '第一句。' },
+          { start: 1.4, end: 2.8, text: '第二句。' },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write('data: {"choices":[\n')
+      res.write('data: {"delta":{"content":"这是"}}]}\n\n')
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '内容总结。' } }] })}\n\n`)
+      res.end('data: [DONE]\n\n')
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
+  const address = provider.address()
+  const baseUrl = `http://127.0.0.1:${address.port}/v1`
+  const fakeFfmpeg = writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}
+const { writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
+`)
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+    asrBaseUrl: baseUrl,
+    asrApiKey: 'asr-secret',
+    asrModel: 'whisper-1',
+    chatBaseUrl: baseUrl,
+    chatApiKey: 'chat-secret',
+    chatModel: 'gpt-4o-mini',
+  })
+  try {
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    assert.equal((await waitForJob(app.url, started.job.id)).status, 'done')
+
+    const response = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, { method: 'POST' })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') || '', /application\/x-ndjson/)
+    assert.equal(response.headers.get('x-accel-buffering'), 'no')
+    const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(events.filter(event => event.type === 'status').map(event => event.phase), ['transcribing', 'summarizing'])
+    assert.deepEqual(events.filter(event => event.type === 'subtitle').map(event => event.text), ['第一句。', '第二句。'])
+    assert.equal(events.filter(event => event.type === 'summary_delta').map(event => event.delta).join(''), '这是内容总结。')
+    assert.equal(events.at(-1).type, 'done')
+
+    assert.equal(requests.length, 2)
+    assert.equal(requests[0].url, '/v1/audio/transcriptions')
+    assert.equal(requests[0].headers.authorization, 'Bearer asr-secret')
+    const multipart = requests[0].body.toString('latin1')
+    assert.match(multipart, /filename="audio\.mp3"/)
+    assert.match(multipart, /name="model"\r\n\r\nwhisper-1/)
+    assert.match(multipart, /name="response_format"\r\n\r\nverbose_json/)
+    assert.match(multipart, /FAKE-EXTRACTED-MP3/)
+    assert.equal(requests[1].url, '/v1/chat/completions')
+    assert.equal(requests[1].headers.authorization, 'Bearer chat-secret')
+    const chat = JSON.parse(requests[1].body.toString('utf8'))
+    assert.equal(chat.model, 'gpt-4o-mini')
+    assert.equal(chat.stream, true)
+    assert.match(chat.messages[0].content, /视频内容总结助手/)
+    assert.match(chat.messages[1].content, /第一句。第二句。/)
+    const savedResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)
+    assert.equal(savedResponse.status, 200)
+    const saved = await savedResponse.json()
+    assert.deepEqual(saved.subtitles.map(segment => segment.text), ['第一句。', '第二句。'])
+    assert.equal(saved.summary, '这是内容总结。')
+    assert.equal(saved.asrModel, 'whisper-1')
+    assert.equal(saved.chatModel, 'gpt-4o-mini')
+    assert.equal(typeof saved.updatedAt, 'string')
+    const savedFile = path.join(dataDir, 'summaries', `${TEST_VIDEO_ID}.json`)
+    assert.equal(existsSync(savedFile), true)
+    const listedWithSummary = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.equal(listedWithSummary.videos[0].hasSummary, true)
+    assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
+
+    app.app.options.asrModel = 'gpt-4o-transcribe'
+    app.app.options.asrPrompt = '术语：DeepSeek\\n第二行'
+    app.app.options.chatSystemPrompt = '自定义系统\\n提示'
+    app.app.options.chatUserPrompt = '标题={{title}}\\n字幕={{transcript}}'
+    const gptResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, { method: 'POST' })
+    assert.equal(gptResponse.status, 200)
+    assert.equal((await gptResponse.text()).includes('"type":"done"'), true)
+    assert.equal(requests.length, 4)
+    const gptMultipart = requests[2].body.toString('latin1')
+    assert.match(gptMultipart, /name="model"\r\n\r\ngpt-4o-transcribe/)
+    assert.match(gptMultipart, /name="response_format"\r\n\r\njson/)
+    assert.match(requests[2].body.toString('utf8'), /name="prompt"\r\n\r\n术语：DeepSeek\r?\n第二行/)
+    const customChat = JSON.parse(requests[3].body.toString('utf8'))
+    assert.equal(customChat.messages[0].content, '自定义系统\n提示')
+    assert.equal(customChat.messages[1].content, '标题=Test video\n字幕=第一句。第二句。')
+    const deleted = await (await fetch(`${app.url}/api/delete`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ids: [TEST_VIDEO_ID] }),
+    })).json()
+    assert.equal(deleted.deleted, 1)
+    assert.equal(existsSync(savedFile), false)
+    assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)).status, 404)
+  } finally {
+    await app.close()
+    await new Promise(resolve => {
+      provider.close(resolve)
+      provider.closeAllConnections?.()
+    })
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('closing a content summary stops audio extraction and removes temporary files', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-summary-abort-'))
+  const dataDir = path.join(workspace, 'data')
+  const pidFile = path.join(workspace, 'ffmpeg.pid')
+  const fakeFfmpeg = writeExecutable(workspace, 'stalling-ffmpeg', `#!${process.execPath}
+const { writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
+setInterval(() => {}, 1000)
+`)
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+  })
+  const controller = new AbortController()
+  try {
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    assert.equal((await waitForJob(app.url, started.job.id)).status, 'done')
+    const response = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, {
+      method: 'POST', signal: controller.signal,
+    })
+    assert.equal(response.status, 200)
+    const startDeadline = Date.now() + 2000
+    while (!existsSync(pidFile) && Date.now() < startDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.equal(existsSync(pidFile), true, 'ffmpeg did not start')
+    const duplicate = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, { method: 'POST' })
+    assert.equal(duplicate.status, 409)
+    assert.equal((await duplicate.json()).error.code, 'summary_active')
+    controller.abort()
+    await assert.rejects(response.text())
+    const cleanupDeadline = Date.now() + 2000
+    while (readdirSync(path.join(dataDir, 'tmp')).length > 0 && Date.now() < cleanupDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
+  } finally {
+    controller.abort()
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
   }
 })
 

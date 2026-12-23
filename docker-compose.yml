@@ -9,14 +9,24 @@ services:
       # and enable BASIC_AUTH_PASSWORD (or put it behind an authenticating proxy).
       - "127.0.0.1:8787:3000"
     environment:
-      DATA_DIR: /data
+      DATA_DIR: ${DATA_DIR:-./data}
       CLOUD_URL: ${CLOUD_URL:-}
       UPLOAD_TOKEN: ${UPLOAD_TOKEN:-}
-      # BASIC_AUTH_USER: admin
-      # BASIC_AUTH_PASSWORD: change-me
-      # MAX_CONCURRENT: "2"
-      # METADATA_TIMEOUT_MS: "60000"
-      # YTDLP_ARGS: '["--proxy","http://host.docker.internal:7890"]'
+      ASR_BASE_URL: ${ASR_BASE_URL:-https://api.openai.com/v1}
+      ASR_API_KEY: ${ASR_API_KEY:-}
+      ASR_MODEL: ${ASR_MODEL:-whisper-1}
+      ASR_RESPONSE_FORMAT: ${ASR_RESPONSE_FORMAT:-}
+      ASR_PROMPT: ${ASR_PROMPT:-}
+      CHAT_BASE_URL: ${CHAT_BASE_URL:-https://api.openai.com/v1}
+      CHAT_API_KEY: ${CHAT_API_KEY:-}
+      CHAT_MODEL: ${CHAT_MODEL:-gpt-4o-mini}
+      CHAT_SYSTEM_PROMPT: ${CHAT_SYSTEM_PROMPT:-你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。}
+      CHAT_USER_PROMPT: ${CHAT_USER_PROMPT:-视频标题：{{title}}\n\n字幕内容：\n{{transcript}}}
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:-admin}
+      BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:-}
+      MAX_CONCURRENT: ${MAX_CONCURRENT:-2}
+      METADATA_TIMEOUT_MS: ${METADATA_TIMEOUT_MS:-60000}
+      YTDLP_ARGS: ${YTDLP_ARGS:-}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

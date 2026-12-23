@@ -17,6 +17,7 @@
   const state = {
     tab: 'download',
     videos: [],
+    libraryType: 'video',
     videosStatus: 'loading',
     videosError: null,
     jobs: [],
@@ -24,6 +25,7 @@
     url: '',
     submitting: false,
     uploadProgress: '',
+    convertingId: null,
     formError: null,
     notice: null,
     selected: new Set(),
@@ -39,22 +41,45 @@
     jobStates: new Map(),
     tracked: new Set(),
     pollFailed: false,
+    summary: null,
+    summaryRun: 0,
+    playerSubtitles: [],
+    playerSummaryText: '',
+    playerSummaryStatus: 'idle',
+    playerSummaryError: null,
+    playerSummaryRun: 0,
+    playerActiveSubtitle: -1,
   }
 
   let noticeTimer = null
   let pollTimer = null
   let pollInFlight = false
   let renderedNotice = null
+  let summaryController = null
 
   const ERROR_MESSAGES = {
     network: '无法连接到服务，请检查网络或确认服务正在运行。',
     unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
     invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
-    ffmpeg_required: '下载 MP3 音频需要在服务器安装 ffmpeg。',
+    ffmpeg_required: '此操作需要 ffmpeg，请确认服务端已安装并可用。',
     upload_config: '请配置接收端的 HTTPS 地址 CLOUD_URL 和上传令牌 UPLOAD_TOKEN。',
     upload_denied: '接收端拒绝上传，请检查两端的 UPLOAD_TOKEN。',
     upload_size: '文件超过接收端或反向代理的大小限制。',
     upload_failed: '上传失败，请检查接收端地址、网络和可用空间。',
+    conversion_active: '该视频的音频正在生成，请等待当前转换完成。',
+    conversion_failed: '转为音频失败，请确认视频包含可解码的音轨。',
+    conversion_timeout: '转为音频超时，请稍后重试。',
+    file_exists: '目标音频文件已存在，但库存记录不完整，请检查数据目录。',
+    asr_config: '请检查 ASR_BASE_URL 和 ASR_MODEL 配置。',
+    chat_config: '请检查 CHAT_BASE_URL、CHAT_MODEL 和提示词配置。',
+    audio_extract_failed: '无法从该文件提取音轨，请确认文件包含可解码的音频。',
+    asr_failed: '字幕识别失败，请检查 ASR 服务、模型名称和 API 密钥。',
+    asr_empty: 'ASR 服务没有返回可识别的字幕。',
+    chat_failed: '内容总结失败，请检查对话模型服务、模型名称和 API 密钥。',
+    chat_empty: '对话模型没有返回内容总结。',
+    summary_timeout: '识别或总结超时，请稍后重试。',
+    summary_active: '该媒体正在识别或总结，请等待当前任务完成。',
+    summary_corrupt: '已保存的识别结果已损坏，请检查 data/summaries 中对应的 JSON 文件。',
     invalid_json: '请求内容无法解析。',
     body_too_large: '请求内容过大。',
     nothing_selected: '请先选择要操作的项目。',
@@ -163,12 +188,25 @@
     return `${API}/videos/${encodeURIComponent(id)}/thumbnail`
   }
 
+  function libraryVideos() {
+    return state.videos.filter(video => (video.type === 'audio' ? 'audio' : 'video') === state.libraryType)
+  }
+
+  function selectedLibraryIds() {
+    return libraryVideos().filter(video => state.selected.has(video.id)).map(video => video.id)
+  }
+
   function allSelected() {
-    return state.videos.length > 0 && state.videos.every(video => state.selected.has(video.id))
+    const items = libraryVideos()
+    return items.length > 0 && items.every(video => state.selected.has(video.id))
   }
 
   function someSelected() {
-    return state.selected.size > 0 && !allSelected()
+    return selectedLibraryIds().length > 0 && !allSelected()
+  }
+
+  function summaryBusy() {
+    return ['loading', 'transcribing', 'summarizing'].includes(state.summary?.phase)
   }
 
   function pruneSelected() {
@@ -442,6 +480,34 @@
     `
   }
 
+  function renderLibraryTypeTabs() {
+    const videoCount = state.videos.filter(video => video.type !== 'audio').length
+    const audioCount = state.videos.length - videoCount
+    return `
+      <div class="tabs library-type-tabs" role="tablist" aria-label="库存类型">
+        ${['video', 'audio'].map(type => {
+          const selected = state.libraryType === type
+          const label = type === 'video' ? '视频' : '音频'
+          const count = type === 'video' ? videoCount : audioCount
+          return `
+            <button
+              type="button"
+              class="tab"
+              id="library-tab-${type}"
+              role="tab"
+              aria-selected="${selected ? 'true' : 'false'}"
+              aria-controls="library-panel"
+              tabindex="${selected ? '0' : '-1'}"
+              data-action="library-type"
+              data-library-type="${type}"
+              data-focus="library-type-${type}"
+            >${label}<span class="tab-count">${count}</span></button>
+          `
+        }).join('')}
+      </div>
+    `
+  }
+
   function renderLibraryTab() {
     if (state.playingId !== null) {
       const playing = state.videos.find(video => video.id === state.playingId)
@@ -484,7 +550,23 @@
         </div>
       `
       : ''
-    const selectedCount = state.selected.size
+    const items = libraryVideos()
+    if (items.length === 0) {
+      const label = state.libraryType === 'video' ? '视频' : '音频'
+      return `
+        ${errorBanner}
+        ${renderLibraryTypeTabs()}
+        <div class="state" id="library-panel" role="tabpanel" aria-labelledby="library-tab-${state.libraryType}">
+          <span class="state-icon">${ICONS.film}</span>
+          <h2>暂无${label}</h2>
+          <p>当前页签没有已下载的${label}。</p>
+          <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">去下载</button>
+        </div>
+      `
+    }
+    const selectedCount = selectedLibraryIds().length
+    const summarizing = state.libraryType === 'audio' && summaryBusy()
+    const converting = state.libraryType === 'video' && state.convertingId !== null
     const confirm = state.confirmDelete
       ? `
         <div
@@ -510,10 +592,11 @@
       : ''
     return `
       ${errorBanner}
+      ${renderLibraryTypeTabs()}
       <div class="library-head">
         <div class="library-head-main">
           <h2 class="section-title">已下载</h2>
-          <p class="muted">共 ${state.videos.length} 项</p>
+          <p class="muted">共 ${items.length} 项</p>
         </div>
         <div class="toolbar">
           <label class="check-label">
@@ -529,28 +612,248 @@
           </label>
           <span class="selected-count" aria-live="polite">已选 ${selectedCount} 个</span>
           <button type="button" class="btn btn-primary btn-small" data-action="upload-selected" data-focus="upload-selected"
-            ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete ? 'disabled' : ''}>
+            ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || converting ? 'disabled' : ''}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-7 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
             ${state.uploadProgress || '上传'}
           </button>
+          ${state.libraryType === 'video' ? `
+            <button
+              type="button"
+              class="btn btn-secondary btn-small"
+              data-action="convert-audio"
+              data-focus="convert-audio"
+              title="将选中视频的音轨转换为 MP3"
+              aria-busy="${converting ? 'true' : 'false'}"
+              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || converting ? 'disabled' : ''}
+            >${converting ? '转换中…' : '转为音频'}</button>
+          ` : ''}
+          ${state.libraryType === 'audio' ? `
+            <button
+              type="button"
+              class="btn btn-secondary btn-small"
+              data-action="summarize-selected"
+              data-focus="summarize-selected"
+              title="选择一个音频，识别字幕并生成内容总结"
+              aria-busy="${summarizing ? 'true' : 'false'}"
+              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing ? 'disabled' : ''}
+            >${state.summary?.phase === 'loading' ? '加载中…' : state.summary?.phase === 'transcribing' ? '识别中…' : state.summary?.phase === 'summarizing' ? '总结中…' : '内容识别'}</button>
+          ` : ''}
           <button
             type="button"
             class="btn btn-danger btn-small"
             data-action="delete-selected"
             data-focus="delete-selected"
-            ${selectedCount === 0 || state.deleting || state.uploadProgress ? 'disabled' : ''}
+            ${selectedCount === 0 || state.deleting || state.uploadProgress || summarizing || converting ? 'disabled' : ''}
           >${ICONS.trash}删除所选</button>
         </div>
       </div>
       ${confirm}
-      <div class="grid">
-        ${state.videos.map(renderVideoCard).join('')}
+      <div class="grid" id="library-panel" role="tabpanel" aria-labelledby="library-tab-${state.libraryType}">
+        ${items.map(video => `
+          ${renderVideoCard(video)}
+          ${state.summary?.id === video.id ? renderSummaryPanel() : ''}
+        `).join('')}
       </div>
     `
   }
 
+  function subtitleTime(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return ''
+    const total = Math.floor(seconds)
+    const hours = Math.floor(total / 3600)
+    const minutes = Math.floor((total % 3600) / 60)
+    const remainder = total % 60
+    return hours > 0
+      ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+      : `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+  }
+
+  function renderSubtitles(summary) {
+    if (summary.subtitles.length === 0) {
+      return `<p class="summary-placeholder">${summary.phase === 'transcribing' ? '正在等待识别结果…' : '暂无字幕'}</p>`
+    }
+    return summary.subtitles.map(segment => `
+      <p class="subtitle-line">${Number.isFinite(segment.start) ? `<span class="subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
+    `).join('')
+  }
+
+  function summaryOutput(summary) {
+    if (summary.summary) return summary.summary
+    if (summary.phase === 'loading') return '正在读取已保存的内容总结…'
+    if (summary.phase === 'transcribing') return '字幕识别完成后开始总结。'
+    if (summary.phase === 'summarizing') return '正在等待总结结果…'
+    return '暂无内容总结。'
+  }
+
+  function renderSummaryPanel() {
+    const summary = state.summary
+    if (!summary || state.libraryType !== 'audio') return ''
+    const busy = summaryBusy()
+    const status = summary.phase === 'transcribing'
+      ? '正在识别字幕，时长取决于音频长度和 ASR 服务。'
+      : summary.phase === 'summarizing'
+        ? '字幕识别完成，正在生成内容总结…'
+        : summary.phase === 'loading'
+          ? '正在读取已保存的字幕和总结…'
+          : summary.phase === 'done' ? '字幕识别与内容总结已保存。' : '处理未完成。'
+    return `
+      <section class="summary-panel" data-focus="summary-panel" tabindex="-1" aria-labelledby="summary-panel-title">
+        <div class="summary-head">
+          <div class="summary-heading">
+            <h2 class="section-title" id="summary-panel-title">内容识别</h2>
+            <p class="muted" title="${escapeHtml(summary.title)}">${escapeHtml(summary.title)}</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-small" data-action="close-summary" data-focus="close-summary">关闭</button>
+        </div>
+        <p class="summary-status" role="status">
+          ${busy ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}
+          <span>${escapeHtml(status)}</span>
+        </p>
+        ${summary.error ? `<p class="inline-error" role="alert">${escapeHtml(errorText(summary.error))}</p>` : ''}
+        <div class="summary-results">
+          <section class="summary-result" aria-labelledby="subtitle-title">
+            <h3 id="subtitle-title">字幕</h3>
+            <div class="subtitle-output" id="subtitle-output">${renderSubtitles(summary)}</div>
+          </section>
+          <section class="summary-result" aria-labelledby="summary-title">
+            <h3 id="summary-title">内容总结</h3>
+            <pre class="summary-output${summary.summary ? '' : ' summary-placeholder'}" id="summary-output">${escapeHtml(summaryOutput(summary))}</pre>
+          </section>
+        </div>
+      </section>
+    `
+  }
+
+  function updateSummaryStreamOutput() {
+    if (state.tab !== 'library' || state.libraryType !== 'audio' || state.playingId !== null || !state.summary) return
+    const subtitles = document.getElementById('subtitle-output')
+    if (subtitles) {
+      subtitles.innerHTML = renderSubtitles(state.summary)
+      subtitles.scrollTop = subtitles.scrollHeight
+    }
+    const output = document.getElementById('summary-output')
+    if (output) {
+      output.textContent = summaryOutput(state.summary)
+      output.classList.toggle('summary-placeholder', !state.summary.summary)
+      output.scrollTop = output.scrollHeight
+    }
+  }
+
   function mediaTitle(item) {
     return (item.type === 'audio' ? 'MP3 · ' : '') + (item.title || item.url || item.videoId)
+  }
+
+  function resetPlayerSummary() {
+    state.playerSummaryRun += 1
+    state.playerSubtitles = []
+    state.playerSummaryText = ''
+    state.playerSummaryStatus = 'idle'
+    state.playerSummaryError = null
+    state.playerActiveSubtitle = -1
+  }
+
+  function renderPlayerSubtitleContent() {
+    if (state.playerSummaryStatus === 'loading') return '<p class="summary-placeholder">字幕加载中…</p>'
+    if (state.playerSummaryStatus === 'empty') return '<p class="summary-placeholder">暂无已保存字幕，可先在音频页签进行内容识别。</p>'
+    if (state.playerSummaryStatus === 'error') {
+      return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
+    }
+    if (state.playerSummaryStatus !== 'ready' || state.playerSubtitles.length === 0) {
+      return '<p class="summary-placeholder">暂无字幕。</p>'
+    }
+    return state.playerSubtitles.map((segment, index) => `
+      <p class="player-subtitle-line${index === state.playerActiveSubtitle ? ' is-active' : ''}" data-subtitle-index="${index}"${index === state.playerActiveSubtitle ? ' aria-current="true"' : ''}>${Number.isFinite(segment.start) ? `<span class="player-subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
+    `).join('')
+  }
+
+  function playerSummaryContent() {
+    if (state.playerSummaryStatus === 'loading') return '内容总结加载中…'
+    if (state.playerSummaryStatus === 'empty') return '暂无已保存内容总结，可先在音频页签进行内容识别。'
+    if (state.playerSummaryStatus === 'error') return errorText(state.playerSummaryError)
+    return state.playerSummaryText || '暂无内容总结。'
+  }
+
+  function playerSubtitleIndex(seconds) {
+    if (!Number.isFinite(seconds)) return -1
+    let active = -1
+    for (const [index, segment] of state.playerSubtitles.entries()) {
+      if (!Number.isFinite(segment.start)) continue
+      if (segment.start > seconds) break
+      active = index
+    }
+    if (active < 0) return -1
+    const end = state.playerSubtitles[active].end
+    return Number.isFinite(end) && seconds > end ? -1 : active
+  }
+
+  function scrollPlayerSubtitle(container, line) {
+    const containerRect = container.getBoundingClientRect()
+    const lineRect = line.getBoundingClientRect()
+    if (lineRect.top >= containerRect.top && lineRect.bottom <= containerRect.bottom) return
+    const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    container.scrollTo({
+      top: container.scrollTop + lineRect.top - containerRect.top - (container.clientHeight - lineRect.height) / 2,
+      behavior: reduceMotion ? 'auto' : 'smooth',
+    })
+  }
+
+  function syncPlayerSubtitles(seconds) {
+    const container = document.getElementById('player-subtitle-output')
+    if (!container) return
+    const active = state.playerSummaryStatus === 'ready' ? playerSubtitleIndex(seconds) : -1
+    if (active === state.playerActiveSubtitle) return
+    state.playerActiveSubtitle = active
+    for (const line of container.querySelectorAll('[data-subtitle-index]')) {
+      const selected = Number(line.dataset.subtitleIndex) === active
+      line.classList.toggle('is-active', selected)
+      if (selected) line.setAttribute('aria-current', 'true')
+      else line.removeAttribute('aria-current')
+    }
+    if (active >= 0) {
+      const line = container.querySelector(`[data-subtitle-index="${active}"]`)
+      if (line) scrollPlayerSubtitle(container, line)
+    }
+  }
+
+  function updatePlayerSummaryPanel() {
+    const summaryOutput = document.getElementById('player-summary-output')
+    if (summaryOutput) {
+      summaryOutput.textContent = playerSummaryContent()
+      summaryOutput.classList.toggle('summary-placeholder', !state.playerSummaryText)
+    }
+    const output = document.getElementById('player-subtitle-output')
+    if (!output) return
+    state.playerActiveSubtitle = -1
+    output.innerHTML = renderPlayerSubtitleContent()
+    const player = document.getElementById('player-video')
+    if (player instanceof HTMLMediaElement) syncPlayerSubtitles(player.currentTime)
+  }
+
+  async function loadPlayerSummary(id) {
+    if (state.playingId !== id) return
+    const run = state.playerSummaryRun
+    state.playerSummaryStatus = 'loading'
+    state.playerSummaryError = null
+    updatePlayerSummaryPanel()
+    try {
+      const saved = await api(`/videos/${encodeURIComponent(id)}/summary`)
+      if (state.playingId !== id || state.playerSummaryRun !== run) return
+      state.playerSubtitles = Array.isArray(saved.subtitles)
+        ? saved.subtitles.filter(segment => typeof segment?.text === 'string').map(segment => ({
+            start: Number.isFinite(segment.start) ? segment.start : null,
+            end: Number.isFinite(segment.end) ? segment.end : null,
+            text: segment.text,
+          }))
+        : []
+      state.playerSummaryText = typeof saved.summary === 'string' ? saved.summary : ''
+      state.playerSummaryStatus = 'ready'
+      updatePlayerSummaryPanel()
+    } catch (error) {
+      if (state.playingId !== id || state.playerSummaryRun !== run) return
+      state.playerSummaryStatus = 'error'
+      state.playerSummaryError = error
+      updatePlayerSummaryPanel()
+    }
   }
 
   function renderPlayer(video) {
@@ -588,6 +891,18 @@
           : ''}
         <h2 class="player-title">${escapeHtml(mediaTitle(video))}</h2>
         <p class="player-meta">${metaParts.join('')}</p>
+        ${audio ? `
+          <div class="player-analysis">
+            <section class="player-summary" aria-labelledby="player-summary-title">
+              <h3 id="player-summary-title">内容总结</h3>
+              <pre class="player-summary-output${state.playerSummaryText ? '' : ' summary-placeholder'}" id="player-summary-output">${escapeHtml(playerSummaryContent())}</pre>
+            </section>
+            <section class="player-subtitles" aria-labelledby="player-subtitles-title">
+              <h3 id="player-subtitles-title">同步字幕</h3>
+              <div class="player-subtitle-output" id="player-subtitle-output">${renderPlayerSubtitleContent()}</div>
+            </section>
+          </div>
+        ` : ''}
       </div>
     `
   }
@@ -699,6 +1014,7 @@
       pruneSelected()
       if (state.playingId !== null && !state.videos.some(video => video.id === state.playingId)) {
         state.playingId = null
+        resetPlayerSummary()
         state.videoError = false
       }
       if (state.confirmDelete && state.selected.size === 0) state.confirmDelete = false
@@ -799,8 +1115,10 @@
   }
 
   async function uploadSelected() {
-    if (state.uploadProgress || state.deleting || state.confirmDelete || !state.selected.size) return
-    const ids = [...state.selected]
+    if (state.uploadProgress || state.deleting || state.confirmDelete
+      || (state.libraryType === 'audio' && summaryBusy())
+      || (state.libraryType === 'video' && state.convertingId !== null) || selectedLibraryIds().length === 0) return
+    const ids = selectedLibraryIds()
     let uploaded = 0
     let skipped = 0
     let failure = ''
@@ -825,19 +1143,210 @@
     renderBackground()
   }
 
+  async function convertSelected() {
+    const ids = selectedLibraryIds()
+    if (state.libraryType !== 'video' || state.convertingId !== null || state.uploadProgress
+      || state.deleting || state.confirmDelete || ids.length !== 1) return
+    const id = ids[0]
+    state.convertingId = id
+    clearNotice()
+    render({ key: 'library-type-video' })
+    try {
+      const data = await api(`/videos/${encodeURIComponent(id)}/audio`, { method: 'POST' })
+      state.convertingId = null
+      if (!data.audio || typeof data.audio !== 'object' || typeof data.audio.id !== 'string') {
+        throw { code: 'unknown' }
+      }
+      state.videos = [...state.videos.filter(video => video.id !== data.audio.id), data.audio]
+        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+      state.selected.delete(id)
+      applyNotice('success', data.existing ? '该视频已有音频，可在音频页签查看。' : '转换完成，可在音频页签查看。')
+      render({ key: `library-type-${state.libraryType}` })
+      void loadVideos(false)
+    } catch (error) {
+      state.convertingId = null
+      applyNotice('error', errorText(error))
+      render({ key: `library-type-${state.libraryType}` })
+    }
+  }
+
+  async function readSummaryStream(response, onEvent) {
+    if (!response.body) throw { code: 'unknown' }
+    const reader = response.body.getReader()
+    const decoder = new TextDecoder()
+    let pending = ''
+    const consume = line => {
+      if (!line.trim()) return
+      let event
+      try {
+        event = JSON.parse(line)
+      } catch {
+        throw { code: 'unknown' }
+      }
+      onEvent(event)
+    }
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      pending += decoder.decode(value, { stream: true })
+      const lines = pending.split(/\r?\n/)
+      pending = lines.pop() ?? ''
+      for (const line of lines) consume(line)
+    }
+    pending += decoder.decode()
+    if (pending) consume(pending)
+  }
+
+  async function loadSavedSummary(id) {
+    const ids = selectedLibraryIds()
+    const video = state.videos.find(candidate => candidate.id === id)
+    if (state.libraryType !== 'audio' || summaryBusy() || ids.length !== 1 || ids[0] !== id || !video?.hasSummary) return
+    summaryController?.abort()
+    const controller = new AbortController()
+    summaryController = controller
+    const run = state.summaryRun + 1
+    state.summaryRun = run
+    state.summary = {
+      run, id, title: mediaTitle(video), phase: 'loading', subtitles: [], summary: '', error: null, updatedAt: null,
+    }
+    render({ key: 'summary-panel' })
+    try {
+      const saved = await api(`/videos/${encodeURIComponent(id)}/summary`, { signal: controller.signal })
+      if (state.summary?.run !== run || controller.signal.aborted) return
+      state.summary.subtitles = Array.isArray(saved.subtitles)
+        ? saved.subtitles.filter(segment => typeof segment?.text === 'string').map(segment => ({
+            start: Number.isFinite(segment.start) ? segment.start : null,
+            end: Number.isFinite(segment.end) ? segment.end : null,
+            text: segment.text,
+          }))
+        : []
+      state.summary.summary = typeof saved.summary === 'string' ? saved.summary : ''
+      state.summary.updatedAt = typeof saved.updatedAt === 'string' ? saved.updatedAt : null
+      state.summary.phase = 'done'
+      renderBackground()
+    } catch (error) {
+      if (state.summary?.run === run && !controller.signal.aborted) {
+        state.summary.phase = 'error'
+        state.summary.error = error
+        renderBackground()
+      }
+    } finally {
+      if (summaryController === controller) summaryController = null
+    }
+  }
+
+  function maybeLoadSavedSummary() {
+    const ids = selectedLibraryIds()
+    if (state.libraryType === 'audio' && ids.length === 1) void loadSavedSummary(ids[0])
+  }
+
+  async function summarizeSelected() {
+    const ids = selectedLibraryIds()
+    if (state.libraryType !== 'audio' || summaryBusy() || state.uploadProgress || state.deleting
+      || state.confirmDelete || ids.length !== 1) return
+    const id = ids[0]
+    const video = state.videos.find(candidate => candidate.id === id)
+    if (!video) return
+    summaryController?.abort()
+    const controller = new AbortController()
+    summaryController = controller
+    const run = state.summaryRun + 1
+    state.summaryRun = run
+    state.summary = {
+      run, id, title: mediaTitle(video), phase: 'transcribing', subtitles: [], summary: '', error: null,
+    }
+    clearNotice()
+    render({ key: 'summary-panel' })
+    let completed = false
+    let failed = false
+    try {
+      let response
+      try {
+        response = await fetch(`${API}/videos/${encodeURIComponent(id)}/summary`, {
+          method: 'POST', signal: controller.signal,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        throw { code: 'network' }
+      }
+      if (!response.ok) {
+        if (response.status === 401) throw { code: 'unauthorized' }
+        let body = null
+        try { body = await response.json() } catch { /* handled below */ }
+        throw body?.error && typeof body.error === 'object' ? body.error : { code: 'unknown' }
+      }
+      await readSummaryStream(response, event => {
+        if (state.summary?.run !== run || !event || typeof event !== 'object') return
+        if (event.type === 'status' && ['transcribing', 'summarizing'].includes(event.phase)) {
+          state.summary.phase = event.phase
+          renderBackground()
+          return
+        }
+        if (event.type === 'subtitle' && typeof event.text === 'string' && event.text.trim()) {
+          state.summary.subtitles.push({
+            start: Number.isFinite(event.start) ? event.start : null,
+            end: Number.isFinite(event.end) ? event.end : null,
+            text: event.text,
+          })
+          updateSummaryStreamOutput()
+          return
+        }
+        if (event.type === 'summary_delta' && typeof event.delta === 'string') {
+          state.summary.summary += event.delta
+          updateSummaryStreamOutput()
+          return
+        }
+        if (event.type === 'error') {
+          failed = true
+          state.summary.phase = 'error'
+          state.summary.error = event.error && typeof event.error === 'object' ? event.error : { code: 'unknown' }
+          renderBackground()
+          return
+        }
+        if (event.type === 'done') {
+          completed = true
+          state.summary.phase = 'done'
+          state.summary.updatedAt = typeof event.updatedAt === 'string' ? event.updatedAt : null
+          state.videos = state.videos.map(video => video.id === id ? { ...video, hasSummary: true } : video)
+          renderBackground()
+          if (state.playingId === id) void loadPlayerSummary(id)
+        }
+      })
+      if (!completed && !failed) throw { code: 'unknown' }
+    } catch (error) {
+      if (state.summary?.run === run && !controller.signal.aborted) {
+        state.summary.phase = 'error'
+        state.summary.error = error && typeof error === 'object' ? error : { code: 'unknown' }
+        renderBackground()
+      }
+    } finally {
+      if (summaryController === controller) summaryController = null
+    }
+  }
+
+  function closeSummary() {
+    summaryController?.abort()
+    summaryController = null
+    state.summaryRun += 1
+    state.summary = null
+    render({ key: selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}` })
+  }
+
   function toggleOne(videoId, checked) {
     if (checked) state.selected.add(videoId)
     else state.selected.delete(videoId)
     render()
+    maybeLoadSavedSummary()
   }
 
   function toggleAll(checked) {
-    state.selected = checked ? new Set(state.videos.map(video => video.id)) : new Set()
+    state.selected = checked ? new Set(libraryVideos().map(video => video.id)) : new Set()
     render()
+    maybeLoadSavedSummary()
   }
 
   async function confirmDeletion() {
-    const ids = [...state.selected]
+    const ids = selectedLibraryIds()
     if (ids.length === 0) return
     state.deleting = true
     render({ key: 'delete-confirm' })
@@ -870,22 +1379,39 @@
     state.savedScroll = els.mainScroll.scrollTop
     state.lastPlayedFocus = focusKey || `video-title-${videoId}`
     state.videoError = false
+    resetPlayerSummary()
+    state.playerSummaryStatus = video.type === 'audio' ? 'empty' : 'idle'
     state.playingId = videoId
     render({ key: 'player-back' })
+    if (video.type === 'audio' && video.hasSummary) void loadPlayerSummary(videoId)
   }
 
   function stopPlay() {
     const focus = state.lastPlayedFocus
     state.playingId = null
+    resetPlayerSummary()
     state.videoError = false
     state.restoreScroll = state.savedScroll
     render(focus ? { key: focus } : null)
+  }
+
+  function switchLibraryType(next) {
+    if (next !== 'video' && next !== 'audio' || next === state.libraryType) return
+    state.libraryType = next
+    state.selected = new Set()
+    state.confirmDelete = false
+    state.playingId = null
+    resetPlayerSummary()
+    state.videoError = false
+    state.restoreScroll = 0
+    render({ key: `library-type-${next}` })
   }
 
   function switchTab(next) {
     if (next !== 'download' && next !== 'library') return
     state.tab = next
     state.playingId = null
+    resetPlayerSummary()
     state.videoError = false
     state.confirmDelete = false
     state.formError = null
@@ -977,6 +1503,10 @@
       switchTab(target.dataset.tab)
       return
     }
+    if (action === 'library-type') {
+      switchLibraryType(target.dataset.libraryType)
+      return
+    }
     if (action === 'play') {
       startPlay(target.dataset.videoId, target.dataset.focus)
       return
@@ -1005,8 +1535,20 @@
       void uploadSelected()
       return
     }
+    if (action === 'convert-audio') {
+      void convertSelected()
+      return
+    }
+    if (action === 'summarize-selected') {
+      void summarizeSelected()
+      return
+    }
+    if (action === 'close-summary') {
+      closeSummary()
+      return
+    }
     if (action === 'delete-selected') {
-      if (state.selected.size === 0 || state.deleting) return
+      if (selectedLibraryIds().length === 0 || state.deleting) return
       state.confirmDelete = true
       render({ key: 'delete-confirm' })
       return
@@ -1060,6 +1602,15 @@
     if (tab && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'
       || event.key === 'Home' || event.key === 'End')) {
       event.preventDefault()
+      if (tab.dataset.action === 'library-type') {
+        const next = event.key === 'Home'
+          ? 'video'
+          : event.key === 'End'
+            ? 'audio'
+            : state.libraryType === 'video' ? 'audio' : 'video'
+        switchLibraryType(next)
+        return
+      }
       const next = event.key === 'Home'
         ? 'download'
         : event.key === 'End'
@@ -1089,12 +1640,22 @@
     }
   }
 
+  function handleSubtitleTiming(event) {
+    const target = event.target
+    if (target instanceof HTMLMediaElement && target.id === 'player-video') {
+      syncPlayerSubtitles(target.currentTime)
+    }
+  }
+
   document.addEventListener('click', handleClick)
   document.addEventListener('submit', handleSubmit)
   document.addEventListener('input', handleInput)
   document.addEventListener('change', handleChange)
   document.addEventListener('keydown', handleKeyDown)
   els.content.addEventListener('error', handleMediaError, true)
+  els.content.addEventListener('timeupdate', handleSubtitleTiming, true)
+  els.content.addEventListener('seeked', handleSubtitleTiming, true)
+  els.content.addEventListener('loadedmetadata', handleSubtitleTiming, true)
 
   // Let the initial fetch paint the loading state and the tab controls.
   void loadVideos(true)

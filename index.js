@@ -12,6 +12,8 @@
  * - `POST   /api/delete`
  * - `GET    /api/videos/:id/thumbnail`
  * - `GET    /api/videos/:id/stream` (HTTP Range supported)
+ * - `POST   /api/videos/:id/audio` (convert a library video to MP3)
+ * - `POST   /api/videos/:id/summary` (NDJSON transcript and summary stream)
  *
  * yt-dlp and ffmpeg are installed in the container image instead of being
  * downloaded at runtime. The server has no npm dependencies; Node's built-in
@@ -22,7 +24,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { createHash, timingSafeEqual } from 'node:crypto'
 import {
   createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
-  rmSync, statSync, writeFileSync,
+  rmSync, statSync, writeFileSync, openAsBlob,
 } from 'node:fs'
 import { createServer } from 'node:http'
 import path from 'node:path'
@@ -36,6 +38,10 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = path.join(HERE, 'public')
 const API_PREFIX = '/api/'
 const DEFAULT_YTDLP_ARGS = ['--js-runtimes', 'node']
+const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
+const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
+const MEDIA_PROCESS_TIMEOUT_MS = 3600000
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'youtu.be', 'www.youtu.be', 'youtube-nocookie.com'])
 const CSP = [
@@ -193,6 +199,16 @@ function resolveOptions(overrides = {}) {
     basicAuthPassword: overrides.basicAuthPassword ?? env.BASIC_AUTH_PASSWORD ?? '',
     cloudUrl: overrides.cloudUrl ?? env.CLOUD_URL ?? '',
     uploadToken: overrides.uploadToken ?? env.UPLOAD_TOKEN ?? '',
+    asrBaseUrl: overrides.asrBaseUrl ?? env.ASR_BASE_URL ?? DEFAULT_OPENAI_BASE_URL,
+    asrApiKey: overrides.asrApiKey ?? env.ASR_API_KEY ?? '',
+    asrModel: overrides.asrModel ?? env.ASR_MODEL ?? 'whisper-1',
+    asrResponseFormat: overrides.asrResponseFormat ?? env.ASR_RESPONSE_FORMAT ?? '',
+    asrPrompt: overrides.asrPrompt ?? env.ASR_PROMPT ?? '',
+    chatBaseUrl: overrides.chatBaseUrl ?? env.CHAT_BASE_URL ?? DEFAULT_OPENAI_BASE_URL,
+    chatApiKey: overrides.chatApiKey ?? env.CHAT_API_KEY ?? '',
+    chatModel: overrides.chatModel ?? env.CHAT_MODEL ?? 'gpt-4o-mini',
+    chatSystemPrompt: overrides.chatSystemPrompt ?? env.CHAT_SYSTEM_PROMPT ?? DEFAULT_CHAT_SYSTEM_PROMPT,
+    chatUserPrompt: overrides.chatUserPrompt ?? env.CHAT_USER_PROMPT ?? DEFAULT_CHAT_USER_PROMPT,
     logger: overrides.logger ?? console,
   }
 }
@@ -207,6 +223,41 @@ function cleanDetail(value) {
   if (text.length === 0) return null
   const lines = text.split(/\r?\n/).filter(line => line.trim().length > 0)
   return lines.slice(-6).join('\n').slice(-1500)
+}
+
+function openAIEndpoint(baseUrl, pathname, configCode) {
+  try {
+    if (typeof baseUrl !== 'string' || baseUrl.trim() === '') throw new Error('missing base URL')
+    const endpoint = new URL(baseUrl)
+    if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') throw new Error('unsupported protocol')
+    endpoint.pathname = `${endpoint.pathname.replace(/\/+$/, '')}${pathname}`
+    endpoint.search = ''
+    endpoint.hash = ''
+    return endpoint
+  } catch {
+    throw new AppError(configCode)
+  }
+}
+
+async function providerError(response, code) {
+  const raw = (await response.text()).slice(0, 6000)
+  let detail = raw
+  try {
+    const body = JSON.parse(raw)
+    detail = body?.error?.message ?? body?.message ?? raw
+  } catch {
+    // Compatible providers do not always return JSON errors.
+  }
+  return new AppError(code, cleanDetail(detail) || `provider returned HTTP ${response.status}`, 502)
+}
+
+function decodePrompt(value) {
+  if (typeof value !== 'string') return ''
+  return value.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').replace(/\\r/g, '\n')
+}
+
+function renderUserPrompt(template, values) {
+  return decodePrompt(template).replace(/\{\{(title|transcript)\}\}/g, (match, key) => values[key])
 }
 
 function toErrorPayload(error) {
@@ -275,6 +326,8 @@ export function createApp(overrides = {}) {
   const activeChildren = new Set()
   const jobs = new Map()
   const receiving = new Set()
+  const activeSummaryControllers = new Map()
+  const activeConversionControllers = new Map()
   const queue = []
   let activeCount = 0
   let jobSequence = 0
@@ -295,6 +348,7 @@ export function createApp(overrides = {}) {
       root,
       videos: path.join(root, 'videos'),
       thumbnails: path.join(root, 'thumbnails'),
+      summaries: path.join(root, 'summaries'),
       tmp: path.join(root, 'tmp'),
     }
     for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
@@ -347,6 +401,64 @@ export function createApp(overrides = {}) {
     renameSync(temporary, file)
   }
 
+  function summaryPath(id) {
+    return resolveInside(dirsOf().root, `summaries/${id}.json`)
+  }
+
+  function readSavedSummary(id) {
+    const file = summaryPath(id)
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return null
+      throw error
+    }
+    let saved
+    try {
+      saved = JSON.parse(raw)
+    } catch {
+      throw new AppError('summary_corrupt', null, 500)
+    }
+    if (!saved || typeof saved !== 'object' || saved.id !== id || typeof saved.summary !== 'string') {
+      throw new AppError('summary_corrupt', null, 500)
+    }
+    const subtitles = Array.isArray(saved.subtitles)
+      ? saved.subtitles.map(segment => ({
+          start: Number.isFinite(segment?.start) ? Math.max(0, segment.start) : null,
+          end: Number.isFinite(segment?.end) ? Math.max(0, segment.end) : null,
+          text: typeof segment?.text === 'string' ? segment.text : '',
+        })).filter(segment => segment.text.trim())
+      : []
+    return {
+      id,
+      subtitles,
+      summary: saved.summary,
+      updatedAt: typeof saved.updatedAt === 'string' ? saved.updatedAt : null,
+      asrModel: typeof saved.asrModel === 'string' ? saved.asrModel : null,
+      chatModel: typeof saved.chatModel === 'string' ? saved.chatModel : null,
+    }
+  }
+
+  function saveRecognitionResult(id, transcript, summary) {
+    const file = summaryPath(id)
+    const temporary = `${file}.${process.pid}.tmp`
+    const saved = {
+      version: 1,
+      id,
+      subtitles: transcript.segments.length > 0
+        ? transcript.segments
+        : [{ start: null, end: null, text: transcript.text }],
+      summary,
+      updatedAt: new Date().toISOString(),
+      asrModel: options.asrModel,
+      chatModel: options.chatModel,
+    }
+    writeFileSync(temporary, JSON.stringify(saved, null, 2), 'utf8')
+    renameSync(temporary, file)
+    return saved
+  }
+
   function publicVideo(record) {
     return {
       id: record.id,
@@ -359,6 +471,7 @@ export function createApp(overrides = {}) {
       url: typeof record.url === 'string' ? record.url : canonicalVideoUrl(record.id),
       createdAt: record.createdAt,
       hasThumbnail: typeof record.thumbnail === 'string' && record.thumbnail.length > 0,
+      hasSummary: existsSync(summaryPath(record.id)),
     }
   }
 
@@ -373,7 +486,7 @@ export function createApp(overrides = {}) {
   }
 
   function removeRecordFiles(dirs, record) {
-    for (const relative of [record.filename, record.thumbnail]) {
+    for (const relative of [record.filename, record.thumbnail, `summaries/${record.id}.json`]) {
       if (typeof relative !== 'string' || relative.length === 0) continue
       try {
         rmSync(resolveInside(dirs.root, relative), { force: true })
@@ -472,8 +585,13 @@ export function createApp(overrides = {}) {
       onStdout,
       onStderr,
       timeoutMs = 0,
+      signal,
     } = processOptions
     return new Promise((resolve, reject) => {
+      if (signal?.aborted) {
+        reject(new AppError('summary_aborted'))
+        return
+      }
       let child
       try {
         child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true })
@@ -492,6 +610,23 @@ export function createApp(overrides = {}) {
           timeoutHandle = null
         }
       }
+      const cleanup = () => {
+        clearTimer()
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        if (settled) return
+        settled = true
+        try { child.kill('SIGKILL') } catch { /* already gone */ }
+        activeChildren.delete(child)
+        cleanup()
+        reject(new AppError('summary_aborted'))
+      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (signal?.aborted) {
+        onAbort()
+        return
+      }
       if (timeoutMs > 0) {
         timeoutHandle = setTimeout(() => {
           timeoutHandle = null
@@ -499,7 +634,8 @@ export function createApp(overrides = {}) {
           if (settled) return
           settled = true
           activeChildren.delete(child)
-          reject(new AppError(errorCode, `yt-dlp timed out after ${String(Math.round(timeoutMs / 1000))} seconds`))
+          cleanup()
+          reject(new AppError(errorCode, `${path.basename(command)} timed out after ${String(Math.round(timeoutMs / 1000))} seconds`))
         }, timeoutMs)
       }
       const capture = (previous, chunk) => {
@@ -519,20 +655,20 @@ export function createApp(overrides = {}) {
       child.on('error', error => {
         if (settled) return
         settled = true
-        clearTimer()
+        cleanup()
         activeChildren.delete(child)
         reject(new AppError('spawn_failed', cleanDetail(error.message)))
       })
       child.on('close', code => {
         if (settled) return
         settled = true
-        clearTimer()
+        cleanup()
         activeChildren.delete(child)
         if (code === 0) {
           resolve({ stdout, stderr })
           return
         }
-        reject(new AppError(errorCode, cleanDetail(stderr || stdout) || `yt-dlp exited with code ${String(code)}`))
+        reject(new AppError(errorCode, cleanDetail(stderr || stdout) || `${path.basename(command)} exited with code ${String(code)}`))
       })
     })
   }
@@ -784,7 +920,7 @@ export function createApp(overrides = {}) {
     if (type !== 'audio' && type !== 'video') throw new AppError('invalid_type')
     const { videoId: sourceId, url, platform } = parseVideo(rawUrl)
     const videoId = type === 'audio' ? `audio-${sourceId}` : sourceId
-    if (receiving.has(videoId)) throw new AppError('job_active', null, 409)
+    if (receiving.has(videoId) || activeConversionControllers.has(videoId)) throw new AppError('job_active', null, 409)
     const existing = readLibrary().find(record => record.id === videoId)
     if (existing) return { existing: publicVideo(existing) }
     for (const job of jobs.values()) {
@@ -1102,7 +1238,8 @@ export function createApp(overrides = {}) {
       req.resume()
       return sendJson(res, 200, { id, existing: true })
     }
-    if (receiving.has(id) || [...jobs.values()].some(job => job.videoId === id && ['running', 'queued'].includes(job.status))) {
+    if (receiving.has(id) || activeConversionControllers.has(id)
+      || [...jobs.values()].some(job => job.videoId === id && ['running', 'queued'].includes(job.status))) {
       throw new AppError('job_active', null, 409)
     }
     const dirs = dirsOf()
@@ -1147,6 +1284,346 @@ export function createApp(overrides = {}) {
       rmSync(tmp, { recursive: true, force: true })
     }
     sendJson(res, 201, { id, existing: false })
+  }
+
+  async function convertVideoToAudio(req, res, id) {
+    const record = findVideo(id)
+    if (!record) throw new AppError('not_found', null, 404)
+    if (record.type === 'audio') throw new AppError('invalid_type')
+    const audioId = `audio-${id}`
+    const existing = findVideo(audioId)
+    if (existing) {
+      sendJson(res, 200, { audio: publicVideo(existing), existing: true })
+      return
+    }
+    if (activeConversionControllers.has(audioId) || receiving.has(audioId)
+      || [...jobs.values()].some(job => job.videoId === audioId && ['running', 'queued'].includes(job.status))) {
+      throw new AppError('conversion_active', null, 409)
+    }
+    const ffmpeg = findFfmpeg()
+    if (!ffmpeg) throw new AppError('ffmpeg_required', '转为音频需要 ffmpeg')
+    const dirs = dirsOf()
+    const source = resolveInside(dirs.root, record.filename)
+    try {
+      if (!statSync(source).isFile()) throw new Error('not a file')
+    } catch {
+      throw new AppError('not_found', null, 404)
+    }
+    const tmpDir = mkdtempSync(path.join(dirs.tmp, 'convert-'))
+    const controller = new AbortController()
+    activeConversionControllers.set(audioId, controller)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, MEDIA_PROCESS_TIMEOUT_MS)
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort()
+    }
+    res.once('close', onClose)
+    const createdFiles = []
+    let saved = false
+    try {
+      const output = path.join(tmpDir, 'audio.mp3')
+      await runProcess(ffmpeg, [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-i', source, '-map', '0:a:0', '-vn', '-map_metadata', '0',
+        '-codec:a', 'libmp3lame', '-q:a', '2', output,
+      ], {
+        maxBuffer: 1024 * 1024,
+        errorCode: 'conversion_failed',
+        timeoutMs: MEDIA_PROCESS_TIMEOUT_MS,
+        signal: controller.signal,
+      })
+      if (!existsSync(output) || statSync(output).size === 0) {
+        throw new AppError('conversion_failed', 'ffmpeg finished without an MP3 file')
+      }
+      if (controller.signal.aborted) throw new AppError('conversion_aborted')
+      const filename = `videos/${audioId}.mp3`
+      const target = resolveInside(dirs.root, filename)
+      if (existsSync(target)) throw new AppError('file_exists', null, 409)
+      await storeTemporaryFile(output, target)
+      createdFiles.push(target)
+
+      let thumbnail = null
+      if (typeof record.thumbnail === 'string' && record.thumbnail.length > 0) {
+        const sourceThumbnail = resolveInside(dirs.root, record.thumbnail)
+        const extension = path.extname(sourceThumbnail).toLowerCase()
+        if (existsSync(sourceThumbnail) && IMAGE_EXTENSIONS.has(extension)) {
+          thumbnail = `thumbnails/${audioId}${extension}`
+          const targetThumbnail = resolveInside(dirs.root, thumbnail)
+          if (!existsSync(targetThumbnail)) {
+            await copyFile(sourceThumbnail, targetThumbnail)
+            createdFiles.push(targetThumbnail)
+          }
+        }
+      }
+      if (controller.signal.aborted) throw new AppError('conversion_aborted')
+      const audioRecord = {
+        id: audioId,
+        type: 'audio',
+        title: record.title,
+        channel: record.channel ?? null,
+        duration: Number.isFinite(record.duration) ? record.duration : null,
+        size: statSync(target).size,
+        mime: 'audio/mpeg',
+        url: record.url,
+        filename,
+        thumbnail,
+        createdAt: new Date().toISOString(),
+      }
+      writeLibrary([...readLibrary(), audioRecord])
+      saved = true
+      sendJson(res, 201, { audio: publicVideo(audioRecord), existing: false })
+    } catch (error) {
+      if (!saved) {
+        for (const file of createdFiles) {
+          try { rmSync(file, { force: true }) } catch { /* best effort */ }
+        }
+      }
+      if (controller.signal.aborted) {
+        if (timedOut && !res.destroyed) throw new AppError('conversion_timeout', null, 504)
+        return
+      }
+      throw error
+    } finally {
+      clearTimeout(timeout)
+      if (activeConversionControllers.get(audioId) === controller) activeConversionControllers.delete(audioId)
+      res.off('close', onClose)
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+
+  function writeSummaryEvent(res, event) {
+    if (res.destroyed || res.writableEnded) return
+    res.write(`${JSON.stringify(event)}\n`)
+  }
+
+  async function prepareSummaryAudio(record, tmpDir, signal) {
+    const source = resolveInside(dirsOf().root, record.filename)
+    const stats = statSync(source)
+    if (!stats.isFile() || stats.size === 0) throw new AppError('not_found', null, 404)
+    if (record.type === 'audio' && path.extname(source).toLowerCase() === '.mp3') return source
+    const ffmpeg = findFfmpeg()
+    if (!ffmpeg) throw new AppError('ffmpeg_required', '内容总结需要 ffmpeg 提取视频音轨')
+    const target = path.join(tmpDir, 'audio.mp3')
+    await runProcess(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-i', source, '-map', '0:a:0', '-vn',
+      '-ac', '1', '-ar', '16000', '-codec:a', 'libmp3lame', '-b:a', '32k',
+      target,
+    ], {
+      maxBuffer: 1024 * 1024,
+      errorCode: 'audio_extract_failed',
+      timeoutMs: MEDIA_PROCESS_TIMEOUT_MS,
+      signal,
+    })
+    if (!existsSync(target) || statSync(target).size === 0) {
+      throw new AppError('audio_extract_failed', 'ffmpeg finished without an audio file')
+    }
+    return target
+  }
+
+  async function transcribeAudio(audioFile, endpoint, signal) {
+    if (typeof options.asrModel !== 'string' || options.asrModel.trim() === '') {
+      throw new AppError('asr_config')
+    }
+    const form = new FormData()
+    const model = options.asrModel.trim()
+    const configuredFormat = typeof options.asrResponseFormat === 'string' ? options.asrResponseFormat.trim() : ''
+    const responseFormat = configuredFormat || (model.startsWith('gpt-4o') ? 'json' : 'verbose_json')
+    form.append('file', await openAsBlob(audioFile, { type: 'audio/mpeg' }), 'audio.mp3')
+    form.append('model', model)
+    form.append('response_format', responseFormat)
+    const prompt = decodePrompt(options.asrPrompt).trim()
+    if (prompt) form.append('prompt', prompt)
+    let response
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: options.asrApiKey ? { authorization: `Bearer ${options.asrApiKey}` } : {},
+        body: form,
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new AppError('asr_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+    }
+    if (!response.ok) throw await providerError(response, 'asr_failed')
+    const raw = await response.text()
+    let result
+    try {
+      result = JSON.parse(raw)
+    } catch {
+      // A few compatible services return plain text despite verbose_json.
+      result = { text: raw }
+    }
+    if (!result || typeof result !== 'object') throw new AppError('asr_failed', 'invalid transcription response', 502)
+    const segments = Array.isArray(result.segments)
+      ? result.segments.map(segment => ({
+          start: Number.isFinite(segment?.start) ? Math.max(0, segment.start) : null,
+          end: Number.isFinite(segment?.end) ? Math.max(0, segment.end) : null,
+          text: typeof segment?.text === 'string' ? segment.text.trim() : '',
+        })).filter(segment => segment.text)
+      : []
+    const text = typeof result.text === 'string' && result.text.trim()
+      ? result.text.trim()
+      : segments.map(segment => segment.text).join('\n')
+    if (!text) throw new AppError('asr_empty')
+    return { text, segments }
+  }
+
+  function summaryDelta(payload) {
+    const choice = payload?.choices?.[0]
+    const content = choice?.delta?.content ?? choice?.message?.content
+    return typeof content === 'string' ? content : ''
+  }
+
+  async function streamChatSummary(record, transcript, endpoint, signal, onDelta) {
+    if (typeof options.chatModel !== 'string' || options.chatModel.trim() === '') {
+      throw new AppError('chat_config')
+    }
+    if (typeof options.chatUserPrompt !== 'string' || !options.chatUserPrompt.includes('{{transcript}}')) {
+      throw new AppError('chat_config', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
+    }
+    const systemPrompt = decodePrompt(options.chatSystemPrompt).trim()
+    const userPrompt = renderUserPrompt(options.chatUserPrompt, { title: record.title, transcript }).trim()
+    const messages = [
+      ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+      { role: 'user', content: userPrompt },
+    ]
+    let response
+    try {
+      response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'text/event-stream',
+          ...(options.chatApiKey ? { authorization: `Bearer ${options.chatApiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: options.chatModel.trim(),
+          stream: true,
+          temperature: 0.2,
+          messages,
+        }),
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new AppError('chat_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+    }
+    if (!response.ok) throw await providerError(response, 'chat_failed')
+    if (!response.body) throw new AppError('chat_failed', 'empty response body', 502)
+
+    let total = ''
+    const append = delta => {
+      if (!delta) return
+      total += delta
+      onDelta(delta)
+    }
+    const contentType = response.headers.get('content-type') ?? ''
+    if (contentType.includes('application/json')) {
+      const payload = await response.json()
+      if (payload?.error) throw new AppError('chat_failed', cleanDetail(payload.error.message), 502)
+      append(summaryDelta(payload))
+    } else {
+      const decoder = new TextDecoder()
+      let pending = ''
+      let dataLines = []
+      const consumeEvent = () => {
+        const data = dataLines.join('\n')
+        dataLines = []
+        if (!data || data === '[DONE]') return
+        let payload
+        try {
+          payload = JSON.parse(data)
+        } catch {
+          throw new AppError('chat_failed', 'invalid streaming response', 502)
+        }
+        if (payload?.error) throw new AppError('chat_failed', cleanDetail(payload.error.message), 502)
+        append(summaryDelta(payload))
+      }
+      const consumeLine = line => {
+        if (line === '') {
+          consumeEvent()
+          return
+        }
+        if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
+      }
+      for await (const chunk of response.body) {
+        pending += decoder.decode(chunk, { stream: true })
+        const lines = pending.split(/\r?\n/)
+        pending = lines.pop() ?? ''
+        for (const line of lines) consumeLine(line)
+      }
+      pending += decoder.decode()
+      if (pending) consumeLine(pending)
+      consumeEvent()
+    }
+    if (!total.trim()) throw new AppError('chat_empty')
+  }
+
+  async function summarizeItem(req, res, id) {
+    const record = findVideo(id)
+    if (!record) throw new AppError('not_found', null, 404)
+    if (activeSummaryControllers.has(id)) throw new AppError('summary_active', null, 409)
+    const asrEndpoint = openAIEndpoint(options.asrBaseUrl, '/audio/transcriptions', 'asr_config')
+    const chatEndpoint = openAIEndpoint(options.chatBaseUrl, '/chat/completions', 'chat_config')
+    const dirs = dirsOf()
+    const tmpDir = mkdtempSync(path.join(dirs.tmp, 'summary-'))
+    const controller = new AbortController()
+    activeSummaryControllers.set(id, controller)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, MEDIA_PROCESS_TIMEOUT_MS)
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort()
+    }
+    res.once('close', onClose)
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders()
+    try {
+      writeSummaryEvent(res, { type: 'status', phase: 'transcribing' })
+      const audioFile = await prepareSummaryAudio(record, tmpDir, controller.signal)
+      const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal)
+      if (transcript.segments.length > 0) {
+        for (const segment of transcript.segments) {
+          writeSummaryEvent(res, { type: 'subtitle', ...segment })
+        }
+      } else {
+        writeSummaryEvent(res, { type: 'subtitle', start: null, end: null, text: transcript.text })
+      }
+      writeSummaryEvent(res, { type: 'status', phase: 'summarizing' })
+      let summary = ''
+      await streamChatSummary(record, transcript.text, chatEndpoint, controller.signal, delta => {
+        summary += delta
+        writeSummaryEvent(res, { type: 'summary_delta', delta })
+      })
+      const saved = saveRecognitionResult(id, transcript, summary)
+      writeSummaryEvent(res, { type: 'done', updatedAt: saved.updatedAt })
+    } catch (error) {
+      if (timedOut) {
+        writeSummaryEvent(res, { type: 'error', error: { code: 'summary_timeout', detail: null } })
+      } else if (!controller.signal.aborted) {
+        const payload = toErrorPayload(error)
+        logWarning(`summary ${id} failed: ${payload.code}${payload.detail ? ` (${payload.detail})` : ''}`)
+        writeSummaryEvent(res, { type: 'error', error: payload })
+      }
+    } finally {
+      clearTimeout(timeout)
+      if (activeSummaryControllers.get(id) === controller) activeSummaryControllers.delete(id)
+      res.off('close', onClose)
+      rmSync(tmpDir, { recursive: true, force: true })
+      if (!res.destroyed && !res.writableEnded) res.end()
+    }
   }
 
   async function handleApi(req, res, url) {
@@ -1196,6 +1673,22 @@ export function createApp(overrides = {}) {
       if (ids.length === 0) throw new AppError('nothing_selected')
       const deleted = deleteVideos(ids)
       sendJson(res, 200, { deleted })
+      return
+    }
+    if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'summary') {
+      await summarizeItem(req, res, decodeSegment(segments[1]))
+      return
+    }
+    if (req.method === 'GET' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'summary') {
+      const id = decodeSegment(segments[1])
+      if (!findVideo(id)) throw new AppError('not_found', null, 404)
+      const saved = readSavedSummary(id)
+      if (!saved) throw new AppError('not_found', null, 404)
+      sendJson(res, 200, saved)
+      return
+    }
+    if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'audio') {
+      await convertVideoToAudio(req, res, decodeSegment(segments[1]))
       return
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && segments.length === 3 && segments[0] === 'videos') {
@@ -1255,6 +1748,10 @@ export function createApp(overrides = {}) {
       try { child.kill('SIGKILL') } catch { /* already gone */ }
     }
     activeChildren.clear()
+    for (const controller of activeSummaryControllers.values()) controller.abort()
+    activeSummaryControllers.clear()
+    for (const controller of activeConversionControllers.values()) controller.abort()
+    activeConversionControllers.clear()
   }
 
   return { handler, dispose, options }
