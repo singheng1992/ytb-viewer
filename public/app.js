@@ -45,6 +45,8 @@
     jobStates: new Map(),
     tracked: new Set(),
     pollFailed: false,
+    pendingRecognition: new Map(),
+    recognitionQueue: [],
     summary: null,
     summaryRun: 0,
     playerSubtitles: [],
@@ -445,12 +447,13 @@
             <div class="download-actions">
               <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>${state.submitting === 'video' ? '提交中…' : '下载视频'}</button>
               <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="audio-button" title="下载 MP3 音频"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio' ? '提交中…' : '下载音频'}</button>
+              <button type="submit" value="audio-summary" class="btn btn-secondary download-btn" data-focus="audio-summary-button" title="下载 MP3 音频，自动识别字幕并生成内容总结"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio-summary' ? '提交中…' : '下载并识别'}</button>
             </div>
           </div>
           ${state.formError
             ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(state.formError)}</p>`
             : ''}
-          <p id="download-hint" class="hint">视频保留原声，音频单独保存为 MP3。</p>
+          <p id="download-hint" class="hint">视频保留原声，音频单独保存为 MP3；「下载并识别」会在音频保存后自动识别字幕并生成内容总结。</p>
         </form>
       </div>
     `
@@ -474,6 +477,7 @@
 
   function renderJob(job) {
     const title = mediaTitle(job)
+    const autoRecognize = state.pendingRecognition.has(job.id)
     const percent = Math.max(0, Math.min(100, Number(job.progress) || 0))
     const unfinished = job.phase === 'queued' || job.phase === 'metadata'
     const indeterminate = unfinished || percent <= 0
@@ -484,7 +488,7 @@
         <div class="job-head">
           <div class="job-title-wrap">
             <span class="job-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-            <span class="job-phase">${escapeHtml(phaseLabel(job.phase))}</span>
+            <span class="job-phase">${escapeHtml(phaseLabel(job.phase))}${autoRecognize ? ' · 完成后自动识别' : ''}</span>
           </div>
           ${percentLabel}
         </div>
@@ -1263,10 +1267,12 @@
       state.videosStatus = 'error'
     }
     renderBackground()
+    pumpRecognition()
   }
 
   async function submitDownload(type) {
     if (state.submitting) return
+    const recognize = type === 'audio-summary'
     const raw = state.url.trim()
     if (raw.length === 0) {
       state.formError = '请先粘贴视频链接。'
@@ -1278,7 +1284,7 @@
     state.submitting = type
     render({ key: 'url-input', selection: 'end' })
     try {
-      const data = await api('/download', postJson({ url: raw, type }))
+      const data = await api('/download', postJson({ url: raw, type: recognize ? 'audio' : type }))
       if (data.existing) {
         state.url = ''
         state.submitting = false
@@ -1287,6 +1293,21 @@
         state.videoError = false
         state.confirmDelete = false
         state.restoreScroll = 0
+        if (recognize && data.existing.type === 'audio') {
+          const id = data.existing.id
+          state.libraryType = 'audio'
+          state.selected = new Set([id])
+          applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
+          render({ key: 'tab-library' })
+          if (data.existing.hasSummary) {
+            void loadVideos(false).then(() => { void loadSavedSummary(id) })
+          } else {
+            queueRecognition(id)
+            pumpRecognition()
+            void loadVideos(false)
+          }
+          return
+        }
         applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
         render({ key: 'tab-library' })
         void loadVideos(false)
@@ -1298,6 +1319,7 @@
         state.jobs = [data.job, ...state.jobs.filter(job => job.id !== data.job.id)]
         state.jobsSignature = ''
         state.tracked.add(data.job.id)
+        if (recognize && data.job.videoId) state.pendingRecognition.set(data.job.id, data.job.videoId)
         render({ key: 'url-input', selection: 'end' })
         return
       }
@@ -1472,6 +1494,7 @@
       }
     } finally {
       if (summaryController === controller) summaryController = null
+      pumpRecognition()
     }
   }
 
@@ -1480,11 +1503,45 @@
     if (state.libraryType === 'audio' && ids.length === 1) void loadSavedSummary(ids[0])
   }
 
+  function queueRecognition(id) {
+    if (!id || state.recognitionQueue.includes(id)) return
+    state.recognitionQueue.push(id)
+  }
+
+  function pumpRecognition() {
+    if (summaryBusy()) return
+    while (state.recognitionQueue.length > 0) {
+      const id = state.recognitionQueue[0]
+      const video = state.videos.find(candidate => candidate.id === id && candidate.type === 'audio')
+      if (!video) {
+        if (state.videosStatus !== 'ready') return
+        state.recognitionQueue.shift()
+        continue
+      }
+      state.recognitionQueue.shift()
+      state.tab = 'library'
+      state.libraryType = 'audio'
+      state.playingId = null
+      state.pendingSeek = null
+      resetPlayerSummary()
+      state.videoError = false
+      state.confirmDelete = false
+      state.formError = null
+      state.selected = new Set([id])
+      void startSummary(id)
+      document.getElementById('summary-panel')?.scrollIntoView({ block: 'nearest' })
+      return
+    }
+  }
+
   async function summarizeSelected() {
     const ids = selectedLibraryIds()
     if (state.libraryType !== 'audio' || summaryBusy() || state.uploadProgress || state.deleting
       || state.confirmDelete || ids.length !== 1) return
-    const id = ids[0]
+    await startSummary(ids[0])
+  }
+
+  async function startSummary(id) {
     const video = state.videos.find(candidate => candidate.id === id)
     if (!video) return
     summaryController?.abort()
@@ -1561,6 +1618,7 @@
       }
     } finally {
       if (summaryController === controller) summaryController = null
+      pumpRecognition()
     }
   }
 
@@ -1569,6 +1627,8 @@
     summaryController = null
     state.summaryRun += 1
     state.summary = null
+    state.recognitionQueue = []
+    state.pendingRecognition.clear()
     render({ key: selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}` })
   }
 
@@ -1816,11 +1876,17 @@
           if (tracked || (!firstPoll && previousStatus !== 'done')) completed = job
           else if (firstPoll) needsRefresh = true
           state.tracked.delete(job.id)
+          if (state.pendingRecognition.has(job.id)) {
+            queueRecognition(state.pendingRecognition.get(job.id))
+            state.pendingRecognition.delete(job.id)
+            needsRefresh = true
+          }
         } else if (job.status === 'error') {
           const previousStatus = state.jobStates.get(job.id)
           const tracked = state.tracked.has(job.id)
           if (tracked || (!firstPoll && previousStatus && previousStatus !== 'error')) failedJob = job
           state.tracked.delete(job.id)
+          state.pendingRecognition.delete(job.id)
         }
       }
       state.jobStates = new Map(list.map(job => [job.id, job.status]))
@@ -1831,6 +1897,9 @@
           state.tracked.delete(id)
           needsRefresh = true
         }
+      }
+      for (const id of [...state.pendingRecognition.keys()]) {
+        if (!liveIds.has(id)) state.pendingRecognition.delete(id)
       }
       if (state.pollFailed) {
         state.pollFailed = false
