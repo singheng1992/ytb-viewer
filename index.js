@@ -6,6 +6,7 @@
  * - static web UI in `public/`
  * - `GET    /api/health`
  * - `GET    /api/videos`
+ * - `GET    /api/search` (title, subtitle, and summary matches)
  * - `POST   /api/download`
  * - `GET    /api/jobs`
  * - `POST   /api/jobs/:id/dismiss`
@@ -42,6 +43,13 @@ const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const MEDIA_PROCESS_TIMEOUT_MS = 3600000
+const SEARCH_MAX_QUERY_LENGTH = 100
+const SEARCH_MAX_TERMS = 8
+const SEARCH_MAX_RESULTS = 50
+const SEARCH_SNIPPET_CONTEXT = 30
+const SEARCH_TITLE_RANGE_LIMIT = 20
+const SEARCH_MATCH_LIMITS = { subtitle: 3, summary: 2 }
+const SEARCH_CACHE_MAX_CHARS = 8 * 1024 * 1024
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'youtu.be', 'www.youtu.be', 'youtube-nocookie.com'])
 const CSP = [
@@ -260,6 +268,111 @@ function renderUserPrompt(template, values) {
   return decodePrompt(template).replace(/\{\{(title|transcript)\}\}/g, (match, key) => values[key])
 }
 
+function normalizeSearchText(value) {
+  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+}
+
+function parseSearchQuery(rawQuery) {
+  const query = normalizeSearchText(rawQuery)
+  if (query.length === 0 || query.length > SEARCH_MAX_QUERY_LENGTH) throw new AppError('invalid_query')
+  const terms = [...new Set(query.toLowerCase().split(' '))]
+  if (terms.length > SEARCH_MAX_TERMS) throw new AppError('invalid_query')
+  return { query, terms }
+}
+
+// A term matches when its characters appear in order, ignoring case and the
+// whitespace between them, so "GPU T4" and "GPUT4" both find "GPU  T4".
+function searchTermPattern(term) {
+  const source = Array.from(term, character => character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s*')
+  return new RegExp(source, 'gi')
+}
+
+function isHighSurrogate(code) {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code) {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+function mergeRanges(ranges) {
+  const merged = []
+  for (const range of [...ranges].sort((left, right) => left[0] - right[0] || left[1] - right[1])) {
+    const last = merged[merged.length - 1]
+    if (last && range[0] <= last[1]) last[1] = Math.max(last[1], range[1])
+    else merged.push([range[0], range[1]])
+  }
+  return merged
+}
+
+function scanText(text, patterns) {
+  const occurrences = []
+  const hits = patterns.map(() => false)
+  patterns.forEach((pattern, index) => {
+    for (const match of text.matchAll(pattern)) {
+      hits[index] = true
+      occurrences.push({ start: match.index, end: match.index + match[0].length })
+    }
+  })
+  occurrences.sort((left, right) => left.start - right.start || left.end - right.end)
+  return { occurrences, hits }
+}
+
+function selectSnippets(text, occurrences, limit, context) {
+  const snippets = []
+  let cursor = 0
+  for (const occurrence of occurrences) {
+    if (snippets.length >= limit) break
+    let from = Math.max(0, occurrence.start - context)
+    // Windows never overlap, so nearby occurrences share one snippet.
+    if (from < cursor) continue
+    let to = Math.min(text.length, occurrence.end + context)
+    if (from > 0 && isLowSurrogate(text.charCodeAt(from))) from += 1
+    if (to < text.length && isHighSurrogate(text.charCodeAt(to - 1))) to -= 1
+    cursor = to
+    const prefix = from > 0 ? '…' : ''
+    const inside = occurrences.filter(candidate => candidate.start >= from && candidate.end <= to)
+    snippets.push({
+      text: `${prefix}${text.slice(from, to)}${to < text.length ? '…' : ''}`,
+      ranges: mergeRanges(inside.map(candidate => [
+        candidate.start - from + prefix.length,
+        candidate.end - from + prefix.length,
+      ])),
+      occurrences: inside.length,
+      offset: occurrence.start,
+    })
+  }
+  return snippets
+}
+
+function buildTranscript(subtitles) {
+  const segments = []
+  let text = ''
+  for (const segment of subtitles) {
+    const value = normalizeSearchText(segment?.text)
+    if (value === '') continue
+    if (text !== '') text += ' '
+    const from = text.length
+    text += value
+    segments.push({
+      from,
+      to: text.length,
+      start: Number.isFinite(segment?.start) ? Math.max(0, segment.start) : null,
+      end: Number.isFinite(segment?.end) ? Math.max(0, segment.end) : null,
+    })
+  }
+  return { text, segments }
+}
+
+function findSegment(segments, offset) {
+  let found = null
+  for (const segment of segments) {
+    if (segment.from > offset) break
+    found = segment
+  }
+  return found
+}
+
 function toErrorPayload(error) {
   if (error instanceof AppError) return { code: error.code, detail: error.detail ?? null }
   return {
@@ -328,6 +441,8 @@ export function createApp(overrides = {}) {
   const receiving = new Set()
   const activeSummaryControllers = new Map()
   const activeConversionControllers = new Map()
+  const searchCache = new Map()
+  let searchCacheChars = 0
   const queue = []
   let activeCount = 0
   let jobSequence = 0
@@ -483,6 +598,100 @@ export function createApp(overrides = {}) {
         const rightTime = Date.parse(right.createdAt)
         return (Number.isFinite(rightTime) ? rightTime : 0) - (Number.isFinite(leftTime) ? leftTime : 0)
       })
+  }
+
+  // Subtitles and summaries are stored per item; the derived, whitespace-normalized
+  // text is kept until the file changes so repeated searches only scan strings.
+  function searchableContent(id) {
+    const file = summaryPath(id)
+    let stats
+    try {
+      stats = statSync(file)
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return null
+      throw error
+    }
+    const key = `${id}\n${stats.ino}\n${stats.mtimeMs}\n${stats.size}`
+    const cached = searchCache.get(key)
+    if (cached !== undefined) return cached
+    let content
+    try {
+      const saved = JSON.parse(readFileSync(file, 'utf8'))
+      const transcript = buildTranscript(Array.isArray(saved?.subtitles) ? saved.subtitles : [])
+      const summary = normalizeSearchText(saved?.summary)
+      content = { transcript, summary, chars: transcript.text.length + summary.length }
+    } catch (error) {
+      // One unreadable result must not hide the rest of the library.
+      logWarning(`could not read the saved recognition result of ${id}: ${error instanceof Error ? error.message : String(error)}`)
+      content = { transcript: { text: '', segments: [] }, summary: '', chars: 0 }
+    }
+    if (searchCacheChars > SEARCH_CACHE_MAX_CHARS) {
+      searchCache.clear()
+      searchCacheChars = 0
+    }
+    searchCache.set(key, content)
+    searchCacheChars += content.chars
+    return content
+  }
+
+  function searchVideo(video, patterns) {
+    const content = searchableContent(video.id)
+    const fields = [
+      { field: 'title', text: normalizeSearchText(video.title) },
+      { field: 'subtitle', text: content?.transcript.text ?? '' },
+      { field: 'summary', text: content?.summary ?? '' },
+    ]
+    const found = patterns.map(() => false)
+    const matches = []
+    const counts = {}
+    for (const { field, text } of fields) {
+      counts[field] = 0
+      if (text === '') continue
+      const { occurrences, hits } = scanText(text, patterns)
+      hits.forEach((hit, index) => { if (hit) found[index] = true })
+      counts[field] = occurrences.length
+      if (occurrences.length === 0) continue
+      if (field === 'title') {
+        const ranges = mergeRanges(occurrences.map(occurrence => [occurrence.start, occurrence.end]))
+        matches.push({ field, text, ranges: ranges.slice(0, SEARCH_TITLE_RANGE_LIMIT), occurrences: occurrences.length, start: null, end: null })
+        continue
+      }
+      for (const snippet of selectSnippets(text, occurrences, SEARCH_MATCH_LIMITS[field], SEARCH_SNIPPET_CONTEXT)) {
+        const segment = field === 'subtitle' ? findSegment(content.transcript.segments, snippet.offset) : null
+        matches.push({
+          field,
+          text: snippet.text,
+          ranges: snippet.ranges,
+          occurrences: snippet.occurrences,
+          start: segment?.start ?? null,
+          end: segment?.end ?? null,
+        })
+      }
+    }
+    // Every term must appear in at least one field of the item.
+    if (found.some(hit => !hit)) return null
+    return { ...video, counts, matches }
+  }
+
+  function searchLibrary(rawQuery, rawType) {
+    const { query, terms } = parseSearchQuery(rawQuery)
+    const type = rawType === null || rawType === '' ? 'all' : rawType
+    if (type !== 'all' && type !== 'video' && type !== 'audio') throw new AppError('invalid_type')
+    const patterns = terms.map(searchTermPattern)
+    const results = []
+    for (const video of listVideos()) {
+      if (type !== 'all' && (video.type === 'audio' ? 'audio' : 'video') !== type) continue
+      const result = searchVideo(video, patterns)
+      if (result) results.push(result)
+    }
+    // Title hits first; the library order (newest first) is kept inside each group.
+    results.sort((left, right) => (right.counts.title > 0 ? 1 : 0) - (left.counts.title > 0 ? 1 : 0))
+    return {
+      query,
+      total: results.length,
+      truncated: results.length > SEARCH_MAX_RESULTS,
+      results: results.slice(0, SEARCH_MAX_RESULTS),
+    }
   }
 
   function removeRecordFiles(dirs, record) {
@@ -1640,6 +1849,10 @@ export function createApp(overrides = {}) {
       sendJson(res, 200, { videos: listVideos() })
       return
     }
+    if (req.method === 'GET' && segments.length === 1 && segments[0] === 'search') {
+      sendJson(res, 200, searchLibrary(url.searchParams.get('q'), url.searchParams.get('type')))
+      return
+    }
     if (req.method === 'POST' && segments.length === 1 && segments[0] === 'download') {
       const body = await readJsonBody(req)
       const result = startDownload(body.url, body.type)
@@ -1752,6 +1965,8 @@ export function createApp(overrides = {}) {
     activeSummaryControllers.clear()
     for (const controller of activeConversionControllers.values()) controller.abort()
     activeConversionControllers.clear()
+    searchCache.clear()
+    searchCacheChars = 0
   }
 
   return { handler, dispose, options }

@@ -155,16 +155,21 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(page.headers.get('content-security-policy') || '', /default-src 'self'/)
     const html = await page.text()
     assert.match(html, /YouTube 与 Bilibili 视频库/)
+    assert.match(html, /<h1>影音智库<\/h1>/)
     assert.match(html, /id="content"/)
     assert.match(html, /src="\/app\.js"/)
+    assert.match(html, /id="tab-search"/)
+    assert.match(html, /data-tab="search"/)
 
     const script = await fetch(`${app.url}/app.js`)
     assert.equal(script.status, 200)
     assert.match(script.headers.get('content-type') || '', /javascript/)
     const source = await script.text()
     assert.match(source, /download-form/)
+    assert.match(source, /目前支持 YouTube、哔哩哔哩/)
     assert.match(source, /下载视频/)
     assert.match(source, /下载音频/)
+    assert.match(source, /Date\.parse\(left\.createdAt\) - Date\.parse\(right\.createdAt\)/)
     assert.match(source, /内容总结/)
     assert.match(source, /内容识别/)
     assert.match(source, /转为音频/)
@@ -181,6 +186,14 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /is-active/)
     assert.match(source, /data-action="library-type"/)
     assert.match(source, /state\.libraryType === 'audio'/)
+    assert.match(source, /search-form/)
+    assert.match(source, /data-action="search-type"/)
+    assert.match(source, /data-action="open-match"/)
+    assert.match(source, /runSearch/)
+    assert.match(source, /applyPendingSeek/)
+    assert.match(source, /search-mark/)
+    assert.match(source, /返回搜索结果/)
+    assert.match(source, /invalid_query/)
     new Function(source)
 
     const styles = await fetch(`${app.url}/styles.css`)
@@ -464,6 +477,12 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(typeof saved.updatedAt, 'string')
     const savedFile = path.join(dataDir, 'summaries', `${TEST_VIDEO_ID}.json`)
     assert.equal(existsSync(savedFile), true)
+    const subtitleHit = await (await fetch(`${app.url}/api/search?q=${encodeURIComponent('第二句')}`)).json()
+    assert.equal(subtitleHit.total, 1)
+    assert.deepEqual(subtitleHit.results[0].matches.map(match => [match.field, match.start, match.end]), [['subtitle', 1.4, 2.8]])
+    const summaryHit = await (await fetch(`${app.url}/api/search?q=${encodeURIComponent('内容总结')}`)).json()
+    assert.deepEqual(summaryHit.results.map(result => result.id), [TEST_VIDEO_ID])
+    assert.deepEqual(summaryHit.results[0].matches.map(match => match.text), ['这是内容总结。'])
     const listedWithSummary = await (await fetch(`${app.url}/api/videos`)).json()
     assert.equal(listedWithSummary.videos[0].hasSummary, true)
     assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
@@ -498,6 +517,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(deleted.deleted, 1)
     assert.equal(existsSync(savedFile), false)
     assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)).status, 404)
+    assert.deepEqual((await (await fetch(`${app.url}/api/search?q=${encodeURIComponent('第二句')}`)).json()).results, [])
   } finally {
     await app.close()
     await new Promise(resolve => {
@@ -553,6 +573,164 @@ setInterval(() => {}, 1000)
     assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
   } finally {
     controller.abort()
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('search matches titles, subtitles, and summaries of videos and audio', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-search-'))
+  const dataDir = path.join(workspace, 'data')
+  const summaries = path.join(dataDir, 'summaries')
+  mkdirSync(summaries, { recursive: true })
+  const video = {
+    id: 'vid-1',
+    type: 'video',
+    title: 'Google 免费 GPU 微调 90 亿参数模型',
+    channel: 'AI 频道',
+    duration: 600,
+    size: 10,
+    mime: 'video/mp4',
+    url: 'https://www.youtube.com/watch?v=aaaaaaaaaaa',
+    filename: 'videos/vid-1.mp4',
+    thumbnail: null,
+    createdAt: '2026-12-24T01:00:00.000Z',
+  }
+  const audio = {
+    ...video,
+    id: 'audio-vid-1',
+    type: 'audio',
+    mime: 'audio/mpeg',
+    filename: 'videos/audio-vid-1.mp3',
+    createdAt: '2026-12-24T02:00:00.000Z',
+  }
+  const other = {
+    ...audio,
+    id: 'audio-vid-2',
+    title: '图片插件更新',
+    channel: 'Kada玩AI',
+    duration: 71,
+    filename: 'videos/audio-vid-2.mp3',
+    createdAt: '2026-12-24T03:00:00.000Z',
+  }
+  writeFileSync(path.join(dataDir, 'library.json'), JSON.stringify({ version: 1, videos: [video, audio, other] }), 'utf8')
+  const recognitionFile = id => path.join(summaries, `${id}.json`)
+  const recognition = (id, subtitles, summary) => writeFileSync(
+    recognitionFile(id),
+    JSON.stringify({ version: 1, id, subtitles, summary, updatedAt: '2026-12-24T02:10:00.000Z' }),
+    'utf8',
+  )
+  recognition('audio-vid-1', [
+    { start: 0, end: 8.08, text: '今天我们用Google上的免费的GPU T4乘2来微调一个90亿参数的模型' },
+    { start: 8.08, end: 15.5, text: '模型参数需要约18GB显存，单个T4显卡最多16GB' },
+    { start: 15.5, end: 22, text: '所以要用两张T4显卡来分散模型' },
+  ], '### 主题概括\n本视频介绍了如何使用免费的 GPU 资源来微调模型。\n\n### 核心要点\n1. 使用两个 16GB 的 T4 显卡。')
+  recognition('audio-vid-2', [
+    { start: 0, end: 3, text: 'DSA直抓，AI 0.4.0 更新了' },
+    { start: 3, end: 9, text: '新增了四十个内置玩法' },
+  ], '主题概括：视频介绍了图片插件的更新，可在 GPU 上运行。')
+  const app = await launch({ dataDir })
+  const search = async (query, type) => {
+    const params = new URLSearchParams()
+    if (query !== undefined) params.set('q', query)
+    if (type !== undefined) params.set('type', type)
+    const response = await fetch(`${app.url}/api/search?${params.toString()}`)
+    return { status: response.status, body: await response.json() }
+  }
+  const highlighted = match => match.ranges.map(([start, end]) => match.text.slice(start, end))
+  try {
+    // Title hits come first; inside each group the newest item wins.
+    const gpu = await search('gpu')
+    assert.equal(gpu.status, 200)
+    assert.equal(gpu.body.query, 'gpu')
+    assert.equal(gpu.body.total, 3)
+    assert.equal(gpu.body.truncated, false)
+    assert.deepEqual(gpu.body.results.map(result => result.id), ['audio-vid-1', 'vid-1', 'audio-vid-2'])
+    assert.deepEqual(gpu.body.results.map(result => result.type), ['audio', 'video', 'audio'])
+    assert.deepEqual(gpu.body.results.map(result => result.counts), [
+      { title: 1, subtitle: 1, summary: 1 },
+      { title: 1, subtitle: 0, summary: 0 },
+      { title: 0, subtitle: 0, summary: 1 },
+    ])
+    assert.equal(gpu.body.results[0].hasSummary, true)
+    assert.equal(gpu.body.results[0].hasThumbnail, false)
+    assert.deepEqual(gpu.body.results[0].matches.map(match => match.field), ['title', 'subtitle', 'summary'])
+    assert.deepEqual(gpu.body.results[1].matches, [{
+      field: 'title',
+      text: 'Google 免费 GPU 微调 90 亿参数模型',
+      ranges: [[10, 13]],
+      occurrences: 1,
+      start: null,
+      end: null,
+    }])
+
+    // Subtitle hits carry the timestamp of their segment and a trimmed snippet.
+    const memory = await search('16GB')
+    assert.deepEqual(memory.body.results.map(result => result.id), ['audio-vid-1'])
+    const subtitle = memory.body.results[0].matches.find(match => match.field === 'subtitle')
+    assert.equal(subtitle.start, 8.08)
+    assert.equal(subtitle.end, 15.5)
+    assert.equal(subtitle.occurrences, 1)
+    assert.deepEqual(highlighted(subtitle), ['16GB'])
+    assert.equal(subtitle.text.startsWith('…'), true)
+    assert.equal(subtitle.text.endsWith('所以要用两张T4显卡来分散模型'), true)
+    assert.equal(subtitle.text.length < 80, true)
+    const summary = memory.body.results[0].matches.find(match => match.field === 'summary')
+    assert.equal(summary.start, null)
+    assert.equal(summary.end, null)
+    assert.deepEqual(highlighted(summary), ['16GB'])
+
+    // Every term must match somewhere in the item, ignoring case and spaces.
+    const both = await search('  微调   显卡  ')
+    assert.equal(both.body.query, '微调 显卡')
+    assert.deepEqual(both.body.results.map(result => result.id), ['audio-vid-1'])
+    assert.deepEqual(both.body.results[0].counts, { title: 1, subtitle: 3, summary: 2 })
+    const joined = await search('GPUT4')
+    assert.deepEqual(joined.body.results.map(result => result.id), ['audio-vid-1'])
+    assert.deepEqual(joined.body.results[0].counts, { title: 0, subtitle: 1, summary: 0 })
+    assert.deepEqual(highlighted(joined.body.results[0].matches[0]), ['GPU T4'])
+    assert.equal(joined.body.results[0].matches[0].start, 0)
+
+    // Nearby occurrences share one snippet; the count still reports every hit.
+    const repeated = await search('T4')
+    assert.deepEqual(repeated.body.results[0].counts, { title: 0, subtitle: 3, summary: 1 })
+    assert.deepEqual(repeated.body.results[0].matches.map(match => match.occurrences), [1, 1])
+
+    const scope = await search('微调')
+    assert.deepEqual(scope.body.results.map(result => result.id), ['audio-vid-1', 'vid-1'])
+    assert.deepEqual((await search('微调', 'all')).body.results.map(result => result.id), ['audio-vid-1', 'vid-1'])
+    assert.deepEqual((await search('微调', 'video')).body.results.map(result => result.id), ['vid-1'])
+    assert.deepEqual((await search('微调', 'audio')).body.results.map(result => result.id), ['audio-vid-1'])
+    assert.deepEqual((await search('主题概括')).body.results.map(result => result.id), ['audio-vid-2', 'audio-vid-1'])
+    assert.deepEqual((await search('不存在的词')).body, { query: '不存在的词', total: 0, truncated: false, results: [] })
+
+    for (const query of [undefined, '', '   ', 'x'.repeat(101), Array.from({ length: 9 }, (_, index) => `t${index}`).join(' ')]) {
+      const invalid = await search(query)
+      assert.equal(invalid.status, 400)
+      assert.equal(invalid.body.error.code, 'invalid_query')
+    }
+    const badType = await search('gpu', 'book')
+    assert.equal(badType.status, 400)
+    assert.equal(badType.body.error.code, 'invalid_type')
+
+    // An unreadable recognition result only removes that item's subtitles and summary.
+    writeFileSync(recognitionFile('audio-vid-2'), '{ not json', 'utf8')
+    assert.deepEqual((await search('图片插件')).body.results.map(result => result.id), ['audio-vid-2'])
+    assert.deepEqual((await search('内置玩法')).body.results, [])
+
+    // A re-saved result replaces what a previous search cached.
+    recognition('audio-vid-2', [], '主题概括：现在支持导出 SVG。')
+    const updated = await search('SVG')
+    assert.deepEqual(updated.body.results.map(result => result.id), ['audio-vid-2'])
+    assert.deepEqual(updated.body.results[0].matches.map(match => [match.field, match.text]), [['summary', '主题概括：现在支持导出 SVG。']])
+    assert.deepEqual((await search('内置玩法')).body.results, [])
+
+    const deleted = await (await fetch(`${app.url}/api/delete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: ['vid-1'] }),
+    })).json()
+    assert.equal(deleted.deleted, 1)
+    assert.deepEqual((await search('微调')).body.results.map(result => result.id), ['audio-vid-1'])
+  } finally {
     await app.close()
     rmSync(workspace, { recursive: true, force: true })
   }
@@ -725,6 +903,7 @@ test('optional Basic Auth protects the UI and API while health stays public', as
       headers: { authorization: `Basic ${Buffer.from('alice:wrong').toString('base64')}` },
     })
     assert.equal(wrong.status, 401)
+    assert.equal((await fetch(`${app.url}/api/search?q=test`)).status, 401)
     const api = await fetch(`${app.url}/api/videos`, { headers: { authorization } })
     assert.equal(api.status, 200)
   } finally {

@@ -11,6 +11,7 @@
     liveAlert: document.getElementById('live-alert'),
     tabDownload: document.getElementById('tab-download'),
     tabLibrary: document.getElementById('tab-library'),
+    tabSearch: document.getElementById('tab-search'),
     libraryCount: document.getElementById('library-count'),
   }
 
@@ -32,6 +33,9 @@
     confirmDelete: false,
     deleting: false,
     playingId: null,
+    playingFrom: 'library',
+    pendingSeek: null,
+    pendingSummaryFocus: false,
     videoError: false,
     retryingId: null,
     savedScroll: 0,
@@ -49,6 +53,17 @@
     playerSummaryError: null,
     playerSummaryRun: 0,
     playerActiveSubtitle: -1,
+    search: {
+      query: '',
+      submitted: '',
+      type: 'all',
+      status: 'idle',
+      error: null,
+      results: null,
+      total: 0,
+      truncated: false,
+      run: 0,
+    },
   }
 
   let noticeTimer = null
@@ -56,11 +71,20 @@
   let pollInFlight = false
   let renderedNotice = null
   let summaryController = null
+  let searchController = null
+  let searchTimer = null
+  let composing = false
+  let deferredRender = false
+
+  const TAB_ORDER = ['download', 'library', 'search']
+  const SEARCH_TYPES = [['all', '全部'], ['video', '视频'], ['audio', '音频']]
+  const SEARCH_DEBOUNCE_MS = 300
 
   const ERROR_MESSAGES = {
     network: '无法连接到服务，请检查网络或确认服务正在运行。',
     unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
     invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
+    invalid_query: '请输入 1 到 100 个字符的搜索关键词，最多 8 个。',
     ffmpeg_required: '此操作需要 ffmpeg，请确认服务端已安装并可用。',
     upload_config: '请配置接收端的 HTTPS 地址 CLOUD_URL 和上传令牌 UPLOAD_TOKEN。',
     upload_denied: '接收端拒绝上传，请检查两端的 UPLOAD_TOKEN。',
@@ -111,6 +135,7 @@
     calendar: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><rect x="4" y="5.5" width="16" height="14" rx="3"/><path d="M8 3.5v4M16 3.5v4M4 10h16"/></svg>',
     close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7 7l10 10M17 7L7 17"/></svg>',
     error: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r="0.8" fill="currentColor" stroke="none"/></svg>',
+    search: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>',
   }
 
   function escapeHtml(value) {
@@ -174,6 +199,20 @@
     if (detail.length === 0) return base
     const shortened = detail.length > 500 ? `${detail.slice(0, 500)}…` : detail
     return `${base}\n${shortened}`
+  }
+
+  function highlightText(text, ranges) {
+    const value = String(text ?? '')
+    let html = ''
+    let cursor = 0
+    for (const range of Array.isArray(ranges) ? ranges : []) {
+      const start = Math.max(cursor, Number(range[0]) || 0)
+      const end = Math.min(value.length, Number(range[1]) || 0)
+      if (end <= start) continue
+      html += `${escapeHtml(value.slice(cursor, start))}<mark class="search-mark">${escapeHtml(value.slice(start, end))}</mark>`
+      cursor = end
+    }
+    return html + escapeHtml(value.slice(cursor))
   }
 
   function phaseLabel(phase) {
@@ -322,12 +361,12 @@
   }
 
   function updateHeader() {
-    const selectedTab = state.tab === 'download' ? els.tabDownload : els.tabLibrary
-    const otherTab = state.tab === 'download' ? els.tabLibrary : els.tabDownload
-    selectedTab.setAttribute('aria-selected', 'true')
-    selectedTab.tabIndex = 0
-    otherTab.setAttribute('aria-selected', 'false')
-    otherTab.tabIndex = -1
+    const tabs = { download: els.tabDownload, library: els.tabLibrary, search: els.tabSearch }
+    for (const [name, element] of Object.entries(tabs)) {
+      const selected = state.tab === name
+      element.setAttribute('aria-selected', selected ? 'true' : 'false')
+      element.tabIndex = selected ? 0 : -1
+    }
 
     const showCount = state.videosStatus === 'ready' || state.videos.length > 0
     if (showCount) {
@@ -346,10 +385,17 @@
   }
 
   function render(focusOverride) {
+    if (composing) {
+      // Replacing the focused input mid-composition would cancel the IME session.
+      deferredRender = true
+      return
+    }
     const focusInfo = focusOverride === undefined ? captureFocus() : focusOverride
     renderChrome()
-    els.content.setAttribute('aria-labelledby', state.tab === 'download' ? 'tab-download' : 'tab-library')
-    els.content.innerHTML = state.tab === 'download' ? renderDownloadTab() : renderLibraryTab()
+    els.content.setAttribute('aria-labelledby', `tab-${state.tab}`)
+    els.content.innerHTML = state.tab === 'download'
+      ? renderDownloadTab()
+      : renderMediaTab()
     const selectAll = document.getElementById('select-all')
     if (selectAll instanceof HTMLInputElement) selectAll.indeterminate = someSelected()
     if (focusInfo) restoreFocus(focusInfo)
@@ -374,13 +420,14 @@
   function renderDownloadTab() {
     const errorId = state.formError ? 'form-error' : ''
     const describedBy = errorId ? `${errorId} download-hint` : 'download-hint'
-    const activeJobs = state.jobs.filter(job => job.status === 'queued' || job.status === 'running')
-    const failedJobs = state.jobs.filter(job => job.status === 'error')
+    const orderedJobs = [...state.jobs].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt))
+    const activeJobs = orderedJobs.filter(job => job.status === 'queued' || job.status === 'running')
+    const failedJobs = orderedJobs.filter(job => job.status === 'error')
     const formHtml = `
       <div class="card">
         <h2 class="section-title">新建下载</h2>
         <form class="form" id="download-form" novalidate>
-          <label class="field-label" for="video-url">YouTube 或 Bilibili 视频链接</label>
+          <label class="field-label" for="video-url">目前支持 YouTube、哔哩哔哩</label>
           <div class="form-row">
             <input
               id="video-url"
@@ -509,10 +556,6 @@
   }
 
   function renderLibraryTab() {
-    if (state.playingId !== null) {
-      const playing = state.videos.find(video => video.id === state.playingId)
-      if (playing) return renderPlayer(playing)
-    }
     if (state.videosStatus === 'loading' && state.videos.length === 0) {
       return `
         <div class="state" role="status">
@@ -668,6 +711,192 @@
       : `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
   }
 
+  function renderMediaTab() {
+    if (state.playingId !== null) {
+      const playing = state.videos.find(video => video.id === state.playingId)
+      if (playing) return renderPlayer(playing)
+    }
+    return state.tab === 'search' ? renderSearchTab() : renderLibraryTab()
+  }
+
+  function renderSearchTab() {
+    const search = state.search
+    return `
+      <div class="card">
+        <h2 class="section-title">搜索库存</h2>
+        <form class="form" id="search-form" role="search" novalidate>
+          <label class="field-label" for="search-input">搜索视频和音频的标题、字幕与内容总结</label>
+          <div class="form-row">
+            <input
+              id="search-input"
+              class="url-input"
+              data-focus="search-input"
+              type="search"
+              autocomplete="off"
+              spellcheck="false"
+              enterkeyhint="search"
+              maxlength="100"
+              placeholder="输入关键词，例如：GPU 微调"
+              value="${escapeHtml(search.query)}"
+              aria-describedby="search-hint"
+            >
+            <div class="download-actions">
+              <button type="submit" class="btn btn-primary download-btn" data-focus="search-button">搜索</button>
+            </div>
+          </div>
+          <p id="search-hint" class="hint">多个关键词用空格分隔，需全部命中；字幕和内容总结来自已完成的「内容识别」。</p>
+        </form>
+        <div class="tabs search-type-tabs" role="tablist" aria-label="搜索范围">
+          ${SEARCH_TYPES.map(([value, label]) => `
+            <button
+              type="button"
+              class="tab"
+              id="search-type-${value}"
+              role="tab"
+              aria-selected="${search.type === value ? 'true' : 'false'}"
+              aria-controls="search-results"
+              tabindex="${search.type === value ? '0' : '-1'}"
+              data-action="search-type"
+              data-search-type="${value}"
+              data-focus="search-type-${value}"
+            >${label}</button>
+          `).join('')}
+        </div>
+      </div>
+      ${renderSearchResults()}
+    `
+  }
+
+  function searchStatusText() {
+    const search = state.search
+    if (search.status === 'loading') return '正在搜索…'
+    if (search.results.length === 0) return `没有找到与「${search.submitted}」相关的内容`
+    return `找到 ${search.total} 项${search.truncated ? `，显示前 ${search.results.length} 项` : ''}`
+  }
+
+  function renderSearchResults() {
+    const search = state.search
+    const loading = search.status === 'loading'
+    if (search.status === 'error') {
+      return `
+        <div class="state" role="alert">
+          <span class="state-icon">${ICONS.search}</span>
+          <h2>搜索失败</h2>
+          <p>${escapeHtml(errorText(search.error))}</p>
+          <button type="button" class="btn btn-secondary" data-action="retry-search" data-focus="retry-search">重试</button>
+        </div>
+      `
+    }
+    if (loading && (search.results === null || search.results.length === 0)) {
+      return `
+        <div class="state" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>正在搜索…</p>
+        </div>
+      `
+    }
+    if (search.results === null) {
+      return `
+        <div class="state">
+          <span class="state-icon">${ICONS.search}</span>
+          <h2>搜索标题、字幕和内容总结</h2>
+          <p>输入关键词开始搜索，例如标题中的词、字幕里听到的话，或总结里的要点。</p>
+        </div>
+      `
+    }
+    if (search.results.length === 0) {
+      return `
+        <div class="state">
+          <span class="state-icon">${ICONS.search}</span>
+          <h2>没有找到「${escapeHtml(search.submitted)}」</h2>
+          <p>试试更短的关键词，或切换搜索范围。只有完成「内容识别」的音频才有字幕和内容总结可搜索。</p>
+        </div>
+      `
+    }
+    return `
+      <p class="search-status" role="status">
+        ${loading ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}
+        <span>${escapeHtml(searchStatusText())}</span>
+      </p>
+      <div class="search-results" id="search-results" role="tabpanel" aria-labelledby="search-type-${search.type}" aria-busy="${loading ? 'true' : 'false'}">
+        ${search.results.map(renderSearchResult).join('')}
+      </div>
+    `
+  }
+
+  function renderSearchResult(result) {
+    const id = result.id
+    const titleText = result.title || result.url || id
+    const titleMatch = result.matches.find(match => match.field === 'title')
+    const title = titleMatch ? highlightText(titleMatch.text, titleMatch.ranges) : escapeHtml(titleText)
+    const created = formatDateTime(result.createdAt)
+    const metaParts = [
+      `<span class="video-created">${ICONS.calendar}<time datetime="${escapeHtml(result.createdAt)}" title="${escapeHtml(created)}">创建于 ${escapeHtml(created)}</time></span>`,
+    ]
+    if (result.channel) metaParts.push(`<span>${escapeHtml(result.channel)}</span>`)
+    if (result.duration !== null && result.duration !== undefined) {
+      metaParts.push(`<span>${escapeHtml(formatDuration(result.duration))}</span>`)
+    }
+    const matches = result.matches.filter(match => match.field !== 'title')
+    const counts = result.counts && typeof result.counts === 'object' ? result.counts : {}
+    const shown = matches.reduce((total, match) => total + (Number(match.occurrences) || 0), 0)
+    const remaining = (Number(counts.subtitle) || 0) + (Number(counts.summary) || 0) - shown
+    return `
+      <article class="search-result">
+        <div class="search-cover">
+          ${renderCover(result, `播放 ${titleText}`)}
+        </div>
+        <div class="search-body">
+          <div class="search-head">
+            <h3 class="search-title">
+              <button
+                type="button"
+                class="video-title-button"
+                data-action="play"
+                data-video-id="${escapeHtml(id)}"
+                data-focus="search-title-${escapeHtml(id)}"
+                title="${escapeHtml(titleText)}"
+              >${title}</button>
+            </h3>
+            <span class="search-badge">${result.type === 'audio' ? '音频' : '视频'}</span>
+          </div>
+          <p class="video-meta">${metaParts.join('')}</p>
+          ${matches.length > 0 ? `
+            <ul class="search-matches">
+              ${matches.map((match, index) => renderSearchMatch(result, match, index)).join('')}
+            </ul>
+          ` : ''}
+          ${remaining > 0 ? `<p class="search-more">还有 ${remaining} 处匹配未显示</p>` : ''}
+        </div>
+      </article>
+    `
+  }
+
+  function renderSearchMatch(result, match, index) {
+    const id = result.id
+    const subtitle = match.field === 'subtitle'
+    const time = subtitle && Number.isFinite(match.start) ? subtitleTime(match.start) : ''
+    const action = subtitle ? (time ? `从 ${time} 处播放` : '播放') : '查看内容总结'
+    return `
+      <li>
+        <button
+          type="button"
+          class="search-match"
+          data-action="open-match"
+          data-video-id="${escapeHtml(id)}"
+          data-match-field="${escapeHtml(match.field)}"
+          data-match-start="${Number.isFinite(match.start) ? String(match.start) : ''}"
+          data-focus="search-match-${escapeHtml(id)}-${index}"
+          title="${escapeHtml(action)}"
+        >
+          <span class="search-match-field">${subtitle ? '字幕' : '总结'}</span>
+          ${time ? `<span class="search-match-time">${time}</span>` : ''}
+          <span class="search-match-text">${highlightText(match.text, match.ranges)}</span>
+        </button>
+      </li>
+    `
+  }
+
   function renderSubtitles(summary) {
     if (summary.subtitles.length === 0) {
       return `<p class="summary-placeholder">${summary.phase === 'transcribing' ? '正在等待识别结果…' : '暂无字幕'}</p>`
@@ -750,6 +979,7 @@
     state.playerSummaryStatus = 'idle'
     state.playerSummaryError = null
     state.playerActiveSubtitle = -1
+    state.pendingSummaryFocus = false
   }
 
   function renderPlayerSubtitleContent() {
@@ -848,6 +1078,10 @@
       state.playerSummaryText = typeof saved.summary === 'string' ? saved.summary : ''
       state.playerSummaryStatus = 'ready'
       updatePlayerSummaryPanel()
+      if (state.pendingSummaryFocus) {
+        state.pendingSummaryFocus = false
+        scrollPlayerSummaryTo(searchTerms())
+      }
     } catch (error) {
       if (state.playingId !== id || state.playerSummaryRun !== run) return
       state.playerSummaryStatus = 'error'
@@ -871,7 +1105,7 @@
     return `
       <div class="player-view">
         <button type="button" class="back-btn" data-action="back" data-focus="player-back">
-          ${ICONS.back}返回库存
+          ${ICONS.back}${state.playingFrom === 'search' ? '返回搜索结果' : '返回库存'}
         </button>
         <div class="${audio ? 'audio-frame' : 'player-frame'}">
           <${tag}
@@ -912,31 +1146,13 @@
     const selected = state.selected.has(id)
     const created = formatDateTime(video.createdAt)
     const titleAttribute = escapeHtml(mediaTitle(video))
-    const thumbnail = video.hasThumbnail
-      ? `<img class="cover-img" src="${escapeHtml(videoThumbnailUrl(id))}" alt="" loading="lazy" decoding="async">`
-      : ''
-    const duration = video.duration !== null && video.duration !== undefined
-      ? `<span class="cover-duration" aria-hidden="true">${escapeHtml(formatDuration(video.duration))}</span>`
-      : ''
     const size = video.size !== null && video.size !== undefined
       ? `<span class="video-size">${escapeHtml(formatBytes(video.size))}</span>`
       : ''
     return `
       <article class="video-card${selected ? ' is-selected' : ''}">
         <div class="cover-wrap">
-          <button
-            type="button"
-            class="cover"
-            data-action="play"
-            data-video-id="${escapeHtml(id)}"
-            data-focus="play-cover-${escapeHtml(id)}"
-            aria-label="播放 ${titleAttribute}"
-          >
-            <span class="cover-fallback" aria-hidden="true">${ICONS.film}</span>
-            ${thumbnail}
-            <span class="cover-play" aria-hidden="true">${ICONS.play}</span>
-            ${duration}
-          </button>
+          ${renderCover(video, `播放 ${mediaTitle(video)}`)}
           <input
             type="checkbox"
             class="card-check"
@@ -967,6 +1183,31 @@
           </p>
         </div>
       </article>
+    `
+  }
+
+  function renderCover(video, label) {
+    const id = video.id
+    const thumbnail = video.hasThumbnail
+      ? `<img class="cover-img" src="${escapeHtml(videoThumbnailUrl(id))}" alt="" loading="lazy" decoding="async">`
+      : ''
+    const duration = video.duration !== null && video.duration !== undefined
+      ? `<span class="cover-duration" aria-hidden="true">${escapeHtml(formatDuration(video.duration))}</span>`
+      : ''
+    return `
+      <button
+        type="button"
+        class="cover"
+        data-action="play"
+        data-video-id="${escapeHtml(id)}"
+        data-focus="play-cover-${escapeHtml(id)}"
+        aria-label="${escapeHtml(label)}"
+      >
+        <span class="cover-fallback" aria-hidden="true">${ICONS.film}</span>
+        ${thumbnail}
+        <span class="cover-play" aria-hidden="true">${ICONS.play}</span>
+        ${duration}
+      </button>
     `
   }
 
@@ -1014,6 +1255,7 @@
       pruneSelected()
       if (state.playingId !== null && !state.videos.some(video => video.id === state.playingId)) {
         state.playingId = null
+        state.pendingSeek = null
         resetPlayerSummary()
         state.videoError = false
       }
@@ -1332,6 +1574,116 @@
     render({ key: selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}` })
   }
 
+  function searchTerms() {
+    return state.search.query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  }
+
+  function scheduleSearch() {
+    if (searchTimer !== null) clearTimeout(searchTimer)
+    searchTimer = setTimeout(() => {
+      searchTimer = null
+      void runSearch()
+    }, SEARCH_DEBOUNCE_MS)
+  }
+
+  async function runSearch(focusOverride) {
+    const search = state.search
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    searchController?.abort()
+    searchController = null
+    const run = search.run + 1
+    search.run = run
+    const query = search.query.trim()
+    if (query === '') {
+      search.status = 'idle'
+      search.error = null
+      search.results = null
+      search.total = 0
+      search.truncated = false
+      search.submitted = ''
+      renderBackground(focusOverride)
+      return
+    }
+    const controller = new AbortController()
+    searchController = controller
+    search.status = 'loading'
+    search.error = null
+    renderBackground(focusOverride)
+    const params = new URLSearchParams({ q: query })
+    if (search.type !== 'all') params.set('type', search.type)
+    try {
+      const data = await api(`/search?${params.toString()}`, { signal: controller.signal })
+      if (search.run !== run || controller.signal.aborted) return
+      search.results = Array.isArray(data.results) ? data.results : []
+      search.total = Number.isFinite(data.total) ? data.total : search.results.length
+      search.truncated = data.truncated === true
+      search.submitted = query
+      search.status = 'ready'
+    } catch (error) {
+      if (search.run !== run || controller.signal.aborted) return
+      search.status = 'error'
+      search.error = error
+    } finally {
+      if (searchController === controller) searchController = null
+      if (search.run === run) renderBackground()
+    }
+  }
+
+  function switchSearchType(next) {
+    if (!SEARCH_TYPES.some(([value]) => value === next) || next === state.search.type) return
+    state.search.type = next
+    void runSearch({ key: `search-type-${next}` })
+  }
+
+  function openMatch(videoId, field, start, focusKey) {
+    const seconds = field === 'subtitle' ? Number.parseFloat(start) : Number.NaN
+    startPlay(videoId, focusKey, Number.isFinite(seconds) ? seconds : null, field === 'summary')
+  }
+
+  function applyPendingSeek() {
+    const target = state.pendingSeek
+    if (target === null) return
+    const player = document.getElementById('player-video')
+    if (!(player instanceof HTMLMediaElement)) return
+    state.pendingSeek = null
+    const seek = () => {
+      if (!player.isConnected) return
+      try { player.currentTime = target } catch { /* the browser may refuse before metadata arrives */ }
+      const playing = player.play()
+      if (playing && typeof playing.catch === 'function') playing.catch(() => {})
+    }
+    if (player.readyState >= 1) seek()
+    else player.addEventListener('loadedmetadata', seek, { once: true })
+  }
+
+  function scrollPlayerSummaryTo(terms) {
+    const output = document.getElementById('player-summary-output')
+    const node = output?.firstChild
+    if (!output || !node || node.nodeType !== Node.TEXT_NODE) return
+    const source = node.data
+    const lower = source.toLowerCase()
+    if (lower.length !== source.length) return
+    let index = -1
+    let length = 0
+    for (const term of terms) {
+      const found = lower.indexOf(term)
+      if (found >= 0 && (index < 0 || found < index)) {
+        index = found
+        length = term.length
+      }
+    }
+    if (index < 0) return
+    const range = document.createRange()
+    range.setStart(node, index)
+    range.setEnd(node, index + length)
+    const box = output.getBoundingClientRect()
+    const rect = range.getBoundingClientRect()
+    output.scrollTop += rect.top - box.top - output.clientHeight / 3
+  }
+
   function toggleOne(videoId, checked) {
     if (checked) state.selected.add(videoId)
     else state.selected.delete(videoId)
@@ -1372,23 +1724,37 @@
     render({ key: 'delete-selected' })
   }
 
-  function startPlay(videoId, focusKey) {
-    const video = state.videos.find(candidate => candidate.id === videoId)
-    if (!video) return
+  function startPlay(videoId, focusKey, seekTo = null, focusSummary = false) {
+    let video = state.videos.find(candidate => candidate.id === videoId)
+    if (!video) {
+      // A search result can be newer than the loaded library list.
+      const found = state.search.results?.find(candidate => candidate.id === videoId)
+      if (!found) return
+      video = { ...found }
+      state.videos = [...state.videos, video]
+        .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+    }
     state.confirmDelete = false
     state.savedScroll = els.mainScroll.scrollTop
     state.lastPlayedFocus = focusKey || `video-title-${videoId}`
+    state.playingFrom = state.tab === 'search' ? 'search' : 'library'
+    state.restoreScroll = 0
     state.videoError = false
     resetPlayerSummary()
+    state.pendingSeek = Number.isFinite(seekTo) && seekTo > 0 ? seekTo : null
+    state.pendingSummaryFocus = focusSummary
     state.playerSummaryStatus = video.type === 'audio' ? 'empty' : 'idle'
     state.playingId = videoId
     render({ key: 'player-back' })
     if (video.type === 'audio' && video.hasSummary) void loadPlayerSummary(videoId)
+    applyPendingSeek()
   }
 
   function stopPlay() {
     const focus = state.lastPlayedFocus
+    state.tab = state.playingFrom
     state.playingId = null
+    state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
     state.restoreScroll = state.savedScroll
@@ -1401,6 +1767,7 @@
     state.selected = new Set()
     state.confirmDelete = false
     state.playingId = null
+    state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
     state.restoreScroll = 0
@@ -1408,9 +1775,10 @@
   }
 
   function switchTab(next) {
-    if (next !== 'download' && next !== 'library') return
+    if (!TAB_ORDER.includes(next)) return
     state.tab = next
     state.playingId = null
+    state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
     state.confirmDelete = false
@@ -1507,6 +1875,18 @@
       switchLibraryType(target.dataset.libraryType)
       return
     }
+    if (action === 'search-type') {
+      switchSearchType(target.dataset.searchType)
+      return
+    }
+    if (action === 'retry-search') {
+      void runSearch()
+      return
+    }
+    if (action === 'open-match') {
+      openMatch(target.dataset.videoId, target.dataset.matchField, target.dataset.matchStart, target.dataset.focus)
+      return
+    }
     if (action === 'play') {
       startPlay(target.dataset.videoId, target.dataset.focus)
       return
@@ -1572,16 +1952,54 @@
 
   function handleSubmit(event) {
     const form = event.target
-    if (!(form instanceof HTMLFormElement) || form.id !== 'download-form') return
+    if (!(form instanceof HTMLFormElement)) return
+    if (form.id === 'search-form') {
+      event.preventDefault()
+      void runSearch()
+      return
+    }
+    if (form.id !== 'download-form') return
     event.preventDefault()
     void submitDownload(event.submitter?.value || 'video')
   }
 
   function handleInput(event) {
     const target = event.target
-    if (target instanceof HTMLInputElement && target.id === 'video-url') {
+    if (!(target instanceof HTMLInputElement)) return
+    if (target.id === 'video-url') {
       state.url = target.value
+      return
     }
+    if (target.id === 'search-input') {
+      state.search.query = target.value
+      if (!event.isComposing && !composing) scheduleSearch()
+    }
+  }
+
+  function flushDeferredRender() {
+    if (!deferredRender) return
+    deferredRender = false
+    render()
+  }
+
+  function handleCompositionStart() {
+    composing = true
+  }
+
+  function handleCompositionEnd(event) {
+    composing = false
+    const target = event.target
+    if (target instanceof HTMLInputElement && target.id === 'search-input') {
+      state.search.query = target.value
+      scheduleSearch()
+    }
+    flushDeferredRender()
+  }
+
+  function handleBlur() {
+    if (!composing) return
+    composing = false
+    flushDeferredRender()
   }
 
   function handleChange(event) {
@@ -1596,27 +2014,29 @@
     }
   }
 
+  function cycle(order, current, key, step) {
+    if (key === 'Home') return order[0]
+    if (key === 'End') return order[order.length - 1]
+    const index = Math.max(0, order.indexOf(current))
+    return order[(index + step + order.length) % order.length]
+  }
+
   function handleKeyDown(event) {
     const target = event.target instanceof Element ? event.target : null
     const tab = target ? target.closest('[role="tab"]') : null
     if (tab && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'
       || event.key === 'Home' || event.key === 'End')) {
       event.preventDefault()
+      const step = event.key === 'ArrowRight' ? 1 : -1
       if (tab.dataset.action === 'library-type') {
-        const next = event.key === 'Home'
-          ? 'video'
-          : event.key === 'End'
-            ? 'audio'
-            : state.libraryType === 'video' ? 'audio' : 'video'
-        switchLibraryType(next)
+        switchLibraryType(cycle(['video', 'audio'], tab.dataset.libraryType, event.key, step))
         return
       }
-      const next = event.key === 'Home'
-        ? 'download'
-        : event.key === 'End'
-          ? 'library'
-          : state.tab === 'download' ? 'library' : 'download'
-      switchTab(next)
+      if (tab.dataset.action === 'search-type') {
+        switchSearchType(cycle(SEARCH_TYPES.map(([value]) => value), tab.dataset.searchType, event.key, step))
+        return
+      }
+      switchTab(cycle(TAB_ORDER, tab.dataset.tab, event.key, step))
       return
     }
     if (event.key === 'Escape' && state.confirmDelete && !state.deleting) {
@@ -1652,6 +2072,9 @@
   document.addEventListener('input', handleInput)
   document.addEventListener('change', handleChange)
   document.addEventListener('keydown', handleKeyDown)
+  document.addEventListener('compositionstart', handleCompositionStart)
+  document.addEventListener('compositionend', handleCompositionEnd)
+  document.addEventListener('blur', handleBlur, true)
   els.content.addEventListener('error', handleMediaError, true)
   els.content.addEventListener('timeupdate', handleSubtitleTiming, true)
   els.content.addEventListener('seeked', handleSubtitleTiming, true)
