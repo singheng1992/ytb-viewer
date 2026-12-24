@@ -1291,6 +1291,19 @@
           updateSummaryStreamOutput()
           return
         }
+        if (event.type === 'subtitle_delta' && typeof event.delta === 'string' && event.delta) {
+          if (state.summary.subtitles.length === 0) {
+            state.summary.subtitles.push({ start: null, end: null, text: '' })
+          }
+          state.summary.subtitles[state.summary.subtitles.length - 1].text += event.delta
+          updateSummaryStreamOutput()
+          return
+        }
+        if (event.type === 'subtitle_done' && typeof event.text === 'string' && event.text.trim()) {
+          state.summary.subtitles = [{ start: null, end: null, text: event.text }]
+          updateSummaryStreamOutput()
+          return
+        }
         if (event.type === 'summary_delta' && typeof event.delta === 'string') {
           state.summary.summary += event.delta
           updateSummaryStreamOutput()
