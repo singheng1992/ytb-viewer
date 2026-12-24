@@ -893,13 +893,13 @@
         <p class="player-meta">${metaParts.join('')}</p>
         ${audio ? `
           <div class="player-analysis">
-            <section class="player-summary" aria-labelledby="player-summary-title">
-              <h3 id="player-summary-title">内容总结</h3>
-              <pre class="player-summary-output${state.playerSummaryText ? '' : ' summary-placeholder'}" id="player-summary-output">${escapeHtml(playerSummaryContent())}</pre>
-            </section>
             <section class="player-subtitles" aria-labelledby="player-subtitles-title">
               <h3 id="player-subtitles-title">同步字幕</h3>
               <div class="player-subtitle-output" id="player-subtitle-output">${renderPlayerSubtitleContent()}</div>
+            </section>
+            <section class="player-summary" aria-labelledby="player-summary-title">
+              <h3 id="player-summary-title">内容总结</h3>
+              <pre class="player-summary-output${state.playerSummaryText ? '' : ' summary-placeholder'}" id="player-summary-output">${escapeHtml(playerSummaryContent())}</pre>
             </section>
           </div>
         ` : ''}
@@ -1288,19 +1288,6 @@
             end: Number.isFinite(event.end) ? event.end : null,
             text: event.text,
           })
-          updateSummaryStreamOutput()
-          return
-        }
-        if (event.type === 'subtitle_delta' && typeof event.delta === 'string' && event.delta) {
-          if (state.summary.subtitles.length === 0) {
-            state.summary.subtitles.push({ start: null, end: null, text: '' })
-          }
-          state.summary.subtitles[state.summary.subtitles.length - 1].text += event.delta
-          updateSummaryStreamOutput()
-          return
-        }
-        if (event.type === 'subtitle_done' && typeof event.text === 'string' && event.text.trim()) {
-          state.summary.subtitles = [{ start: null, end: null, text: event.text }]
           updateSummaryStreamOutput()
           return
         }

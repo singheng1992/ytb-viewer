@@ -1424,7 +1424,7 @@ export function createApp(overrides = {}) {
     return target
   }
 
-  async function transcribeAudio(audioFile, endpoint, signal, onDelta) {
+  async function transcribeAudio(audioFile, endpoint, signal) {
     if (typeof options.asrModel !== 'string' || options.asrModel.trim() === '') {
       throw new AppError('asr_config')
     }
@@ -1432,22 +1432,16 @@ export function createApp(overrides = {}) {
     const model = options.asrModel.trim()
     const configuredFormat = typeof options.asrResponseFormat === 'string' ? options.asrResponseFormat.trim() : ''
     const responseFormat = configuredFormat || (model.startsWith('gpt-4o') ? 'json' : 'verbose_json')
-    // OpenAI's whisper-1 endpoint does not support streaming transcription.
-    const streaming = model !== 'whisper-1'
     form.append('file', await openAsBlob(audioFile, { type: 'audio/mpeg' }), 'audio.mp3')
     form.append('model', model)
     form.append('response_format', responseFormat)
-    if (streaming) form.append('stream', 'true')
     const prompt = decodePrompt(options.asrPrompt).trim()
     if (prompt) form.append('prompt', prompt)
     let response
     try {
       response = await fetch(endpoint, {
         method: 'POST',
-        headers: {
-          ...(streaming ? { accept: 'text/event-stream' } : {}),
-          ...(options.asrApiKey ? { authorization: `Bearer ${options.asrApiKey}` } : {}),
-        },
+        headers: options.asrApiKey ? { authorization: `Bearer ${options.asrApiKey}` } : {},
         body: form,
         signal,
       })
@@ -1456,52 +1450,6 @@ export function createApp(overrides = {}) {
       throw new AppError('asr_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
     }
     if (!response.ok) throw await providerError(response, 'asr_failed')
-    const contentType = response.headers.get('content-type') ?? ''
-    if (streaming && contentType.includes('text/event-stream')) {
-      if (!response.body) throw new AppError('asr_failed', 'empty response body', 502)
-      const decoder = new TextDecoder()
-      let pending = ''
-      let dataLines = []
-      let streamedText = ''
-      let completedText = null
-      const consumeEvent = () => {
-        const data = dataLines.join('\n')
-        dataLines = []
-        if (!data || data === '[DONE]') return
-        let payload
-        try {
-          payload = JSON.parse(data)
-        } catch {
-          throw new AppError('asr_failed', 'invalid streaming response', 502)
-        }
-        if (payload?.error) throw new AppError('asr_failed', cleanDetail(payload.error.message), 502)
-        if (payload?.type === 'transcript.text.delta' && typeof payload.delta === 'string' && payload.delta) {
-          streamedText += payload.delta
-          onDelta?.(payload.delta)
-        } else if (payload?.type === 'transcript.text.done' && typeof payload.text === 'string') {
-          completedText = payload.text
-        }
-      }
-      const consumeLine = line => {
-        if (line === '') {
-          consumeEvent()
-          return
-        }
-        if (line.startsWith('data:')) dataLines.push(line.slice(5).replace(/^ /, ''))
-      }
-      for await (const chunk of response.body) {
-        pending += decoder.decode(chunk, { stream: true })
-        const lines = pending.split(/\r?\n/)
-        pending = lines.pop() ?? ''
-        for (const line of lines) consumeLine(line)
-      }
-      pending += decoder.decode()
-      if (pending) consumeLine(pending)
-      consumeEvent()
-      const text = (completedText ?? streamedText).trim()
-      if (!text) throw new AppError('asr_empty')
-      return { text, segments: [], streamed: true }
-    }
     const raw = await response.text()
     let result
     try {
@@ -1522,7 +1470,7 @@ export function createApp(overrides = {}) {
       ? result.text.trim()
       : segments.map(segment => segment.text).join('\n')
     if (!text) throw new AppError('asr_empty')
-    return { text, segments, streamed: false }
+    return { text, segments }
   }
 
   function summaryDelta(payload) {
@@ -1645,12 +1593,8 @@ export function createApp(overrides = {}) {
     try {
       writeSummaryEvent(res, { type: 'status', phase: 'transcribing' })
       const audioFile = await prepareSummaryAudio(record, tmpDir, controller.signal)
-      const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal, delta => {
-        writeSummaryEvent(res, { type: 'subtitle_delta', delta })
-      })
-      if (transcript.streamed) {
-        writeSummaryEvent(res, { type: 'subtitle_done', text: transcript.text })
-      } else if (transcript.segments.length > 0) {
+      const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal)
+      if (transcript.segments.length > 0) {
         for (const segment of transcript.segments) {
           writeSummaryEvent(res, { type: 'subtitle', ...segment })
         }

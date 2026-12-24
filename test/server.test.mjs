@@ -173,12 +173,11 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /识别中/)
     assert.match(source, /loadSavedSummary/)
     assert.match(source, /loadPlayerSummary/)
-    assert.match(source, /subtitle_delta/)
-    assert.match(source, /subtitle_done/)
     assert.match(source, /timeupdate/)
     assert.match(source, /player-subtitle-line/)
     assert.match(source, /player-summary-output/)
     assert.match(source, /playerSummaryText/)
+    assert.match(source, /<div class="player-analysis">[\s\S]*?<section class="player-subtitles"[\s\S]*?<section class="player-summary"/)
     assert.match(source, /is-active/)
     assert.match(source, /data-action="library-type"/)
     assert.match(source, /state\.libraryType === 'audio'/)
@@ -368,41 +367,16 @@ test('manual uploads transfer media and cover between libraries without replacin
   }
 })
 
-test('content summaries stream ASR subtitles and chat completion deltas', async () => {
+test('content summaries return timestamped ASR subtitles and stream chat completion deltas', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-summary-'))
   const dataDir = path.join(workspace, 'data')
   const requests = []
-  let streamingAsrReleased = false
-  let firstDeltaBeforeRelease = false
-  let streamingAsrTimer = null
-  let releaseStreamingAsr
-  const streamingAsrGate = new Promise(resolve => {
-    releaseStreamingAsr = () => {
-      streamingAsrReleased = true
-      resolve()
-    }
-  })
   const provider = createServer(async (req, res) => {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
     const body = Buffer.concat(chunks)
     requests.push({ url: req.url, headers: req.headers, body })
     if (req.url === '/v1/audio/transcriptions') {
-      const multipart = body.toString('latin1')
-      if (/name="stream"\r\n\r\ntrue/.test(multipart)) {
-        res.writeHead(200, { 'content-type': 'text/event-stream' })
-        res.write('event: transcript.text.delta\n')
-        res.write(`data: ${JSON.stringify({ type: 'transcript.text.delta', delta: '第一句。' })}\n\n`)
-        streamingAsrTimer = setTimeout(releaseStreamingAsr, 2000)
-        await streamingAsrGate
-        clearTimeout(streamingAsrTimer)
-        streamingAsrTimer = null
-        const secondDelta = `data: ${JSON.stringify({ type: 'transcript.text.delta', delta: '第二句。' })}`
-        res.write(secondDelta.slice(0, 17))
-        res.write(`${secondDelta.slice(17)}\n\n`)
-        res.end(`data: ${JSON.stringify({ type: 'transcript.text.done', text: '第一句。第二句。' })}\n\n`)
-        return
-      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({
         text: '第一句。第二句。',
@@ -457,7 +431,10 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(response.headers.get('x-accel-buffering'), 'no')
     const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
     assert.deepEqual(events.filter(event => event.type === 'status').map(event => event.phase), ['transcribing', 'summarizing'])
-    assert.deepEqual(events.filter(event => event.type === 'subtitle').map(event => event.text), ['第一句。', '第二句。'])
+    assert.deepEqual(events.filter(event => event.type === 'subtitle'), [
+      { type: 'subtitle', start: 0, end: 1.4, text: '第一句。' },
+      { type: 'subtitle', start: 1.4, end: 2.8, text: '第二句。' },
+    ])
     assert.equal(events.filter(event => event.type === 'summary_delta').map(event => event.delta).join(''), '这是内容总结。')
     assert.equal(events.at(-1).type, 'done')
 
@@ -468,6 +445,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.match(multipart, /filename="audio\.mp3"/)
     assert.match(multipart, /name="model"\r\n\r\nwhisper-1/)
     assert.match(multipart, /name="response_format"\r\n\r\nverbose_json/)
+    assert.doesNotMatch(multipart, /name="stream"/)
     assert.match(multipart, /FAKE-EXTRACTED-MP3/)
     assert.equal(requests[1].url, '/v1/chat/completions')
     assert.equal(requests[1].headers.authorization, 'Bearer chat-secret')
@@ -496,38 +474,18 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     app.app.options.chatUserPrompt = '标题={{title}}\\n字幕={{transcript}}'
     const gptResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, { method: 'POST' })
     assert.equal(gptResponse.status, 200)
-    const gptEvents = []
-    const decoder = new TextDecoder()
-    let pending = ''
-    const consumeEvent = line => {
-      if (!line.trim()) return
-      const event = JSON.parse(line)
-      gptEvents.push(event)
-      if (event.type === 'subtitle_delta') {
-        if (gptEvents.filter(candidate => candidate.type === 'subtitle_delta').length === 1) {
-          firstDeltaBeforeRelease = !streamingAsrReleased
-        }
-        releaseStreamingAsr()
-      }
-    }
-    for await (const chunk of gptResponse.body) {
-      pending += decoder.decode(chunk, { stream: true })
-      const lines = pending.split(/\r?\n/)
-      pending = lines.pop() ?? ''
-      for (const line of lines) consumeEvent(line)
-    }
-    pending += decoder.decode()
-    if (pending) consumeEvent(pending)
-    assert.equal(firstDeltaBeforeRelease, true, 'the first ASR delta was held until the ASR response completed')
-    assert.deepEqual(gptEvents.filter(event => event.type === 'subtitle_delta').map(event => event.delta), ['第一句。', '第二句。'])
-    assert.equal(gptEvents.find(event => event.type === 'subtitle_done')?.text, '第一句。第二句。')
+    const gptEvents = (await gptResponse.text()).trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(gptEvents.filter(event => event.type === 'subtitle'), [
+      { type: 'subtitle', start: 0, end: 1.4, text: '第一句。' },
+      { type: 'subtitle', start: 1.4, end: 2.8, text: '第二句。' },
+    ])
     assert.equal(gptEvents.filter(event => event.type === 'summary_delta').map(event => event.delta).join(''), '这是内容总结。')
     assert.equal(gptEvents.at(-1).type, 'done')
     assert.equal(requests.length, 4)
     const gptMultipart = requests[2].body.toString('latin1')
     assert.match(gptMultipart, /name="model"\r\n\r\ngpt-4o-transcribe/)
     assert.match(gptMultipart, /name="response_format"\r\n\r\njson/)
-    assert.match(gptMultipart, /name="stream"\r\n\r\ntrue/)
+    assert.doesNotMatch(gptMultipart, /name="stream"/)
     assert.match(requests[2].body.toString('utf8'), /name="prompt"\r\n\r\n术语：DeepSeek\r?\n第二行/)
     const customChat = JSON.parse(requests[3].body.toString('utf8'))
     assert.equal(customChat.messages[0].content, '自定义系统\n提示')
@@ -541,8 +499,6 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(existsSync(savedFile), false)
     assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)).status, 404)
   } finally {
-    releaseStreamingAsr()
-    if (streamingAsrTimer) clearTimeout(streamingAsrTimer)
     await app.close()
     await new Promise(resolve => {
       provider.close(resolve)
