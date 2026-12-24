@@ -823,6 +823,12 @@ button {
   margin-top: 16px;
 }
 
+.search-submit {
+  flex: none;
+  height: 42px;
+  padding: 0 22px;
+}
+
 .search-status {
   display: flex;
   align-items: center;
@@ -1425,6 +1431,10 @@ button {
   }
 
   .download-btn {
+    width: 100%;
+  }
+
+  .search-submit {
     width: 100%;
   }
 

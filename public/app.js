@@ -740,9 +740,7 @@
               value="${escapeHtml(search.query)}"
               aria-describedby="search-hint"
             >
-            <div class="download-actions">
-              <button type="submit" class="btn btn-primary download-btn" data-focus="search-button">搜索</button>
-            </div>
+            <button type="submit" class="btn btn-primary search-submit" data-focus="search-button">搜索</button>
           </div>
           <p id="search-hint" class="hint">多个关键词用空格分隔，需全部命中；字幕和内容总结来自已完成的「内容识别」。</p>
         </form>
