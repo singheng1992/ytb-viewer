@@ -1,6 +1,6 @@
 {
   "name": "ytb-viewer",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "description": "Standalone YouTube video downloader and library web app, ready for Docker Compose.",
   "type": "module",
