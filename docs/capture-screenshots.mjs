@@ -53,7 +53,7 @@ function thumbnail(file, title, subtitle, colors) {
 }
 
 function prepareDemoData() {
-  for (const name of ['videos', 'thumbnails', 'summaries', 'tmp']) {
+  for (const name of ['videos', 'thumbnails', 'summaries', 'subtitles', 'tmp']) {
     mkdirSync(path.join(dataDir, name), { recursive: true })
   }
   const video = path.join(dataDir, 'videos', 'demo-video-1.mp4')
@@ -68,6 +68,11 @@ function prepareDemoData() {
   thumbnail(path.join(dataDir, 'thumbnails', 'demo-video-2.svg'), 'Open Source', 'BILIBILI CREATOR SERIES', ['#581c87', '#c026d3'])
   thumbnail(path.join(dataDir, 'thumbnails', 'audio-demo-1.svg'), 'AI Podcast', 'SPEECH RECOGNITION', ['#064e3b', '#059669'])
   const videos = [
+    {
+      id: 'dub-audio-demo-1', type: 'audio', title: 'AI 播客：DeepSeek 与本地语音识别（中文配音）', channel: '技术演示频道', duration: 4,
+      size: statSync(audio).size, mime: 'audio/mpeg', url: 'https://www.youtube.com/watch?v=demoAudio01',
+      filename: 'videos/audio-demo-1.mp3', thumbnail: 'thumbnails/audio-demo-1.svg', createdAt: '2026-12-24T11:00:00.000Z',
+    },
     {
       id: 'demo-video-2', type: 'video', title: 'B 站开源项目实践', channel: '开源演示频道', duration: 3,
       size: statSync(video).size, mime: 'video/mp4', url: 'https://www.bilibili.com/video/BV1Demo00002',
@@ -98,6 +103,22 @@ function prepareDemoData() {
     asrModel: 'demo-asr',
     chatModel: 'demo-chat',
   }, null, 2), 'utf8')
+  writeFileSync(path.join(dataDir, 'summaries', 'dub-audio-demo-1.json'), JSON.stringify({
+    version: 1,
+    id: 'dub-audio-demo-1',
+    sourceId: 'audio-demo-1',
+    language: 'zh-CN',
+    subtitles: [
+      { start: 0, end: 1.2, text: 'DeepSeek 可以与本地语音识别服务组合使用。' },
+      { start: 1.2, end: 2.4, text: '字幕识别完成后，对话模型会整理重点。' },
+    ],
+    summary: '',
+    updatedAt: '2026-12-24T11:00:00.000Z',
+  }, null, 2), 'utf8')
+  writeFileSync(path.join(dataDir, 'subtitles', 'dub-audio-demo-1.zh-CN.srt'), [
+    '1', '00:00:00,000 --> 00:00:01,200', 'DeepSeek 可以与本地语音识别服务组合使用。', '',
+    '2', '00:00:01,200 --> 00:00:02,400', '字幕识别完成后，对话模型会整理重点。', '',
+  ].join('\n'), 'utf8')
   const channels = [
     {
       key: 'youtube:handle:deepseek', name: 'DeepSeek', url: 'https://www.youtube.com/@DeepSeek',
@@ -199,8 +220,8 @@ async function waitFor(call, expression, timeoutMs = 12000) {
   throw new Error(`Timed out waiting for: ${expression}`)
 }
 
-async function capture(call, name) {
-  await evaluate(call, 'window.scrollTo(0, 0); document.getElementById("main-scroll").scrollTop = 0')
+async function capture(call, name, { resetScroll = true } = {}) {
+  if (resetScroll) await evaluate(call, 'window.scrollTo(0, 0); document.getElementById("main-scroll").scrollTop = 0')
   await waitFor(call, 'Array.from(document.images).every(image => image.complete)')
   await sleep(150)
   const result = await call('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false })
@@ -301,7 +322,8 @@ try {
   await waitFor(call, 'document.getElementById("download-count").hidden')
 
   await click(call, '[data-action="library-type"][data-library-type="audio"]')
-  await waitFor(call, 'document.querySelectorAll(".video-card").length === 1')
+  await waitFor(call, 'document.querySelectorAll(".video-card").length === 2')
+  await waitFor(call, 'document.querySelector(".cover-badge-dubbed")?.textContent === "已配音"')
   await capture(call, '03-library-audio.png')
 
   await click(call, '.card-check[data-video-id="audio-demo-1"]')
@@ -313,7 +335,7 @@ try {
   await capture(call, '06-audio-player.png')
 
   await click(call, '#tab-library')
-  await waitFor(call, 'document.querySelectorAll(".video-card").length === 1')
+  await waitFor(call, 'document.querySelectorAll(".video-card").length === 2')
   // The item is still selected from the recognition step; only check it when it is not.
   await evaluate(call, `document.querySelector('[data-action="close-summary"]')?.click()`)
   await evaluate(call, `const box = document.querySelector('.card-check[data-video-id="audio-demo-1"]'); if (!box.checked) box.click()`)
@@ -351,6 +373,22 @@ try {
   await click(call, '#tab-channels')
   await waitFor(call, 'document.querySelectorAll(".channel-item").length === 2 && document.querySelector("[data-action=sync-channels]")')
   await capture(call, '09-channels.png')
+
+  await click(call, '#tab-settings')
+  await waitFor(call, 'document.getElementById("settings-form")')
+  await evaluate(call, `
+    const provider = document.getElementById('settings-tts-provider')
+    provider.value = 'mimo'
+    provider.dispatchEvent(new Event('change', { bubbles: true }))
+  `)
+  await waitFor(call, 'document.getElementById("settings-tts-provider").value === "mimo" && !document.querySelector(".settings-save").disabled')
+  await evaluate(call, `
+    const scroller = document.getElementById('main-scroll')
+    const card = document.querySelector('[aria-labelledby="settings-tts-title"]')
+    scroller.scrollTop += card.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 112
+  `)
+  await sleep(200)
+  await capture(call, '12-model-settings.png', { resetScroll: false })
 
   await click(call, '#language-toggle')
   await click(call, '#theme-toggle')
