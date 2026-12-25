@@ -7,7 +7,7 @@ services:
     ports:
       # Local-only by default. Change to "8787:3000" to expose it on the LAN
       # and enable BASIC_AUTH_PASSWORD (or put it behind an authenticating proxy).
-      - "127.0.0.1:8787:3000"
+      - 8787:3000
     environment:
       DATA_DIR: ${DATA_DIR:-./data}
       CLOUD_URL: ${CLOUD_URL:-}
