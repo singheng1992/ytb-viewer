@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -16,7 +16,9 @@ function workspace(t, prefix = 'ytb-channels-') {
 }
 
 async function launch(options) {
-  return startServer({ host: '127.0.0.1', port: 0, logger: silentLogger, ...options })
+  // The public profile APIs are never reached from tests.
+  const feedFetchText = async () => { throw new Error('offline in tests') }
+  return startServer({ host: '127.0.0.1', port: 0, logger: silentLogger, feedFetchText, ...options })
 }
 
 async function request(app, method, route, body, headers = {}) {
@@ -44,6 +46,109 @@ function channel(name, handle, createdAt = Date.now()) {
   }
 }
 
+function fakeMetadataYtDlp(t) {
+  const directory = workspace(t, 'ytb-channel-ytdlp-')
+  const log = path.join(directory, 'args.jsonl')
+  const executable = path.join(directory, 'fake-yt-dlp')
+  writeFileSync(executable, `#!${process.execPath}
+const { appendFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('--version')) process.exit(0)
+appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + '\\n')
+const url = args.at(-1)
+if (url.includes('Timeout')) {
+  setInterval(() => {}, 1000)
+} else if (url.includes('Failure')) {
+  process.stderr.write('simulated metadata failure\\n')
+  process.exit(1)
+} else if (url.includes('Invalid')) {
+  process.stdout.write('not json')
+} else if (url.includes('NoName')) {
+  process.stdout.write(JSON.stringify({ id: 'missing-channel-name' }))
+} else if (url.includes('space.bilibili.com')) {
+  process.stdout.write(JSON.stringify({ uploader: '  B 站 \\n 自动名称  ' }))
+} else {
+  process.stdout.write(JSON.stringify({ channel: '  YouTube 自动 <名>  ' }))
+}
+`, 'utf8')
+  chmodSync(executable, 0o755)
+  return {
+    executable,
+    calls() {
+      if (!existsSync(log)) return []
+      return readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+    },
+  }
+}
+
+test('URL-only channel additions fetch names with bounded yt-dlp metadata and skip it for duplicates and complete records', async t => {
+  const fake = fakeMetadataYtDlp(t)
+  const dataDir = path.join(workspace(t), 'data')
+  const app = await launch({
+    dataDir,
+    ytDlpPath: fake.executable,
+    ytDlpArgs: ['--proxy', 'http://proxy.invalid:7890', '--cookies', '/tmp/channel-cookies.txt'],
+  })
+  try {
+    const youtube = await request(app, 'POST', '/api/channels', { url: 'https://www.youtube.com/@DeepSeek' })
+    assert.equal(youtube.status, 201)
+    assert.equal(youtube.body.channel.name, 'YouTube 自动 <名>')
+    assert.equal(youtube.body.channel.key, 'youtube:handle:deepseek')
+    assert.equal(Number.isSafeInteger(youtube.body.channel.createdAt), true)
+
+    const bilibili = await request(app, 'POST', '/api/channels', { url: 'https://space.bilibili.com/123456' })
+    assert.equal(bilibili.status, 201)
+    assert.equal(bilibili.body.channel.name, 'B 站 自动名称')
+    assert.equal(bilibili.body.channel.platform, 'bilibili')
+    assert.equal(fake.calls().length, 2)
+    for (const args of fake.calls()) {
+      assert.equal(args.includes('--flat-playlist'), true)
+      assert.deepEqual(args.slice(args.indexOf('--playlist-end'), args.indexOf('--playlist-end') + 2), ['--playlist-end', '1'])
+      assert.equal(args.includes('--skip-download'), true)
+      assert.equal(args.includes('--proxy'), true)
+      assert.equal(args.includes('http://proxy.invalid:7890'), true)
+      assert.equal(args.includes('--cookies'), true)
+      assert.equal(args.includes('/tmp/channel-cookies.txt'), true)
+      assert.equal(args.includes('--no-playlist'), false)
+      assert.equal(args.includes('--extract-audio'), false)
+      assert.equal(args.includes('-o'), false)
+      assert.equal(args.includes('--output'), false)
+    }
+
+    const duplicate = await request(app, 'POST', '/api/channels', { url: 'https://youtube.com/@deepseek/?utm_source=duplicate' })
+    assert.equal(duplicate.status, 200)
+    assert.equal(duplicate.body.existing, true)
+    assert.equal(duplicate.body.channel.name, 'YouTube 自动 <名>')
+    const legacy = channel('完整旧记录', 'Legacy', Date.now())
+    const migrated = await request(app, 'POST', '/api/channels', legacy)
+    assert.equal(migrated.status, 201)
+    assert.equal(migrated.body.channel.name, '完整旧记录')
+    assert.equal(fake.calls().length, 2)
+
+    const stored = JSON.parse(readFileSync(path.join(dataDir, 'channels.json'), 'utf8'))
+    assert.equal(stored.channels.length, 3)
+  } finally {
+    await app.close()
+  }
+})
+
+test('channel metadata missing names, failures, invalid JSON, and timeouts never create a store', async t => {
+  const fake = fakeMetadataYtDlp(t)
+  const dataDir = path.join(workspace(t), 'data')
+  const app = await launch({ dataDir, ytDlpPath: fake.executable, metadataTimeoutMs: 1000 })
+  try {
+    for (const handle of ['NoName', 'Failure', 'Invalid', 'Timeout']) {
+      const result = await request(app, 'POST', '/api/channels', { url: `https://www.youtube.com/@${handle}` })
+      assert.equal(result.status, 400, handle)
+      assert.equal(result.body.error.code, 'channel_metadata_failed', handle)
+      assert.equal(existsSync(path.join(dataDir, 'channels.json')), false, handle)
+    }
+    assert.equal(fake.calls().length, 4)
+  } finally {
+    await app.close()
+  }
+})
+
 test('channel store validates, deduplicates, persists across restarts, and uses page Basic Auth', async t => {
   const directory = workspace(t)
   const dataDir = path.join(directory, 'data')
@@ -55,7 +160,7 @@ test('channel store validates, deduplicates, persists across restarts, and uses 
     assert.equal((await request(app, 'GET', '/api/channels')).status, 401)
     assert.equal((await request(app, 'POST', '/api/channels', first)).status, 401)
     const empty = await request(app, 'GET', '/api/channels', undefined, credentials)
-    assert.deepEqual(empty.body, { channels: [], cloudConfigured: false })
+    assert.deepEqual(empty.body, { channels: [], cloudConfigured: false, avatarsPending: false })
 
     const added = await request(app, 'POST', '/api/channels', first, credentials)
     assert.equal(added.status, 201)
@@ -123,9 +228,11 @@ test('channel store validates, deduplicates, persists across restarts, and uses 
 })
 
 test('cloud channel receiver uses Bearer independently of global Basic Auth', async t => {
+  const fake = fakeMetadataYtDlp(t)
   const dataDir = path.join(workspace(t), 'data')
   const app = await launch({
     dataDir,
+    ytDlpPath: fake.executable,
     basicAuthUser: 'alice',
     basicAuthPassword: 'page-secret',
     uploadToken: 'cloud-secret',
@@ -148,6 +255,7 @@ test('cloud channel receiver uses Bearer independently of global Basic Auth', as
     assert.equal(removed.status, 200)
     assert.deepEqual(removed.body, { key: record.key, deleted: true })
     assert.deepEqual((await request(app, 'GET', '/api/channels', undefined, basic)).body.channels, [])
+    assert.deepEqual(fake.calls(), [])
   } finally {
     await app.close()
   }

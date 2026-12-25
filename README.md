@@ -9,6 +9,7 @@
 ## 功能
 
 - **常看频道**：在最左侧「常看」页收藏 YouTube 或 B 站作者频道，可随时打开原频道或取消收藏；收藏保存在本机服务的 `channels.json`，配置云端后可同步。
+- **频道最新视频**：点击已收藏的频道即可展开它最近的 10 条视频（封面、标题、发布时间、播放量），可直接下载视频或音频；无需登录平台账号。列表同时显示频道头像。
 - **下载**：粘贴 YouTube 或 Bilibili 视频链接，选择「下载视频」或「下载音频」。音频需使用 ffmpeg 转为 MP3，同一链接的视频和音频可分别保存、播放和删除。按回车默认下载视频。
 - **库存**：分为「视频」和「音频」两个页签，分别按创建时间倒序展示封面、标题、时长、文件大小和创建时间；点击封面或标题即可在页面内播放。
 - **视频转音频**：在视频页签选中一个视频，点击「转为音频」即可提取 MP3 并复用视频封面；已有音频不会重复转换。
@@ -78,7 +79,14 @@
 
 ### 9. 常看频道收藏
 
-进入顶部最左侧的「常看」，输入作者或频道名称及频道链接即可收藏。支持常见 YouTube 频道链接和 `space.bilibili.com/UID`；点击链接会在新标签页打开原频道，也可以随时取消收藏。收藏保存在本机服务的 `data/channels.json`，右上角显示云端配置和同步状态。
+进入顶部最左侧的「常看」，只需粘贴频道链接即可收藏，服务端会自动获取频道名称，无需填写名称或 YouTube Data API Key。支持常见 YouTube 频道链接和 `space.bilibili.com/UID`；名称优先由 `yt-dlp` 读取首个频道的元数据（不下载媒体，复用 `YTDLP_ARGS` 中的代理/cookies 配置），B 站扁平列表没有频道名时改用公开的名片接口和最新视频的作者。点击链接会在新标签页打开原频道，也可以随时取消收藏。收藏保存在本机服务的 `data/channels.json`，右上角显示云端配置和同步状态。
+
+频道头像和最新视频都**不需要登录**任何平台账号：
+
+- **头像**：服务端在后台读取频道公开页面的头像并保存到 `channels.json`，首次加载后几秒内显示；加载失败时显示名称首字。
+- **最新视频**：点击频道名称展开最近 10 条视频。YouTube 使用频道公开的 Atom 订阅源（`youtube.com/feeds/videos.xml?channel_id=…`，@handle 会先解析成频道 ID），B 站使用公开的投稿列表接口（`api.bilibili.com/x/series/recArchivesByKeywords`）。两者都无需 API Key。
+- **兜底**：公开接口被限流或网络不通时，自动改用 `yt-dlp` 读取频道列表（B 站再逐条补全标题），因此 `YTDLP_ARGS` 中的代理和 cookies 同样生效；B 站持续触发风控时可在 `YTDLP_ARGS` 中配置 `--cookies`。
+- **缓存与操作**：列表在服务端缓存 10 分钟，「刷新」可强制更新；每条视频可直接「下载视频」或「下载音频」，已在库存或正在下载的视频会显示状态。
 
 ![常看频道收藏](docs/screenshots/09-channels.png)
 
@@ -140,7 +148,8 @@ cp .env.example .env
 | `METADATA_TIMEOUT_MS` | `60000` | 读取视频信息的最长等待时间，范围 1000–600000 毫秒 |
 | `YTDLP_PATH` | `yt-dlp` | `yt-dlp` 命令或可执行文件路径 |
 | `FFMPEG_PATH` | `ffmpeg` | `ffmpeg` 命令或可执行文件路径 |
-| `YTDLP_ARGS` | 空 | 追加给 `yt-dlp` 的 JSON 字符串数组 |
+| `YTDLP_ARGS` | 空 | 追加给 `yt-dlp` 的 JSON 字符串数组，视频下载和频道名称获取共用 |
+| `HTTPS_PROXY` / `HTTP_PROXY` | 空 | 仅在不用 Docker 直接运行时生效：频道公开接口的 HTTP 代理，`YTDLP_ARGS` 中的 `--proxy` 优先。容器部署请在 `YTDLP_ARGS` 中配置代理；SOCKS 代理也只通过 `YTDLP_ARGS` 配置 |
 | `BASIC_AUTH_USER` | `admin` | Basic Auth 用户名 |
 | `BASIC_AUTH_PASSWORD` | 空 | 设置后启用 Basic Auth；为空表示关闭 |
 | `ASR_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 ASR 服务的基础地址，需包含 `/v1` |
@@ -207,6 +216,7 @@ services:
 - 服务端需要能访问对应的视频平台；封面优先使用 `yt-dlp` 在下载时写出的缩略图，因此也会走 `YTDLP_ARGS` 中的代理/cookies 配置。缩略图获取失败时，界面会显示本地占位图。
 - 服务端默认给 `yt-dlp` 传入 `--js-runtimes node`，使用镜像内的 Node.js 运行时处理 YouTube 的 JavaScript 挑战；Dockerfile 安装的是 `yt-dlp[default]`。
 - 如果当前网络无法访问 YouTube，下载会失败并在页面显示 `yt-dlp` 的错误信息。中国大陆等网络环境建议配置 `YTDLP_ARGS` 代理，或使用可访问 YouTube 的部署机器。
+- 频道头像和最新视频的公开接口由服务端直接请求（YouTube 订阅源、B 站投稿列表和名片接口），复用 `YTDLP_ARGS` 中的 `--proxy`（不用 Docker 直接运行时也读取 `HTTPS_PROXY` / `HTTP_PROXY`）；请求失败或被限流时回退到 `yt-dlp`。这些接口只读取公开数据，不需要登录；B 站按 IP 限流，频繁刷新可能返回 412，稍后重试即可。
 - 支持单个 YouTube 视频和 Bilibili 的 BV、av 视频页链接，不下载播放列表。B 站分 P 视频可用 `?p=2` 指定第二集，默认下载第一集。
 - Docker 镜像包含 `ffmpeg`，默认下载最佳视频流和音频流并合并为 MP4；本地不使用 Docker 且没有 `ffmpeg` 时，只下载音视频合一的渐进格式（通常最高 720p）。
 - 下载任务队列只保存在内存中，服务重启后未完成的任务会丢失；启动时会清理临时目录。已完成的视频不受影响。
@@ -239,6 +249,7 @@ npm test
 ```text
 .
 ├── index.js               # HTTP 服务、下载任务、库存、搜索、Range 播放、静态页面
+├── channel-feed.js        # 频道公开接口（头像、名称、最新视频）的抓取与解析，可选 HTTP 代理
 ├── public/
 │   ├── index.html         # 页面壳、Tab、持久 live region
 │   ├── app.js             # 页面逻辑（原生 JavaScript）
@@ -251,7 +262,8 @@ npm test
 │   ├── capture-screenshots.mjs # 使用隔离数据重新生成文档截图
 │   └── screenshots/       # 界面截图与操作说明配图
 ├── test/
-│   └── server.test.mjs    # 使用假的 yt-dlp 验证完整 HTTP 流程
+│   ├── server.test.mjs    # 使用假的 yt-dlp 验证完整 HTTP 流程
+│   └── channel-feed.test.mjs # 频道公开接口解析、代理隧道、头像回填和视频列表
 ├── Dockerfile
 ├── docker-compose.yml
 └── package.json
@@ -273,8 +285,10 @@ npm test
 - `POST /api/videos/:id/audio`（将库存视频转换为 MP3，返回音频库存记录）
 - `GET /api/videos/:id/summary`（读取已保存的字幕、内容总结、模型名称和保存时间）
 - `POST /api/videos/:id/summary`（NDJSON 流式返回字幕分段、总结增量、状态和错误）
-- `GET /api/channels`（读取本机频道收藏和云端配置状态）
-- `POST /api/channels`（新增频道收藏，已有规范化频道键会跳过）
+- `GET /api/channels`（读取本机频道收藏和云端配置状态；`avatarsPending` 表示头像仍在后台获取）
+- `POST /api/channels`（传入 `{ "url": "..." }` 新增频道收藏，服务端自动获取名称；已有规范化频道键会跳过，兼容包含完整名称和键的旧记录）
+- `GET /api/channels/:key/videos`（已收藏频道最近的 10 条视频，`?refresh=1` 跳过缓存；返回 `source`、`fetchedAt` 和每条视频的 `libraryId`）
+- `GET /api/channel-thumbnail?url=…`（代理 YouTube、B 站频道头像和视频封面，仅允许 `ytimg.com`、`hdslb.com`、`ggpht.com`、`googleusercontent.com` 的 HTTPS 图片）
 - `DELETE /api/channels/:key`（取消本机收藏并尝试同步删除云端收藏）
 - `POST /api/channels/sync`（把本机收藏补传到云端，不删除云端额外项目）
 - `POST /api/channel-import`、`DELETE /api/channel-import`（云端接收端，使用独立 Bearer `UPLOAD_TOKEN`）
@@ -283,4 +297,4 @@ npm test
 
 ## 测试
 
-`npm test` 使用假的 `yt-dlp` 和本地模拟 OpenAI 兼容服务，验证下载任务、库存、搜索、封面、Range 播放、批量删除、字幕与总结流式输出、中断清理、失败处理、超时和 Basic Auth，不访问真实 YouTube 或模型服务。真实下载能力取决于部署环境能否访问 YouTube，以及 `yt-dlp` 的当前可用性。
+`npm test` 使用假的 `yt-dlp` 和本地模拟 OpenAI 兼容服务，验证下载任务、库存、搜索、封面、Range 播放、批量删除、字幕与总结流式输出、中断清理、失败处理、超时和 Basic Auth；频道头像、名称和最新视频的公开接口通过注入的抓取函数模拟，不访问真实 YouTube、B 站或模型服务。真实下载能力取决于部署环境能否访问 YouTube，以及 `yt-dlp` 的当前可用性。

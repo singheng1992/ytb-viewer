@@ -188,6 +188,8 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(i18nSource, /'channels\.sync': 'Sync to cloud'/)
     assert.match(i18nSource, /'channels\.syncPartial':/)
     assert.match(i18nSource, /'channels\.migrationFailed':/)
+    assert.match(i18nSource, /'channels\.adding': '正在获取频道信息…'/)
+    assert.match(i18nSource, /'error\.channel_metadata_failed':/)
     new Function(i18nSource)
 
     const channelScript = await fetch(`${app.url}/channels.js`)
@@ -210,6 +212,8 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     const source = await script.text()
     assert.match(source, /download-form/)
     assert.match(source, /channel-form/)
+    assert.doesNotMatch(source, /id="channel-name"/)
+    assert.match(source, /postJson\(\{ url: parsed\.url \}\)/)
     assert.match(source, /ytb-viewer-favorite-channels/)
     assert.match(source, /data-action="remove-channel"/)
     assert.match(source, /data-action="sync-channels"/)
@@ -265,7 +269,7 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(css, /\.language-toggle/)
     assert.match(css, /\.header-controls/)
     assert.match(css, /\.channel-item/)
-    assert.match(css, /\.channel-fields/)
+    assert.doesNotMatch(css, /\.channel-fields/)
     assert.match(css, /\.channel-cloud/)
     assert.match(css, /\.channel-card-head/)
 

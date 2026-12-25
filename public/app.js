@@ -95,10 +95,13 @@
     channelStatusMessage: null,
     channelStatusKind: 'info',
     channelMigrationProgress: null,
-    channelName: '',
     channelUrl: '',
     channelFormError: null,
     channelFormErrorField: null,
+    channelFeeds: new Map(),
+    openChannelKey: null,
+    channelDownloading: null,
+    activeJobsSignature: '',
     videos: [],
     libraryType: tabPreferences.libraryType,
     videosStatus: 'loading',
@@ -168,6 +171,8 @@
   }
 
   const SEARCH_DEBOUNCE_MS = 300
+  const CHANNEL_FEED_LIMIT = 10
+  const AVATAR_POLL_DELAYS = [3000, 6000, 12000, 20000, 30000, 30000]
 
   const ICONS = {
     play: '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5.5v13l11-6.5z"/></svg>',
@@ -178,6 +183,7 @@
     close: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M7 7l10 10M17 7L7 17"/></svg>',
     error: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r="0.8" fill="currentColor" stroke="none"/></svg>',
     search: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>',
+    chevron: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6"/></svg>',
   }
 
   function escapeHtml(value) {
@@ -211,6 +217,7 @@
   }
 
   let channelLoading = false
+  let avatarPollTimer = null
 
   function messageText(value) {
     if (!value || typeof value !== 'object' || typeof value.i18nKey !== 'string') {
@@ -572,6 +579,22 @@
     const data = await api('/channels')
     state.favoriteChannels = Channels.normalizeFavorites(data.channels)
     state.channelCloudConfigured = data.cloudConfigured === true
+    return data.avatarsPending === true
+  }
+
+  // The server looks avatars up in the background; poll until it is done.
+  function scheduleChannelAvatarRefresh(attempt = 0) {
+    if (avatarPollTimer !== null || attempt >= AVATAR_POLL_DELAYS.length) return
+    avatarPollTimer = setTimeout(async () => {
+      avatarPollTimer = null
+      try {
+        const pending = await refreshChannels()
+        renderBackground()
+        if (pending) scheduleChannelAvatarRefresh(attempt + 1)
+      } catch {
+        // The next visit retries.
+      }
+    }, AVATAR_POLL_DELAYS[attempt])
   }
 
   function setChannelStatus(kind, key, params) {
@@ -629,7 +652,8 @@
     state.channelSyncError = null
     renderBackground()
     try {
-      await refreshChannels()
+      const pending = await refreshChannels()
+      if (pending) scheduleChannelAvatarRefresh()
       const legacy = readLegacyChannels()
       if (legacy.storageError) {
         setChannelStatus('error', 'channels.migrationReadFailed')
@@ -664,6 +688,235 @@
       applyNotice('success', message('channels.removedSynced', { name }))
     } else {
       applyNotice('info', message('channels.removedLocal', { name }))
+    }
+  }
+
+  function channelDomId(key) {
+    return `channel-${String(key).replace(/[^A-Za-z0-9]+/g, '-')}`
+  }
+
+  function channelAvatarUrl(avatar) {
+    return `${API}/channel-thumbnail?url=${encodeURIComponent(avatar)}`
+  }
+
+  function formatDate(value) {
+    const date = new Date(value)
+    if (Number.isNaN(date.getTime())) return ''
+    try {
+      return new Intl.DateTimeFormat(I18n.getLanguage() === 'en' ? 'en-US' : 'zh-CN', {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      }).format(date)
+    } catch {
+      return date.toLocaleDateString()
+    }
+  }
+
+  function formatViews(count) {
+    if (!Number.isFinite(count) || count < 0) return ''
+    let compact = String(count)
+    try {
+      compact = new Intl.NumberFormat(I18n.getLanguage() === 'en' ? 'en-US' : 'zh-CN', {
+        notation: 'compact',
+        maximumFractionDigits: 1,
+      }).format(count)
+    } catch {
+      // The plain number is still readable.
+    }
+    return t('channels.feedViews', { count: compact })
+  }
+
+  function channelVideoState(video, type) {
+    if (typeof video.libraryId !== 'string' || video.libraryId === '') return 'available'
+    const libraryId = type === 'audio' ? `audio-${video.libraryId}` : video.libraryId
+    if (state.jobs.some(job => job.videoId === libraryId && (job.status === 'queued' || job.status === 'running'))) {
+      return 'downloading'
+    }
+    return state.videos.some(candidate => candidate.id === libraryId) ? 'in-library' : 'available'
+  }
+
+  function renderChannelFeedItem(channel, video) {
+    const duration = formatDuration(video.duration)
+    const meta = [formatDate(video.publishedAt), formatViews(video.views)].filter(Boolean)
+    const actions = ['video', 'audio'].map(type => {
+      const status = channelVideoState(video, type)
+      const label = status === 'downloading'
+        ? t('channels.feedDownloading')
+        : status === 'in-library'
+          ? t('channels.feedInLibrary')
+          : t(type === 'video' ? 'download.submitVideo' : 'download.submitAudio')
+      return `
+        <button
+          type="button"
+          class="btn btn-secondary btn-small"
+          data-action="download-channel-video"
+          data-channel-key="${escapeHtml(channel.key)}"
+          data-video-id="${escapeHtml(video.id)}"
+          data-download-type="${type}"
+          ${status !== 'available' || state.channelDownloading !== null ? 'disabled' : ''}
+        >${escapeHtml(label)}</button>
+      `
+    }).join('')
+    return `
+      <li class="channel-feed-item">
+        <a
+          class="channel-feed-thumb"
+          href="${escapeHtml(video.url)}"
+          target="_blank"
+          rel="noopener noreferrer"
+          tabindex="-1"
+          aria-hidden="true"
+        >
+          <span class="channel-feed-placeholder">${ICONS.film}</span>
+          ${video.thumbnail ? `<img class="channel-feed-img" src="${escapeHtml(video.thumbnail)}" alt="" loading="lazy" decoding="async">` : ''}
+          ${duration ? `<span class="channel-feed-duration">${escapeHtml(duration)}</span>` : ''}
+        </a>
+        <div class="channel-feed-body">
+          <a
+            class="channel-feed-title"
+            href="${escapeHtml(video.url)}"
+            target="_blank"
+            rel="noopener noreferrer"
+          >${escapeHtml(video.title || video.url)}</a>
+          ${meta.length > 0 ? `<p class="channel-feed-meta">${meta.map(part => escapeHtml(part)).join(' · ')}</p>` : ''}
+          <div class="channel-feed-actions">${actions}</div>
+        </div>
+      </li>
+    `
+  }
+
+  function renderChannelFeed(channel) {
+    const feed = state.channelFeeds.get(channel.key) ?? null
+    const id = `${channelDomId(channel.key)}-feed`
+    const loading = feed === null || feed.status === 'loading'
+    const refreshing = feed?.refreshing === true
+    const videos = feed?.videos ?? []
+    let body
+    if (loading && videos.length === 0) {
+      body = `
+        <div class="channel-feed-state" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>${escapeHtml(t('channels.feedLoading'))}</p>
+        </div>
+      `
+    } else if (feed.status === 'error' && videos.length === 0) {
+      body = `
+        <div class="channel-feed-state" role="alert">
+          <p class="inline-error">${escapeHtml(errorText(feed.error))}</p>
+          <button type="button" class="btn btn-secondary btn-small" data-action="retry-channel-feed" data-channel-key="${escapeHtml(channel.key)}">${escapeHtml(t('common.retry'))}</button>
+        </div>
+      `
+    } else if (videos.length === 0) {
+      body = `<div class="channel-feed-state"><p class="muted">${escapeHtml(t('channels.feedEmpty'))}</p></div>`
+    } else {
+      const staleError = feed.status === 'error'
+        ? `<div class="notice notice-error" role="alert"><span>${escapeHtml(errorText(feed.error))}</span></div>`
+        : ''
+      body = `${staleError}
+        <ol class="channel-feed-list">
+          ${videos.map(video => renderChannelFeedItem(channel, video)).join('')}
+        </ol>
+      `
+    }
+    const updated = feed?.fetchedAt ? formatDateTime(feed.fetchedAt) : ''
+    return `
+      <div class="channel-feed" id="${escapeHtml(id)}">
+        <div class="channel-feed-head">
+          <h4>${escapeHtml(t('channels.feedTitle', { count: CHANNEL_FEED_LIMIT }))}</h4>
+          <div class="channel-feed-tools">
+            ${updated ? `<span class="muted">${escapeHtml(t('channels.feedUpdated', { date: updated }))}</span>` : ''}
+            <button
+              type="button"
+              class="btn btn-ghost btn-small"
+              data-action="refresh-channel-feed"
+              data-channel-key="${escapeHtml(channel.key)}"
+              data-focus="${escapeHtml(id)}-refresh"
+              ${loading ? 'disabled' : ''}
+            >${escapeHtml(t(refreshing ? 'channels.feedRefreshing' : 'channels.feedRefresh'))}</button>
+          </div>
+        </div>
+        ${body}
+      </div>
+    `
+  }
+
+  async function loadChannelVideos(key, refresh) {
+    const channel = state.favoriteChannels.find(candidate => candidate.key === key)
+    if (!channel) return
+    const previous = state.channelFeeds.get(key)
+    if (previous && previous.status === 'loading') return
+    state.channelFeeds.set(key, {
+      status: 'loading',
+      videos: previous?.videos ?? [],
+      source: previous?.source ?? null,
+      fetchedAt: previous?.fetchedAt ?? null,
+      error: null,
+      refreshing: refresh,
+    })
+    renderBackground()
+    const keep = entry => {
+      if (!state.favoriteChannels.some(candidate => candidate.key === key)) return
+      state.channelFeeds.set(key, entry)
+      renderBackground()
+    }
+    try {
+      const data = await api(`/channels/${encodeURIComponent(key)}/videos${refresh ? '?refresh=1' : ''}`)
+      keep({
+        status: 'ready',
+        videos: Array.isArray(data.videos) ? data.videos : [],
+        source: typeof data.source === 'string' ? data.source : null,
+        fetchedAt: typeof data.fetchedAt === 'string' ? data.fetchedAt : null,
+        error: null,
+        refreshing: false,
+      })
+    } catch (error) {
+      keep({
+        status: 'error',
+        videos: previous?.videos ?? [],
+        source: previous?.source ?? null,
+        fetchedAt: previous?.fetchedAt ?? null,
+        error,
+        refreshing: false,
+      })
+    }
+  }
+
+  function toggleChannel(key) {
+    if (state.openChannelKey === key) {
+      state.openChannelKey = null
+      render({ key: channelDomId(key) })
+      return
+    }
+    state.openChannelKey = key
+    render({ key: channelDomId(key) })
+    const feed = state.channelFeeds.get(key)
+    if (!feed || feed.status === 'error') void loadChannelVideos(key, false)
+  }
+
+  async function downloadChannelVideo(key, videoId, type) {
+    if (state.channelDownloading !== null) return
+    const video = state.channelFeeds.get(key)?.videos.find(candidate => candidate.id === videoId)
+    if (!video || (type !== 'video' && type !== 'audio')) return
+    state.channelDownloading = `${videoId}:${type}`
+    renderBackground()
+    try {
+      const data = await api('/download', postJson({ url: video.url, type }))
+      if (data.existing) {
+        applyNotice('info', message('notice.alreadyInLibrary', { title: mediaTitle(data.existing) }))
+      } else if (data.job) {
+        state.jobs = [data.job, ...state.jobs.filter(job => job.id !== data.job.id)]
+        state.jobsSignature = ''
+        state.tracked.add(data.job.id)
+        applyNotice('success', message('channels.feedQueued', { title: video.title || video.url }))
+      } else {
+        applyNotice('error', errorMessage({ code: 'unknown' }))
+      }
+    } catch (error) {
+      applyNotice('error', errorMessage(error))
+    } finally {
+      state.channelDownloading = null
+      renderBackground()
     }
   }
 
@@ -727,41 +980,24 @@
         ${statusHtml}
         ${loadError}
         <form class="form" id="channel-form" novalidate>
-          <div class="channel-fields">
-            <div class="channel-field">
-              <label class="field-label" for="channel-name">${escapeHtml(t('channels.nameLabel'))}</label>
-              <input
-                id="channel-name"
-                class="url-input"
-                data-focus="channel-name"
-                type="text"
-                autocomplete="off"
-                value="${escapeHtml(state.channelName)}"
-                placeholder="${escapeHtml(t('channels.namePlaceholder'))}"
-                aria-invalid="${state.channelFormErrorField === 'channel-name' ? 'true' : 'false'}"
-                aria-describedby="${describedBy}"
-                ${busy ? 'disabled' : ''}
-              >
-            </div>
-            <div class="channel-field">
-              <label class="field-label" for="channel-url">${escapeHtml(t('channels.urlLabel'))}</label>
-              <input
-                id="channel-url"
-                class="url-input"
-                data-focus="channel-url"
-                type="url"
-                inputmode="url"
-                autocomplete="off"
-                spellcheck="false"
-                value="${escapeHtml(state.channelUrl)}"
-                placeholder="${escapeHtml(t('channels.urlPlaceholder'))}"
-                aria-invalid="${state.channelFormErrorField === 'channel-url' ? 'true' : 'false'}"
-                aria-describedby="${describedBy}"
-                ${busy ? 'disabled' : ''}
-              >
-            </div>
+          <label class="field-label" for="channel-url">${escapeHtml(t('channels.urlLabel'))}</label>
+          <div class="form-row">
+            <input
+              id="channel-url"
+              class="url-input"
+              data-focus="channel-url"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              value="${escapeHtml(state.channelUrl)}"
+              placeholder="${escapeHtml(t('channels.urlPlaceholder'))}"
+              aria-invalid="${state.channelFormErrorField === 'channel-url' ? 'true' : 'false'}"
+              aria-describedby="${describedBy}"
+              ${busy ? 'disabled' : ''}
+            >
+            <button type="submit" class="btn btn-primary channel-submit" data-focus="channel-submit"${busy ? ' disabled' : ''}>${escapeHtml(t(state.channelSaving ? 'channels.adding' : 'channels.add'))}</button>
           </div>
-          <button type="submit" class="btn btn-primary channel-submit" data-focus="channel-submit"${busy ? ' disabled' : ''}>${escapeHtml(t(state.channelSaving ? 'channels.adding' : 'channels.add'))}</button>
           ${state.channelFormError
             ? `<p id="channel-form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.channelFormError))}</p>`
             : ''}
@@ -790,23 +1026,27 @@
             const platform = t(channel.platform === 'youtube' ? 'channels.platformYoutube' : 'channels.platformBilibili')
             const openLabel = t('channels.open', { name: channel.name })
             const removing = state.channelRemovingKey === channel.key
+            const domId = channelDomId(channel.key)
+            const open = state.openChannelKey === channel.key
             return `
-              <li class="channel-item">
-                <span class="channel-initial" aria-hidden="true">${escapeHtml(initial)}</span>
-                <div class="channel-info">
-                  <div class="channel-name-row">
-                    <h3>${escapeHtml(channel.name)}</h3>
+              <li class="channel-item${open ? ' is-open' : ''}">
+                <button
+                  type="button"
+                  class="channel-toggle"
+                  data-action="toggle-channel"
+                  data-channel-key="${escapeHtml(channel.key)}"
+                  data-focus="${escapeHtml(domId)}"
+                  aria-expanded="${open ? 'true' : 'false'}"
+                  aria-controls="${escapeHtml(domId)}-feed"
+                  aria-label="${escapeHtml(t('channels.feedToggle', { name: channel.name }))}"
+                >
+                  <span class="channel-initial" aria-hidden="true">${escapeHtml(initial)}${channel.avatar ? `<img class="channel-avatar" src="${escapeHtml(channelAvatarUrl(channel.avatar))}" alt="" loading="lazy" decoding="async">` : ''}</span>
+                  <span class="channel-name-row">
+                    <span class="channel-name">${escapeHtml(channel.name)}</span>
                     <span class="channel-platform channel-platform-${escapeHtml(channel.platform)}">${escapeHtml(platform)}</span>
-                  </div>
-                  <a
-                    class="channel-link"
-                    href="${escapeHtml(channel.url)}"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label="${escapeHtml(openLabel)}"
-                    title="${escapeHtml(openLabel)}"
-                  >${escapeHtml(channel.url)}</a>
-                </div>
+                  </span>
+                  <span class="channel-chevron" aria-hidden="true">${ICONS.chevron}</span>
+                </button>
                 <button
                   type="button"
                   class="btn btn-ghost btn-small channel-remove"
@@ -815,6 +1055,15 @@
                   aria-label="${escapeHtml(t('channels.removeWithName', { name: channel.name }))}"
                   ${busy ? 'disabled' : ''}
                 >${escapeHtml(t(removing ? 'channels.removing' : 'channels.remove'))}</button>
+                <a
+                  class="channel-link"
+                  href="${escapeHtml(channel.url)}"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="${escapeHtml(openLabel)}"
+                  title="${escapeHtml(openLabel)}"
+                >${escapeHtml(channel.url)}</a>
+                ${open ? renderChannelFeed(channel) : ''}
               </li>
             `
           }).join('')}
@@ -831,12 +1080,7 @@
 
   async function addChannel() {
     if (channelsBusy()) return
-    const name = state.channelName.trim()
     const originalUrl = state.channelUrl.trim()
-    if (name.length === 0) {
-      failChannel('channels.nameRequired', 'channel-name')
-      return
-    }
     const parsed = Channels.parseChannelUrl(originalUrl)
     if (!parsed.ok) {
       failChannel(`channels.${parsed.code}`, 'channel-url')
@@ -851,22 +1095,22 @@
     state.channelFormErrorField = null
     render()
     try {
-      const result = await api('/channels', postJson({ ...parsed, name, createdAt: Date.now() }))
+      const result = await api('/channels', postJson({ url: parsed.url }))
       state.favoriteChannels = Channels.normalizeFavorites([...state.favoriteChannels, result.channel])
       if (result.existing) {
         state.channelFormError = message('channels.duplicate')
         state.channelFormErrorField = 'channel-url'
         return
       }
-      state.channelName = ''
       state.channelUrl = ''
-      applyChannelAddNotice(name, result.cloud)
+      applyChannelAddNotice(result.channel.name, result.cloud)
+      scheduleChannelAvatarRefresh()
     } catch (error) {
       state.channelFormError = errorMessage(error)
       state.channelFormErrorField = 'channel-url'
     } finally {
       state.channelSaving = false
-      render({ key: 'channel-name' })
+      render({ key: 'channel-url' })
     }
   }
 
@@ -879,12 +1123,14 @@
     try {
       const result = await api(`/channels/${encodeURIComponent(key)}`, { method: 'DELETE' })
       state.favoriteChannels = state.favoriteChannels.filter(candidate => candidate.key !== key)
+      state.channelFeeds.delete(key)
+      if (state.openChannelKey === key) state.openChannelKey = null
       applyChannelRemoveNotice(channel.name, result.cloud)
     } catch (error) {
       applyNotice('error', errorMessage(error))
     } finally {
       state.channelRemovingKey = null
-      render({ key: 'channel-name' })
+      render({ key: 'channel-url' })
     }
   }
 
@@ -2355,6 +2601,12 @@
       }
       state.jobStates = new Map(list.map(job => [job.id, job.status]))
       state.firstPoll = false
+      const activeSignature = list
+        .filter(job => job.status === 'queued' || job.status === 'running')
+        .map(job => job.id)
+        .join(',')
+      const activeChanged = activeSignature !== state.activeJobsSignature
+      state.activeJobsSignature = activeSignature
       const liveIds = new Set(list.map(job => job.id))
       for (const id of [...state.tracked]) {
         if (!liveIds.has(id)) {
@@ -2379,6 +2631,7 @@
         void loadVideos(false)
       } else if (changed) {
         if (state.tab === 'download' && !playerMounted()) render()
+        else if (state.tab === 'channels' && activeChanged) renderBackground()
         else renderChrome()
       }
       if (list.some(job => job.status === 'queued' || job.status === 'running')) nextDelay = 1000
@@ -2413,6 +2666,18 @@
     }
     if (action === 'remove-channel') {
       void removeChannel(target.dataset.channelKey)
+      return
+    }
+    if (action === 'toggle-channel') {
+      toggleChannel(target.dataset.channelKey)
+      return
+    }
+    if (action === 'refresh-channel-feed' || action === 'retry-channel-feed') {
+      void loadChannelVideos(target.dataset.channelKey, action === 'refresh-channel-feed')
+      return
+    }
+    if (action === 'download-channel-video') {
+      void downloadChannelVideo(target.dataset.channelKey, target.dataset.videoId, target.dataset.downloadType)
       return
     }
     if (action === 'tab') {
@@ -2523,10 +2788,6 @@
       state.url = target.value
       return
     }
-    if (target.id === 'channel-name') {
-      state.channelName = target.value
-      return
-    }
     if (target.id === 'channel-url') {
       state.channelUrl = target.value
       return
@@ -2616,7 +2877,10 @@
       }
       return
     }
-    if (target instanceof HTMLImageElement && target.classList.contains('cover-img')) {
+    if (target instanceof HTMLImageElement
+      && (target.classList.contains('cover-img')
+        || target.classList.contains('channel-feed-img')
+        || target.classList.contains('channel-avatar'))) {
       target.hidden = true
     }
   }

@@ -160,6 +160,7 @@ function bootApp(savedLanguage = null, {
     'tab-channels', 'tab-download', 'tab-library', 'tab-search', 'library-count', 'theme-toggle',
     'language-toggle', 'brand-title', 'brand-tagline', 'main-tabs',
     'tab-channels-label', 'tab-download-label', 'tab-library-label', 'tab-search-label', 'initial-loading',
+    'channel-url', 'channel-submit', 'sync-channels',
   ]
   const elements = new Map(ids.map(id => [id, new FakeElement(id)]))
   const languageToggle = elements.get('language-toggle')
@@ -179,6 +180,7 @@ function bootApp(savedLanguage = null, {
     failKeys: new Set(channelServer.failKeys || []),
     cloudFailKeys: new Set(channelServer.cloudFailKeys || []),
     syncResults: [...(channelServer.syncResults || [])],
+    metadataRequests: [],
     requests: [],
   }
   const respond = (body, status = 200) => Promise.resolve({
@@ -204,6 +206,15 @@ function bootApp(savedLanguage = null, {
     },
     querySelectorAll() { return [] },
     addEventListener(type, handler) { listeners[type] = handler },
+  }
+  document.querySelectorAll = selector => (
+    selector === '[data-focus]' ? [...elements.values()].filter(element => element.dataset.focus) : []
+  )
+  for (const id of ['channel-url', 'channel-submit', 'sync-channels']) {
+    elements.get(id).dataset.focus = id
+  }
+  for (const element of elements.values()) {
+    element.focus = () => { document.activeElement = element }
   }
   const context = {
     document,
@@ -247,15 +258,29 @@ function bootApp(savedLanguage = null, {
       }
       if (url === '/api/channels' && method === 'POST') {
         channelApi.requests.push({ method, url, body })
+        let record = body
+        if (!Object.hasOwn(body, 'name') && !Object.hasOwn(body, 'createdAt')) {
+          const parsed = context.YtbChannels.parseChannelUrl(body.url)
+          if (!parsed.ok) return apiError('channel_invalid_url', 400)
+          const existing = channelApi.channels.find(candidate => candidate.key === parsed.key)
+          if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(existing.key, true) })
+          channelApi.metadataRequests.push(parsed.url)
+          if (channelServer.metadataError) return apiError(channelServer.metadataError, 400)
+          const name = typeof channelServer.metadataName === 'function'
+            ? channelServer.metadataName(parsed.url)
+            : channelServer.metadataName || '自动频道'
+          if (!name) return apiError('channel_metadata_failed', 400)
+          record = { ...parsed, name, createdAt: Date.now() }
+        }
         if (channelApi.postFailures > 0 || channelApi.failKeys.has(body.key)) {
           channelApi.postFailures = Math.max(0, channelApi.postFailures - 1)
           return apiError('network')
         }
-        const existing = channelApi.channels.find(record => record.key === body.key)
-        if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(body.key, true) })
-        channelApi.channels.push({ ...body })
+        const existing = channelApi.channels.find(candidate => candidate.key === record.key)
+        if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(record.key, true) })
+        channelApi.channels.push({ ...record })
         channelApi.channels.sort((left, right) => right.createdAt - left.createdAt)
-        return respond({ channel: body, existing: false, cloud: cloudResult(body.key, false) }, 201)
+        return respond({ channel: record, existing: false, cloud: cloudResult(record.key, false) }, 201)
       }
       if (url.startsWith('/api/channels/') && method === 'DELETE') {
         const key = decodeURIComponent(url.slice('/api/channels/'.length))
@@ -454,16 +479,15 @@ test('malformed or blocked tab storage falls back safely without blocking naviga
 
 test('favorite channel form validates and asynchronously adds, deduplicates, and removes via the server', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
-  const booted = bootApp(null, { savedTabs })
+  const metadataName = url => url.includes('bilibili.com') ? 'B 站作者' : '作者 <Original> {name}'
+  const booted = bootApp(null, { savedTabs, channelServer: { metadataName } })
   const { elements, channelApi } = booted
   await settle()
   assert.match(elements.get('content').innerHTML, /收藏频道/)
   assert.match(elements.get('content').innerHTML, /还没有收藏频道/)
   assert.match(elements.get('content').innerHTML, /未配置云端/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="channel-name"/)
 
-  submitChannel(booted)
-  assert.match(elements.get('content').innerHTML, /请输入频道名称/)
-  setChannelInput(booted, 'name', '  作者 <Original> {name}  ')
   submitChannel(booted)
   assert.match(elements.get('content').innerHTML, /请输入频道链接/)
   setChannelInput(booted, 'url', 'not a URL')
@@ -476,6 +500,7 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   const originalUrl = 'https://www.youtube.com/@DeepSeek'
   setChannelInput(booted, 'url', originalUrl)
   submitChannel(booted)
+  assert.match(elements.get('content').innerHTML, /正在获取频道信息…/)
   await settle()
   let html = elements.get('content').innerHTML
   assert.match(html, /作者 &lt;Original&gt; \{name\}/)
@@ -483,7 +508,11 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   assert.match(html, /target="_blank"/)
   assert.match(html, /rel="noopener noreferrer"/)
   assert.match(html, />YouTube<\/span>/)
-  assert.match(html, /id="channel-name"[\s\S]*?value=""/)
+  assert.match(html, /id="channel-url"[\s\S]*?value=""/)
+  assert.equal(booted.context.document.activeElement.id, 'channel-url')
+  const addition = channelApi.requests.find(request => request.method === 'POST' && request.url === '/api/channels')
+  assert.deepEqual({ ...addition.body }, { url: originalUrl })
+  assert.deepEqual(channelApi.metadataRequests, [originalUrl])
   assert.equal(channelApi.channels.length, 1)
   assert.equal(channelApi.channels[0].name, '作者 <Original> {name}')
   assert.equal(channelApi.channels[0].url, originalUrl)
@@ -491,7 +520,6 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   assert.match(elements.get('notice-area').innerHTML, /已保存到本地数据库/)
   assert.equal(booted.writes.some(([key]) => key === 'ytb-viewer-favorite-channels'), false)
 
-  setChannelInput(booted, 'name', '重复频道')
   setChannelInput(booted, 'url', 'https://youtube.com/@deepseek/?utm_source=duplicate')
   const requestCount = channelApi.requests.filter(request => request.method === 'POST' && request.url === '/api/channels').length
   submitChannel(booted)
@@ -503,7 +531,6 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   assert.equal(elements.get('tab-channels-label').textContent, 'Following')
   clickLanguage(booted)
 
-  setChannelInput(booted, 'name', 'B 站作者')
   setChannelInput(booted, 'url', 'https://space.bilibili.com/123456')
   submitChannel(booted)
   await settle()
@@ -520,7 +547,26 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   clickDataAction(booted, { action: 'remove-channel', channelKey: 'bilibili:123456' })
   await settle()
   assert.match(elements.get('content').innerHTML, /还没有收藏频道/)
+  assert.equal(booted.context.document.activeElement.id, 'channel-url')
   assert.deepEqual(channelApi.channels, [])
+})
+
+test('channel metadata errors keep the URL and restore focus to the link field', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const originalUrl = 'https://www.youtube.com/@MetadataFailure'
+  const booted = bootApp(null, {
+    savedTabs,
+    channelServer: { metadataError: 'channel_metadata_failed' },
+  })
+  await settle()
+  setChannelInput(booted, 'url', originalUrl)
+  submitChannel(booted)
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /无法获取频道名称/)
+  assert.match(booted.elements.get('content').innerHTML, new RegExp(`value="${originalUrl}"`))
+  assert.equal(booted.context.document.activeElement.id, 'channel-url')
+  assert.deepEqual(booted.channelApi.channels, [])
+  assert.deepEqual(booted.channelApi.metadataRequests, [originalUrl])
 })
 
 test('server channels load asynchronously in newest-first order without using localStorage as a data source', async () => {
@@ -543,10 +589,9 @@ test('cloud add and remove failures preserve the successful local result and sho
   const key = 'youtube:handle:deepseek'
   const booted = bootApp(null, {
     savedTabs,
-    channelServer: { cloudConfigured: true, cloudFailKeys: [key] },
+    channelServer: { cloudConfigured: true, cloudFailKeys: [key], metadataName: '本地成功' },
   })
   await settle()
-  setChannelInput(booted, 'name', '本地成功')
   setChannelInput(booted, 'url', 'https://www.youtube.com/@DeepSeek')
   submitChannel(booted)
   await settle()
@@ -577,6 +622,7 @@ test('cloud backfill shows busy, partial success, and retry feedback', async () 
   assert.match(booted.elements.get('content').innerHTML, /正在补传…/)
   await settle()
   assert.match(booted.elements.get('content').innerHTML, /上次补传：上传 1 项，跳过已有 1 项，失败 1 项/)
+  assert.equal(booted.context.document.activeElement.id, 'sync-channels')
   assert.match(booted.elements.get('notice-area').innerHTML, /补传部分完成/)
   assert.match(booted.elements.get('notice-area').innerHTML, /云端额外收藏未删除/)
 
@@ -598,6 +644,7 @@ test('legacy migration clears browser data only after every item succeeds', asyn
   assert.equal(booted.channelApi.channels[0].name, '新频道')
   assert.deepEqual(booted.removals, ['ytb-viewer-favorite-channels'])
   assert.equal(booted.writes.some(([key]) => key === 'ytb-viewer-favorite-channels'), false)
+  assert.deepEqual(booted.channelApi.metadataRequests, [])
   assert.match(booted.elements.get('content').innerHTML, /已将 2 个旧收藏迁移到本地数据库/)
 })
 

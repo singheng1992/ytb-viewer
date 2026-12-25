@@ -13,7 +13,7 @@ RUN python3 -m pip install --index-url "$PIP_INDEX_URL" --no-cache-dir --break-s
 
 WORKDIR /app
 
-COPY package.json index.js ./
+COPY package.json index.js channel-feed.js ./
 COPY public ./public
 
 RUN mkdir -p /data && chown -R node:node /data /app

@@ -6,11 +6,13 @@
  * - static web UI in `public/`
  * - `GET    /api/health`
  * - `GET    /api/channels` (local favorite channels)
- * - `POST   /api/channels` (validate and add locally, then attempt cloud sync)
+ * - `POST   /api/channels` (URL-only additions fetch their name; complete records stay compatible)
  * - `DELETE /api/channels/:key` (delete locally, then attempt cloud delete)
  * - `POST   /api/channels/sync` (additive cloud backfill)
  * - `POST   /api/channel-import` (Bearer-authenticated cloud channel receiver)
  * - `DELETE /api/channel-import` (Bearer-authenticated cloud channel deletion)
+ * - `GET    /api/channels/:key/videos` (latest uploads of a favorite channel)
+ * - `GET    /api/channel-thumbnail?url=…` (proxied channel cover image)
  * - `GET    /api/videos`
  * - `GET    /api/search` (title, subtitle, and summary matches)
  * - `POST   /api/download`
@@ -41,6 +43,12 @@ import { copyFile } from 'node:fs/promises'
 import { createWriteStream, mkdtempSync } from 'node:fs'
 import { pipeline } from 'node:stream/promises'
 
+import {
+  CHANNEL_FEED_LIMIT, fetchBilibiliChannelVideos, fetchBilibiliOwnerProfile, fetchBilibiliVideoDetails,
+  fetchChannelProfile, fetchChannelThumbnail, fetchYouTubeChannelVideos, isAllowedThumbnailUrl,
+  mergeBilibiliDetails, parseProxyUrl, parseYtDlpEntries,
+} from './channel-feed.js'
+
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = path.join(HERE, 'public')
 const API_PREFIX = '/api/'
@@ -61,6 +69,10 @@ const CHANNEL_URL_MAX_LENGTH = 2048
 const CHANNELS_MAX = 500
 const CHANNEL_MAX_FUTURE_MS = 5 * 60 * 1000
 const CHANNEL_CLOUD_TIMEOUT_MS = 15000
+const CHANNEL_FEED_TTL_MS = 10 * 60 * 1000
+const CHANNEL_FEED_COOLDOWN_MS = 5 * 60 * 1000
+const CHANNEL_FEED_TIMEOUT_MS = 10_000
+const CHANNEL_AVATAR_RETRY_MS = 10 * 60 * 1000
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'youtu.be', 'www.youtu.be', 'youtube-nocookie.com'])
 const CSP = [
@@ -217,13 +229,22 @@ function validateChannelRecord(input) {
   if (input.platform !== parsed.platform || input.key !== parsed.key) throw new AppError('channel_invalid')
   if (!Number.isSafeInteger(input.createdAt) || input.createdAt < 0
     || input.createdAt > Date.now() + CHANNEL_MAX_FUTURE_MS) throw new AppError('channel_invalid')
-  return {
+  const record = {
     key: parsed.key,
     name: input.name.trim(),
     url: parsed.url,
     platform: parsed.platform,
     createdAt: input.createdAt,
   }
+  // A missing avatar means "not looked up yet"; `null` means the platform has none.
+  if (input.avatar !== undefined) {
+    if (input.avatar !== null && (typeof input.avatar !== 'string'
+      || input.avatar.length > CHANNEL_URL_MAX_LENGTH || !isAllowedThumbnailUrl(input.avatar))) {
+      throw new AppError('channel_invalid')
+    }
+    record.avatar = input.avatar
+  }
+  return record
 }
 
 function canonicalVideoUrl(id) {
@@ -274,6 +295,10 @@ function resolveOptions(overrides = {}) {
     basicAuthPassword: overrides.basicAuthPassword ?? env.BASIC_AUTH_PASSWORD ?? '',
     cloudUrl: overrides.cloudUrl ?? env.CLOUD_URL ?? '',
     uploadToken: overrides.uploadToken ?? env.UPLOAD_TOKEN ?? '',
+    httpProxy: overrides.httpProxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? '',
+    // Test seams for the channel feed; production uses the module's own fetchers.
+    feedFetchText: overrides.feedFetchText ?? null,
+    feedFetchResource: overrides.feedFetchResource ?? null,
     asrBaseUrl: overrides.asrBaseUrl ?? env.ASR_BASE_URL ?? DEFAULT_OPENAI_BASE_URL,
     asrApiKey: overrides.asrApiKey ?? env.ASR_API_KEY ?? '',
     asrModel: overrides.asrModel ?? env.ASR_MODEL ?? 'whisper-1',
@@ -510,6 +535,12 @@ export function createApp(overrides = {}) {
   const activeConversionControllers = new Map()
   const searchCache = new Map()
   let searchCacheChars = 0
+  const channelFeedCache = new Map()
+  const channelFeedRequests = new Map()
+  const channelIdCache = new Map()
+  const channelDirectCooldown = new Map()
+  const channelAvatarAttempts = new Map()
+  let channelAvatarBackfill = null
   const queue = []
   let activeCount = 0
   let jobSequence = 0
@@ -1018,6 +1049,20 @@ export function createApp(overrides = {}) {
     })
   }
 
+  function parseYtDlpJson(stdout, errorCode) {
+    const start = stdout.indexOf('{')
+    const end = stdout.lastIndexOf('}')
+    if (start < 0 || end <= start) throw new AppError(errorCode, 'yt-dlp returned no metadata')
+    let info
+    try {
+      info = JSON.parse(stdout.slice(start, end + 1))
+    } catch {
+      throw new AppError(errorCode, 'yt-dlp returned unreadable metadata')
+    }
+    if (!info || typeof info !== 'object' || Array.isArray(info)) throw new AppError(errorCode)
+    return info
+  }
+
   async function fetchVideoInfo(ytDlp, url) {
     const args = [
       ...DEFAULT_YTDLP_ARGS,
@@ -1038,17 +1083,89 @@ export function createApp(overrides = {}) {
       errorCode: 'metadata_failed',
       timeoutMs: options.metadataTimeoutMs,
     })
-    const start = stdout.indexOf('{')
-    const end = stdout.lastIndexOf('}')
-    if (start < 0 || end <= start) throw new AppError('metadata_failed', 'yt-dlp returned no video information')
-    let info
-    try {
-      info = JSON.parse(stdout.slice(start, end + 1))
-    } catch {
-      throw new AppError('metadata_failed', 'yt-dlp returned unreadable video information')
+    return parseYtDlpJson(stdout, 'metadata_failed')
+  }
+
+  async function fetchChannelListing(url) {
+    const ytDlp = resolveYtDlp()
+    const args = [
+      ...DEFAULT_YTDLP_ARGS,
+      ...options.ytDlpArgs,
+      '--flat-playlist',
+      '--playlist-end',
+      '1',
+      '--dump-single-json',
+      '--skip-download',
+      '--no-warnings',
+      '--no-colors',
+      '--socket-timeout',
+      '20',
+      '--extractor-retries',
+      '2',
+      url,
+    ]
+    const { stdout } = await runProcess(ytDlp, args, {
+      maxBuffer: 4 * 1024 * 1024,
+      errorCode: 'channel_metadata_failed',
+      timeoutMs: options.metadataTimeoutMs,
+    })
+    return parseYtDlpJson(stdout, 'channel_metadata_failed')
+  }
+
+  function listedChannelName(info) {
+    const firstEntry = Array.isArray(info.entries) ? info.entries[0] : null
+    for (const value of [
+      info.channel,
+      info.uploader,
+      info.channel_name,
+      info.uploader_name,
+      info.playlist_title,
+      info.title,
+      firstEntry?.channel,
+      firstEntry?.uploader,
+    ]) {
+      const name = cleanText(value, CHANNEL_NAME_MAX_LENGTH)
+      if (name) return name
     }
-    if (!info || typeof info !== 'object') throw new AppError('metadata_failed')
-    return info
+    return ''
+  }
+
+  function failureText(error) {
+    return cleanDetail(error instanceof Error ? error.message : String(error))
+  }
+
+  // yt-dlp knows the name of most channels, but a flat Bilibili space listing
+  // only carries BV IDs; the public profile and the newest video's uploader
+  // still have the name then.
+  async function fetchChannelName(parsed) {
+    const failures = []
+    let listing = null
+    try {
+      listing = await fetchChannelListing(parsed.url)
+      const name = listedChannelName(listing)
+      if (name) return name
+      failures.push('yt-dlp returned no channel name')
+    } catch (error) {
+      failures.push(`yt-dlp: ${failureText(error)}`)
+    }
+    try {
+      const profile = await fetchChannelProfile(parsed, channelFeedContext())
+      if (profile.name) return profile.name
+      failures.push('the public profile has no channel name')
+    } catch (error) {
+      failures.push(`public API: ${failureText(error)}`)
+    }
+    const firstId = listing?.entries?.[0]?.id
+    if (parsed.platform === 'bilibili' && typeof firstId === 'string') {
+      try {
+        const owner = await fetchBilibiliOwnerProfile(firstId, channelFeedContext())
+        if (owner.name) return owner.name
+        failures.push('the newest video has no uploader name')
+      } catch (error) {
+        failures.push(`video owner: ${failureText(error)}`)
+      }
+    }
+    throw new AppError('channel_metadata_failed', failures.join('\n'))
   }
 
   function chooseFormat(info, hasFfmpeg) {
@@ -1573,7 +1690,23 @@ export function createApp(overrides = {}) {
   }
 
   async function addChannelWithCloud(input) {
-    const local = addChannelLocal(input)
+    let local
+    const urlOnly = input && typeof input === 'object' && !Array.isArray(input)
+      && !Object.hasOwn(input, 'name') && !Object.hasOwn(input, 'createdAt')
+    if (urlOnly) {
+      const parsed = parseFavoriteChannelUrl(input.url)
+      const channels = readChannels()
+      const existing = channels.find(candidate => candidate.key === parsed.key)
+      if (existing) {
+        local = { channel: existing, existing: true }
+      } else {
+        if (channels.length >= CHANNELS_MAX) throw new AppError('channel_limit', null, 409)
+        const name = await fetchChannelName(parsed)
+        local = addChannelLocal({ ...parsed, name, createdAt: Date.now() })
+      }
+    } else {
+      local = addChannelLocal(input)
+    }
     if (!cloudChannelsConfigured()) {
       return { ...local, cloud: { configured: false, status: 'not_configured' } }
     }
@@ -1619,6 +1752,194 @@ export function createApp(overrides = {}) {
       }
     }
     return { configured: true, uploaded, skipped, failed, total: channels.length }
+  }
+
+  // The channel feed uses the same HTTP proxy as yt-dlp, so a deployment that
+  // reaches YouTube through `YTDLP_ARGS=--proxy …` needs no extra setting.
+  function feedProxy() {
+    const args = options.ytDlpArgs
+    for (let index = 0; index < args.length; index += 1) {
+      if (args[index] === '--proxy') return parseProxyUrl(args[index + 1])
+      if (args[index].startsWith('--proxy=')) return parseProxyUrl(args[index].slice('--proxy='.length))
+    }
+    return parseProxyUrl(options.httpProxy)
+  }
+
+  function channelFeedContext() {
+    return {
+      proxy: feedProxy(),
+      timeoutMs: CHANNEL_FEED_TIMEOUT_MS,
+      channelIds: channelIdCache,
+      ...(options.feedFetchText ? { fetchText: options.feedFetchText } : {}),
+      ...(options.feedFetchResource ? { fetchResource: options.feedFetchResource } : {}),
+    }
+  }
+
+  function channelListingUrl(channel) {
+    const base = channel.url.replace(/\/+$/, '')
+    return channel.platform === 'youtube' ? `${base}/videos` : `${base}/video`
+  }
+
+  async function fetchChannelVideosWithYtDlp(channel) {
+    const ytDlp = resolveYtDlp()
+    const args = [
+      ...DEFAULT_YTDLP_ARGS,
+      ...options.ytDlpArgs,
+      '--flat-playlist',
+      '--playlist-end',
+      String(CHANNEL_FEED_LIMIT),
+      '--dump-single-json',
+      '--skip-download',
+      '--no-warnings',
+      '--no-colors',
+      '--socket-timeout',
+      '20',
+      '--extractor-retries',
+      '3',
+      channelListingUrl(channel),
+    ]
+    const { stdout } = await runProcess(ytDlp, args, {
+      maxBuffer: 16 * 1024 * 1024,
+      errorCode: 'channel_feed_failed',
+      timeoutMs: options.metadataTimeoutMs,
+    })
+    const videos = parseYtDlpEntries(parseYtDlpJson(stdout, 'channel_feed_failed'), channel.platform)
+    if (channel.platform !== 'bilibili' || !videos.some(video => video.title === video.id)) return videos
+    // A flat Bilibili listing only carries BV IDs, so titles come from the
+    // public video pages; a detail that fails to load keeps its bare ID.
+    const details = await fetchBilibiliVideoDetails(videos.map(video => video.id), channelFeedContext())
+    return mergeBilibiliDetails(videos, details)
+  }
+
+  async function fetchChannelVideos(channel) {
+    const failures = []
+    if ((channelDirectCooldown.get(channel.platform) ?? 0) <= Date.now()) {
+      try {
+        const context = channelFeedContext()
+        const videos = channel.platform === 'youtube'
+          ? await fetchYouTubeChannelVideos(channel, context)
+          : await fetchBilibiliChannelVideos(channel, context)
+        channelDirectCooldown.delete(channel.platform)
+        return { videos, source: channel.platform === 'youtube' ? 'youtube-feed' : 'bilibili-api' }
+      } catch (error) {
+        // Busy platforms recover by themselves; anything else means the public
+        // endpoint is unreachable here, so it is skipped for a while.
+        if (!error?.transient) {
+          channelDirectCooldown.set(channel.platform, Date.now() + CHANNEL_FEED_COOLDOWN_MS)
+        }
+        failures.push(`public API: ${cleanDetail(error instanceof Error ? error.message : String(error))}`)
+      }
+    }
+    try {
+      return { videos: await fetchChannelVideosWithYtDlp(channel), source: 'yt-dlp' }
+    } catch (error) {
+      failures.push(`yt-dlp: ${cleanDetail(error instanceof Error ? error.message : String(error))}`)
+    }
+    logWarning(`could not list the videos of ${channel.key}: ${failures.join(' | ')}`)
+    throw new AppError('channel_feed_failed', failures.join('\n'), 502)
+  }
+
+  async function loadChannelVideos(channel, refresh) {
+    const cached = channelFeedCache.get(channel.key)
+    if (!refresh && cached && cached.expiresAt > Date.now()) return cached
+    let pending = channelFeedRequests.get(channel.key)
+    if (!pending) {
+      pending = fetchChannelVideos(channel).finally(() => {
+        channelFeedRequests.delete(channel.key)
+      })
+      channelFeedRequests.set(channel.key, pending)
+    }
+    const result = await pending
+    const entry = { ...result, fetchedAt: new Date().toISOString(), expiresAt: Date.now() + CHANNEL_FEED_TTL_MS }
+    channelFeedCache.delete(channel.key)
+    channelFeedCache.set(channel.key, entry)
+    if (channelFeedCache.size > CHANNELS_MAX) {
+      channelFeedCache.delete(channelFeedCache.keys().next().value)
+    }
+    return entry
+  }
+
+  async function channelVideosResponse(channel, refresh) {
+    const feed = await loadChannelVideos(channel, refresh)
+    return {
+      channel: { key: channel.key, name: channel.name, url: channel.url, platform: channel.platform },
+      source: feed.source,
+      fetchedAt: feed.fetchedAt,
+      videos: feed.videos.map(video => {
+        let libraryId = null
+        try { libraryId = parseVideo(video.url).videoId } catch { /* not a downloadable page */ }
+        return {
+          id: video.id,
+          title: video.title,
+          url: video.url,
+          duration: video.duration,
+          publishedAt: video.publishedAt,
+          views: video.views,
+          thumbnail: video.thumbnail
+            ? `/api/channel-thumbnail?url=${encodeURIComponent(video.thumbnail)}`
+            : null,
+          libraryId,
+        }
+      }),
+    }
+  }
+
+  async function sendChannelThumbnail(res, rawUrl) {
+    if (typeof rawUrl !== 'string' || rawUrl.length === 0 || rawUrl.length > 2048
+      || !isAllowedThumbnailUrl(rawUrl)) {
+      throw new AppError('not_found', null, 404)
+    }
+    let image
+    try {
+      image = await fetchChannelThumbnail(rawUrl, channelFeedContext())
+    } catch (error) {
+      throw new AppError(
+        'channel_thumbnail_failed',
+        cleanDetail(error instanceof Error ? error.message : String(error)),
+        502,
+      )
+    }
+    res.writeHead(200, {
+      'content-type': image.contentType.split(';')[0].trim(),
+      'content-length': String(image.buffer.length),
+      'cache-control': 'private, max-age=86400',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+    })
+    res.end(image.buffer)
+  }
+
+  function setChannelAvatar(key, avatar) {
+    const channels = readChannels()
+    const index = channels.findIndex(candidate => candidate.key === key)
+    if (index < 0 || channels[index].avatar === avatar) return
+    const next = [...channels]
+    next[index] = { ...next[index], avatar }
+    writeChannels(next)
+  }
+
+  // Avatars are filled in the background so the channel list never waits for
+  // the platform; a channel whose lookup failed is retried after a cool-down.
+  function startChannelAvatarBackfill(channels) {
+    if (channelAvatarBackfill) return true
+    const now = Date.now()
+    const pending = channels.filter(channel => channel.avatar === undefined
+      && (channelAvatarAttempts.get(channel.key) ?? 0) + CHANNEL_AVATAR_RETRY_MS <= now)
+    if (pending.length === 0) return false
+    channelAvatarBackfill = (async () => {
+      for (const channel of pending) {
+        channelAvatarAttempts.set(channel.key, Date.now())
+        try {
+          const profile = await fetchChannelProfile(channel, channelFeedContext())
+          setChannelAvatar(channel.key, profile.avatar ?? null)
+        } catch (error) {
+          logWarning(`could not fetch the avatar of ${channel.key}: ${failureText(error)}`)
+        }
+      }
+    })().finally(() => {
+      channelAvatarBackfill = null
+    })
+    return true
   }
 
   async function uploadItem(id) {
@@ -2099,7 +2420,10 @@ export function createApp(overrides = {}) {
     const segments = url.pathname.slice(API_PREFIX.length).split('/').filter(Boolean)
 
     if (req.method === 'GET' && url.pathname === '/api/channels') {
-      sendJson(res, 200, { channels: readChannels(), cloudConfigured: cloudChannelsConfigured() })
+      const channels = readChannels()
+      const avatarsPending = channels.some(channel => channel.avatar === undefined)
+        && startChannelAvatarBackfill(channels)
+      sendJson(res, 200, { channels, cloudConfigured: cloudChannelsConfigured(), avatarsPending })
       return
     }
 
@@ -2112,6 +2436,19 @@ export function createApp(overrides = {}) {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
       const result = await addChannelWithCloud(await readJsonBody(req))
       sendJson(res, result.existing ? 200 : 201, result)
+      return
+    }
+
+    if (req.method === 'GET' && segments.length === 3 && segments[0] === 'channels' && segments[2] === 'videos') {
+      const key = decodeSegment(segments[1])
+      const channel = readChannels().find(candidate => candidate.key === key)
+      if (!channel) throw new AppError('not_found', null, 404)
+      sendJson(res, 200, await channelVideosResponse(channel, url.searchParams.get('refresh') === '1'))
+      return
+    }
+
+    if (req.method === 'GET' && url.pathname === '/api/channel-thumbnail') {
+      await sendChannelThumbnail(res, url.searchParams.get('url'))
       return
     }
 
@@ -2254,6 +2591,11 @@ export function createApp(overrides = {}) {
     activeConversionControllers.clear()
     searchCache.clear()
     searchCacheChars = 0
+    channelFeedCache.clear()
+    channelFeedRequests.clear()
+    channelIdCache.clear()
+    channelDirectCooldown.clear()
+    channelAvatarAttempts.clear()
   }
 
   return { handler, dispose, options }

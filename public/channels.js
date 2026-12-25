@@ -66,13 +66,15 @@
       if (!Number.isSafeInteger(record.createdAt) || record.createdAt < 0) continue
       const parsed = parseChannelUrl(record.url)
       if (!parsed.ok || parsed.key !== record.key || parsed.platform !== record.platform) continue
-      channels.push({
+      const channel = {
         key: record.key,
         name: record.name,
         url: record.url,
         platform: record.platform,
         createdAt: record.createdAt,
-      })
+      }
+      if (typeof record.avatar === 'string' && record.avatar.length > 0) channel.avatar = record.avatar
+      channels.push(channel)
     }
     channels.sort((left, right) => right.createdAt - left.createdAt)
     const seen = new Set()
