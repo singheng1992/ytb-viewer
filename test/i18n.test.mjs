@@ -1058,6 +1058,7 @@ test('library cards badge only recognized audio, or the one being recognized', a
   assert.match(audioHtml, /cover-badge cover-badge-recognized">[^]*?已识别/)
   assert.match(audioHtml, /cover-badge cover-badge-dubbed">已配音/)
   assert.doesNotMatch(audioHtml, /未识别/)
+  assert.match(audioHtml, /data-action="upload-selected"[\s\S]*?同步云端/)
 
   clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
   const videoHtml = booted.elements.get('content').innerHTML
@@ -1069,6 +1070,7 @@ test('library cards badge only recognized audio, or the one being recognized', a
   const englishHtml = booted.elements.get('content').innerHTML
   assert.match(englishHtml, /cover-badge cover-badge-recognized">[^]*?Recognized/)
   assert.match(englishHtml, /cover-badge cover-badge-dubbed">Dubbed/)
+  assert.match(englishHtml, /data-action="upload-selected"[\s\S]*?Sync to cloud/)
 })
 
 test('library dubbing button streams dubbing progress and then lists the dubbed audio', async () => {
