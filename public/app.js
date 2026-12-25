@@ -2,6 +2,15 @@
   'use strict'
 
   const API = '/api'
+  const I18n = globalThis.YtbI18n
+  const Channels = globalThis.YtbChannels
+  const t = (key, params) => I18n.t(key, params)
+  const TAB_ORDER = ['channels', 'download', 'library', 'search']
+  const LIBRARY_TYPES = ['video', 'audio']
+  const SEARCH_TYPES = [['all', 'search.typeAll'], ['video', 'search.typeVideo'], ['audio', 'search.typeAudio']]
+  const TAB_STORAGE_KEY = 'ytb-viewer-tabs'
+  const LEGACY_CHANNELS_STORAGE_KEY = 'ytb-viewer-favorite-channels'
+  const THEME_STORAGE_KEY = 'ytb-viewer-theme'
 
   const els = {
     content: document.getElementById('content'),
@@ -9,16 +18,89 @@
     noticeArea: document.getElementById('notice-area'),
     liveStatus: document.getElementById('live-status'),
     liveAlert: document.getElementById('live-alert'),
+    tabChannels: document.getElementById('tab-channels'),
     tabDownload: document.getElementById('tab-download'),
     tabLibrary: document.getElementById('tab-library'),
     tabSearch: document.getElementById('tab-search'),
     libraryCount: document.getElementById('library-count'),
+    themeToggle: document.getElementById('theme-toggle'),
+    languageToggle: document.getElementById('language-toggle'),
+    brandTitle: document.getElementById('brand-title'),
+    brandTagline: document.getElementById('brand-tagline'),
+    mainTabs: document.getElementById('main-tabs'),
+    tabChannelsLabel: document.getElementById('tab-channels-label'),
+    tabDownloadLabel: document.getElementById('tab-download-label'),
+    tabLibraryLabel: document.getElementById('tab-library-label'),
+    tabSearchLabel: document.getElementById('tab-search-label'),
+    initialLoading: document.getElementById('initial-loading'),
   }
 
+  function readTabPreferences() {
+    const preferences = { tab: 'download', libraryType: 'video', searchType: 'all' }
+    try {
+      const raw = localStorage.getItem(TAB_STORAGE_KEY)
+      if (raw === null) return preferences
+      const saved = JSON.parse(raw)
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return preferences
+      if (TAB_ORDER.includes(saved.tab)) preferences.tab = saved.tab
+      if (LIBRARY_TYPES.includes(saved.libraryType)) preferences.libraryType = saved.libraryType
+      if (SEARCH_TYPES.some(([value]) => value === saved.searchType)) preferences.searchType = saved.searchType
+    } catch {
+      // Defaults also cover malformed JSON and unavailable storage.
+    }
+    return preferences
+  }
+
+  function readLegacyChannels() {
+    let raw
+    try {
+      raw = localStorage.getItem(LEGACY_CHANNELS_STORAGE_KEY)
+    } catch {
+      return { present: true, storageError: true, records: [], invalid: 0 }
+    }
+    if (raw === null) return { present: false, storageError: false, records: [], invalid: 0 }
+    try {
+      const saved = JSON.parse(raw)
+      if (!Array.isArray(saved)) return { present: true, storageError: false, records: [], invalid: 1 }
+      const records = []
+      let invalid = 0
+      for (const record of saved) {
+        const normalized = Channels.normalizeFavorites([record])
+        if (normalized.length === 1) records.push(normalized[0])
+        else invalid += 1
+      }
+      return {
+        present: true,
+        storageError: false,
+        records: Channels.normalizeFavorites(records),
+        invalid,
+      }
+    } catch {
+      return { present: true, storageError: false, records: [], invalid: 1 }
+    }
+  }
+
+  const tabPreferences = readTabPreferences()
   const state = {
-    tab: 'download',
+    tab: tabPreferences.tab,
+    favoriteChannels: [],
+    channelsStatus: 'loading',
+    channelsError: null,
+    channelCloudConfigured: false,
+    channelSaving: false,
+    channelRemovingKey: null,
+    channelSyncing: false,
+    channelSyncResult: null,
+    channelSyncError: null,
+    channelStatusMessage: null,
+    channelStatusKind: 'info',
+    channelMigrationProgress: null,
+    channelName: '',
+    channelUrl: '',
+    channelFormError: null,
+    channelFormErrorField: null,
     videos: [],
-    libraryType: 'video',
+    libraryType: tabPreferences.libraryType,
     videosStatus: 'loading',
     videosError: null,
     jobs: [],
@@ -56,7 +138,7 @@
     search: {
       query: '',
       submitted: '',
-      type: 'all',
+      type: tabPreferences.searchType,
       status: 'idle',
       error: null,
       results: null,
@@ -75,57 +157,17 @@
   let searchTimer = null
   let composing = false
   let deferredRender = false
+  let themePreference = null
+  let renderedNoticeLanguage = null
 
-  const TAB_ORDER = ['download', 'library', 'search']
-  const SEARCH_TYPES = [['all', '全部'], ['video', '视频'], ['audio', '音频']]
+  try {
+    const savedTheme = localStorage.getItem('ytb-viewer-theme')
+    if (savedTheme === 'light' || savedTheme === 'dark') themePreference = savedTheme
+  } catch {
+    // The selected theme still works for this page when storage is unavailable.
+  }
+
   const SEARCH_DEBOUNCE_MS = 300
-
-  const ERROR_MESSAGES = {
-    network: '无法连接到服务，请检查网络或确认服务正在运行。',
-    unauthorized: '需要登录认证，请刷新页面并输入正确的用户名和密码。',
-    invalid_url: '请输入 YouTube 视频链接或 B 站 BV、av 视频页链接。',
-    invalid_query: '请输入 1 到 100 个字符的搜索关键词，最多 8 个。',
-    ffmpeg_required: '此操作需要 ffmpeg，请确认服务端已安装并可用。',
-    upload_config: '请配置接收端的 HTTPS 地址 CLOUD_URL 和上传令牌 UPLOAD_TOKEN。',
-    upload_denied: '接收端拒绝上传，请检查两端的 UPLOAD_TOKEN。',
-    upload_size: '文件超过接收端或反向代理的大小限制。',
-    upload_failed: '上传失败，请检查接收端地址、网络和可用空间。',
-    conversion_active: '该视频的音频正在生成，请等待当前转换完成。',
-    conversion_failed: '转为音频失败，请确认视频包含可解码的音轨。',
-    conversion_timeout: '转为音频超时，请稍后重试。',
-    file_exists: '目标音频文件已存在，但库存记录不完整，请检查数据目录。',
-    asr_config: '请检查 ASR_BASE_URL 和 ASR_MODEL 配置。',
-    chat_config: '请检查 CHAT_BASE_URL、CHAT_MODEL 和提示词配置。',
-    audio_extract_failed: '无法从该文件提取音轨，请确认文件包含可解码的音频。',
-    asr_failed: '字幕识别失败，请检查 ASR 服务、模型名称和 API 密钥。',
-    asr_empty: 'ASR 服务没有返回可识别的字幕。',
-    chat_failed: '内容总结失败，请检查对话模型服务、模型名称和 API 密钥。',
-    chat_empty: '对话模型没有返回内容总结。',
-    summary_timeout: '识别或总结超时，请稍后重试。',
-    summary_active: '该媒体正在识别或总结，请等待当前任务完成。',
-    summary_corrupt: '已保存的识别结果已损坏，请检查 data/summaries 中对应的 JSON 文件。',
-    invalid_json: '请求内容无法解析。',
-    body_too_large: '请求内容过大。',
-    nothing_selected: '请先选择要操作的项目。',
-    not_found: '找不到请求的内容。',
-    library_corrupt: '库存文件已损坏，请检查服务端的 data/library.json。',
-    ytdlp_not_found: '服务端找不到 yt-dlp，请确认容器镜像或 YTDLP_PATH 配置。',
-    metadata_failed: '无法读取视频信息。请检查服务器能否访问该视频，以及视频是否需要登录。',
-    download_failed: '下载失败。若服务端网络受限，可在 YTDLP_ARGS 中配置 --proxy。',
-    no_compatible_format: '这个视频没有可在无 ffmpeg 时保存的音视频合一格式。请安装 ffmpeg 后重试。',
-    spawn_failed: '无法启动 yt-dlp 进程。',
-    job_active: '任务仍在进行中。',
-    internal_error: '服务器内部错误。',
-    method_not_allowed: '不支持的请求方法。',
-    unknown: '发生了未知错误。',
-  }
-
-  const PHASE_LABELS = {
-    queued: '排队中',
-    metadata: '读取视频信息',
-    downloading: '正在下载',
-    finalize: '正在保存',
-  }
 
   const ICONS = {
     play: '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M8 5.5v13l11-6.5z"/></svg>',
@@ -148,11 +190,42 @@
     })[character])
   }
 
+  function message(i18nKey, params = {}) {
+    return { i18nKey, params }
+  }
+
+  function errorMessage(error) {
+    return message('error', { error })
+  }
+
+  function saveTabPreferences() {
+    try {
+      localStorage.setItem(TAB_STORAGE_KEY, JSON.stringify({
+        tab: state.tab,
+        libraryType: state.libraryType,
+        searchType: state.search.type,
+      }))
+    } catch {
+      // Tab switching still works when persistent storage is blocked.
+    }
+  }
+
+  let channelLoading = false
+
+  function messageText(value) {
+    if (!value || typeof value !== 'object' || typeof value.i18nKey !== 'string') {
+      return String(value ?? '')
+    }
+    if (value.i18nKey === 'error') return errorText(value.params.error)
+    const params = Object.fromEntries(Object.entries(value.params).map(([key, param]) => [key, messageText(param)]))
+    return t(value.i18nKey, params)
+  }
+
   function formatDateTime(value) {
     const date = new Date(value)
     if (Number.isNaN(date.getTime())) return String(value)
     try {
-      return new Intl.DateTimeFormat('zh-CN', {
+      return new Intl.DateTimeFormat(I18n.getLanguage() === 'en' ? 'en-US' : 'zh-CN', {
         year: 'numeric',
         month: 'short',
         day: 'numeric',
@@ -192,7 +265,8 @@
 
   function errorText(error) {
     const code = error && typeof error === 'object' && typeof error.code === 'string' ? error.code : null
-    const base = (code && ERROR_MESSAGES[code]) || ERROR_MESSAGES.unknown
+    const errorKey = code && I18n.has(`error.${code}`) ? code : 'unknown'
+    const base = t(`error.${errorKey}`)
     const detail = error && typeof error === 'object' && typeof error.detail === 'string'
       ? error.detail.trim()
       : ''
@@ -216,7 +290,74 @@
   }
 
   function phaseLabel(phase) {
-    return PHASE_LABELS[phase] || PHASE_LABELS.queued
+    return t(I18n.has(`phase.${phase}`) ? `phase.${phase}` : 'phase.queued')
+  }
+
+  function updateLanguageToggle() {
+    els.languageToggle.textContent = t('language.toggleText')
+    els.languageToggle.setAttribute('aria-label', t('language.toggleLabel'))
+    els.languageToggle.title = t('language.toggleLabel')
+  }
+
+  function applyStaticTranslations() {
+    I18n.applyDocumentMetadata()
+    els.brandTitle.textContent = t('brand.name')
+    els.brandTagline.textContent = t('brand.tagline')
+    els.mainTabs.setAttribute('aria-label', t('nav.mainLabel'))
+    els.tabChannelsLabel.textContent = t('nav.channels')
+    els.tabDownloadLabel.textContent = t('nav.download')
+    els.tabLibraryLabel.textContent = t('nav.library')
+    els.tabSearchLabel.textContent = t('nav.search')
+    if (els.initialLoading) els.initialLoading.textContent = t('common.loading')
+    updateLanguageToggle()
+    updateThemeToggle()
+  }
+
+  function automaticTheme() {
+    const hour = new Date().getHours()
+    return hour >= 7 && hour < 19 ? 'light' : 'dark'
+  }
+
+  function updateThemeToggle() {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+    const label = t(next === 'dark' ? 'theme.switchDark' : 'theme.switchLight')
+    els.themeToggle.setAttribute('aria-label', label)
+    els.themeToggle.title = label
+  }
+
+  function toggleLanguage() {
+    I18n.setLanguage(I18n.getLanguage() === 'zh' ? 'en' : 'zh')
+    applyStaticTranslations()
+    if (playerMounted()) {
+      renderChrome()
+      updatePlayerTranslations()
+      return
+    }
+    render()
+  }
+
+  function applyTheme(theme) {
+    document.documentElement.dataset.theme = theme
+    const themeColor = document.querySelector('meta[name="theme-color"]')
+    if (themeColor) themeColor.content = theme === 'dark' ? '#0d1117' : '#f4f6f9'
+    updateThemeToggle()
+  }
+
+  function toggleTheme() {
+    const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark'
+    themePreference = next
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next)
+    } catch {
+      // Keep the manual choice in memory if persistent storage is blocked.
+    }
+    applyTheme(next)
+  }
+
+  function syncAutomaticTheme() {
+    if (themePreference !== null) return
+    const next = automaticTheme()
+    if (document.documentElement.dataset.theme !== next) applyTheme(next)
   }
 
   function videoStreamUrl(id) {
@@ -310,8 +451,8 @@
     }
   }
 
-  function applyNotice(kind, text) {
-    state.notice = { kind, text }
+  function applyNotice(kind, content) {
+    state.notice = { kind, message: content }
     if (noticeTimer !== null) {
       clearTimeout(noticeTimer)
       noticeTimer = null
@@ -334,15 +475,17 @@
   }
 
   function updateLiveRegions() {
-    const status = state.notice && state.notice.kind !== 'error' ? state.notice.text : ''
-    const alert = state.notice && state.notice.kind === 'error' ? state.notice.text : ''
+    const status = state.notice && state.notice.kind !== 'error' ? messageText(state.notice.message) : ''
+    const alert = state.notice && state.notice.kind === 'error' ? messageText(state.notice.message) : ''
     if (els.liveStatus.textContent !== status) els.liveStatus.textContent = status
     if (els.liveAlert.textContent !== alert) els.liveAlert.textContent = alert
   }
 
   function updateNoticeArea() {
-    if (state.notice === renderedNotice) return
+    const language = I18n.getLanguage()
+    if (state.notice === renderedNotice && language === renderedNoticeLanguage) return
     renderedNotice = state.notice
+    renderedNoticeLanguage = language
     if (!state.notice) {
       els.noticeArea.hidden = true
       els.noticeArea.innerHTML = ''
@@ -352,8 +495,8 @@
     els.noticeArea.hidden = false
     els.noticeArea.innerHTML = `
       <div class="notice notice-${escapeHtml(notice.kind)}">
-        <span>${escapeHtml(notice.text)}</span>
-        <button type="button" class="notice-close" data-action="dismiss-notice" data-focus="notice-close" aria-label="关闭通知">
+        <span>${escapeHtml(messageText(notice.message))}</span>
+        <button type="button" class="notice-close" data-action="dismiss-notice" data-focus="notice-close" aria-label="${escapeHtml(t('notice.close'))}">
           ${ICONS.close}
         </button>
       </div>
@@ -361,7 +504,9 @@
   }
 
   function updateHeader() {
-    const tabs = { download: els.tabDownload, library: els.tabLibrary, search: els.tabSearch }
+    updateThemeToggle()
+    updateLanguageToggle()
+    const tabs = { channels: els.tabChannels, download: els.tabDownload, library: els.tabLibrary, search: els.tabSearch }
     for (const [name, element] of Object.entries(tabs)) {
       const selected = state.tab === name
       element.setAttribute('aria-selected', selected ? 'true' : 'false')
@@ -393,9 +538,11 @@
     const focusInfo = focusOverride === undefined ? captureFocus() : focusOverride
     renderChrome()
     els.content.setAttribute('aria-labelledby', `tab-${state.tab}`)
-    els.content.innerHTML = state.tab === 'download'
-      ? renderDownloadTab()
-      : renderMediaTab()
+    els.content.innerHTML = state.tab === 'channels'
+      ? renderChannelsTab()
+      : state.tab === 'download'
+        ? renderDownloadTab()
+        : renderMediaTab()
     const selectAll = document.getElementById('select-all')
     if (selectAll instanceof HTMLInputElement) selectAll.indeterminate = someSelected()
     if (focusInfo) restoreFocus(focusInfo)
@@ -417,6 +564,355 @@
     render(focusOverride)
   }
 
+  function channelsBusy() {
+    return channelLoading || state.channelSaving || state.channelRemovingKey !== null || state.channelSyncing
+  }
+
+  async function refreshChannels() {
+    const data = await api('/channels')
+    state.favoriteChannels = Channels.normalizeFavorites(data.channels)
+    state.channelCloudConfigured = data.cloudConfigured === true
+  }
+
+  function setChannelStatus(kind, key, params) {
+    state.channelStatusKind = kind
+    state.channelStatusMessage = message(key, params)
+  }
+
+  async function migrateLegacyChannels(legacy) {
+    state.channelsStatus = 'migrating'
+    state.channelMigrationProgress = { done: 0, total: legacy.records.length }
+    renderBackground()
+    let failed = 0
+    let cloudFailed = 0
+    for (const record of legacy.records) {
+      try {
+        const result = await api('/channels', postJson(record))
+        if (result.cloud?.status === 'failed') cloudFailed += 1
+      } catch {
+        failed += 1
+      }
+      state.channelMigrationProgress.done += 1
+      renderBackground()
+    }
+    await refreshChannels()
+    state.channelMigrationProgress = null
+    if (failed > 0 || legacy.invalid > 0) {
+      setChannelStatus(
+        'error',
+        legacy.invalid > 0 ? 'channels.migrationInvalid' : 'channels.migrationFailed',
+        { invalid: legacy.invalid, failed },
+      )
+      return
+    }
+    try {
+      localStorage.removeItem(LEGACY_CHANNELS_STORAGE_KEY)
+    } catch {
+      setChannelStatus('error', 'channels.migrationCleanupFailed')
+      return
+    }
+    if (legacy.records.length === 0) {
+      state.channelStatusMessage = null
+    } else if (cloudFailed > 0) {
+      setChannelStatus('error', 'channels.migrationCloudFailed', { count: cloudFailed })
+    } else {
+      setChannelStatus('success', 'channels.migrationComplete', { count: legacy.records.length })
+    }
+  }
+
+  async function loadChannels() {
+    if (channelLoading) return
+    channelLoading = true
+    state.channelsStatus = 'loading'
+    state.channelsError = null
+    state.channelStatusMessage = null
+    state.channelSyncError = null
+    renderBackground()
+    try {
+      await refreshChannels()
+      const legacy = readLegacyChannels()
+      if (legacy.storageError) {
+        setChannelStatus('error', 'channels.migrationReadFailed')
+      } else if (legacy.present) {
+        await migrateLegacyChannels(legacy)
+      }
+      state.channelsStatus = 'ready'
+    } catch (error) {
+      state.channelsError = error
+      state.channelsStatus = 'error'
+    } finally {
+      channelLoading = false
+      state.channelMigrationProgress = null
+      renderBackground()
+    }
+  }
+
+  function applyChannelAddNotice(name, cloud) {
+    if (cloud?.status === 'failed') {
+      applyNotice('error', message('channels.addCloudFailed', { name }))
+    } else if (cloud?.status === 'synced' || cloud?.status === 'existing') {
+      applyNotice('success', message('channels.addedSynced', { name }))
+    } else {
+      applyNotice('info', message('channels.addedLocal', { name }))
+    }
+  }
+
+  function applyChannelRemoveNotice(name, cloud) {
+    if (cloud?.status === 'failed') {
+      applyNotice('error', message('channels.removeCloudFailed', { name }))
+    } else if (cloud?.status === 'synced') {
+      applyNotice('success', message('channels.removedSynced', { name }))
+    } else {
+      applyNotice('info', message('channels.removedLocal', { name }))
+    }
+  }
+
+  function renderChannelsTab() {
+    if (state.channelsStatus === 'loading' && state.favoriteChannels.length === 0) {
+      return `
+        <div class="state" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>${escapeHtml(t('channels.loading'))}</p>
+        </div>
+      `
+    }
+    if (state.channelsStatus === 'error' && state.favoriteChannels.length === 0) {
+      return `
+        <div class="state" role="alert">
+          <h2>${escapeHtml(t('channels.loadFailed'))}</h2>
+          <p>${escapeHtml(errorText(state.channelsError))}</p>
+          <button type="button" class="btn btn-secondary" data-action="retry-channels" data-focus="retry-channels">${escapeHtml(t('common.retry'))}</button>
+        </div>
+      `
+    }
+    const busy = channelsBusy()
+    const describedBy = state.channelFormError ? 'channel-form-error channel-hint' : 'channel-hint'
+    const migrationText = state.channelMigrationProgress
+      ? t('channels.migrating', state.channelMigrationProgress)
+      : messageText(state.channelStatusMessage)
+    const statusHtml = migrationText
+      ? `<div class="notice notice-${escapeHtml(state.channelStatusKind)}" role="${state.channelStatusKind === 'error' ? 'alert' : 'status'}"><span>${escapeHtml(migrationText)}</span></div>`
+      : ''
+    const loadError = state.channelsError
+      ? `<div class="notice notice-error" role="alert"><span>${escapeHtml(errorText(state.channelsError))}</span><button type="button" class="btn btn-secondary btn-small" data-action="retry-channels">${escapeHtml(t('common.retry'))}</button></div>`
+      : ''
+    let cloudStatus = ''
+    let cloudStatusError = false
+    if (state.channelSyncing) {
+      cloudStatus = t('channels.syncing')
+    } else if (state.channelSyncError) {
+      cloudStatus = errorText(state.channelSyncError)
+      cloudStatusError = true
+    } else if (state.channelSyncResult) {
+      cloudStatus = t('channels.syncResult', state.channelSyncResult)
+      cloudStatusError = state.channelSyncResult.failed > 0
+    } else {
+      cloudStatus = t(state.channelCloudConfigured ? 'channels.cloudConfigured' : 'channels.cloudNotConfigured')
+    }
+    const form = `
+      <div class="card">
+        <h2 class="section-title">${escapeHtml(t('channels.formTitle'))}</h2>
+        <p class="muted channel-intro">${escapeHtml(t('channels.intro'))}</p>
+        ${statusHtml}
+        ${loadError}
+        <form class="form" id="channel-form" novalidate>
+          <div class="channel-fields">
+            <div class="channel-field">
+              <label class="field-label" for="channel-name">${escapeHtml(t('channels.nameLabel'))}</label>
+              <input
+                id="channel-name"
+                class="url-input"
+                data-focus="channel-name"
+                type="text"
+                autocomplete="off"
+                value="${escapeHtml(state.channelName)}"
+                placeholder="${escapeHtml(t('channels.namePlaceholder'))}"
+                aria-invalid="${state.channelFormErrorField === 'channel-name' ? 'true' : 'false'}"
+                aria-describedby="${describedBy}"
+                ${busy ? 'disabled' : ''}
+              >
+            </div>
+            <div class="channel-field">
+              <label class="field-label" for="channel-url">${escapeHtml(t('channels.urlLabel'))}</label>
+              <input
+                id="channel-url"
+                class="url-input"
+                data-focus="channel-url"
+                type="url"
+                inputmode="url"
+                autocomplete="off"
+                spellcheck="false"
+                value="${escapeHtml(state.channelUrl)}"
+                placeholder="${escapeHtml(t('channels.urlPlaceholder'))}"
+                aria-invalid="${state.channelFormErrorField === 'channel-url' ? 'true' : 'false'}"
+                aria-describedby="${describedBy}"
+                ${busy ? 'disabled' : ''}
+              >
+            </div>
+          </div>
+          <button type="submit" class="btn btn-primary channel-submit" data-focus="channel-submit"${busy ? ' disabled' : ''}>${escapeHtml(t(state.channelSaving ? 'channels.adding' : 'channels.add'))}</button>
+          ${state.channelFormError
+            ? `<p id="channel-form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.channelFormError))}</p>`
+            : ''}
+          <p id="channel-hint" class="hint">${escapeHtml(t('channels.hint'))}</p>
+        </form>
+        <div class="channel-cloud">
+          <button
+            type="button"
+            class="btn btn-secondary btn-small"
+            data-action="sync-channels"
+            data-focus="sync-channels"
+            ${busy || !state.channelCloudConfigured || state.favoriteChannels.length === 0 ? 'disabled' : ''}
+          >${escapeHtml(t(state.channelSyncing ? 'channels.syncing' : 'channels.sync'))}</button>
+          <p class="${cloudStatusError ? 'inline-error' : 'muted'} channel-cloud-status" role="${cloudStatusError ? 'alert' : 'status'}">${escapeHtml(cloudStatus)}</p>
+        </div>
+      </div>
+    `
+    if (state.favoriteChannels.length === 0) {
+      if (state.channelsStatus === 'migrating') return form
+      return `${form}
+        <div class="state channels-empty">
+          <h2>${escapeHtml(t('channels.emptyTitle'))}</h2>
+          <p>${escapeHtml(t('channels.emptyBody'))}</p>
+        </div>
+      `
+    }
+    return `${form}
+      <section class="channel-list" aria-labelledby="channel-list-title">
+        <div class="channel-list-head">
+          <h2 class="section-title" id="channel-list-title">${escapeHtml(t('channels.listTitle'))}</h2>
+          <p class="muted">${escapeHtml(t('channels.count', { count: state.favoriteChannels.length }))}</p>
+        </div>
+        <ul class="channel-items">
+          ${state.favoriteChannels.map(channel => {
+            const initial = Array.from(channel.name.trim())[0] || '?'
+            const platform = t(channel.platform === 'youtube' ? 'channels.platformYoutube' : 'channels.platformBilibili')
+            const openLabel = t('channels.open', { name: channel.name })
+            const removing = state.channelRemovingKey === channel.key
+            return `
+              <li class="channel-item">
+                <span class="channel-initial" aria-hidden="true">${escapeHtml(initial)}</span>
+                <div class="channel-info">
+                  <div class="channel-name-row">
+                    <h3>${escapeHtml(channel.name)}</h3>
+                    <span class="channel-platform channel-platform-${escapeHtml(channel.platform)}">${escapeHtml(platform)}</span>
+                  </div>
+                  <a
+                    class="channel-link"
+                    href="${escapeHtml(channel.url)}"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="${escapeHtml(openLabel)}"
+                    title="${escapeHtml(openLabel)}"
+                  >${escapeHtml(channel.url)}</a>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-small channel-remove"
+                  data-action="remove-channel"
+                  data-channel-key="${escapeHtml(channel.key)}"
+                  aria-label="${escapeHtml(t('channels.removeWithName', { name: channel.name }))}"
+                  ${busy ? 'disabled' : ''}
+                >${escapeHtml(t(removing ? 'channels.removing' : 'channels.remove'))}</button>
+              </li>
+            `
+          }).join('')}
+        </ul>
+      </section>
+    `
+  }
+
+  function failChannel(key, field) {
+    state.channelFormError = message(key)
+    state.channelFormErrorField = field
+    render({ key: field, selection: 'end' })
+  }
+
+  async function addChannel() {
+    if (channelsBusy()) return
+    const name = state.channelName.trim()
+    const originalUrl = state.channelUrl.trim()
+    if (name.length === 0) {
+      failChannel('channels.nameRequired', 'channel-name')
+      return
+    }
+    const parsed = Channels.parseChannelUrl(originalUrl)
+    if (!parsed.ok) {
+      failChannel(`channels.${parsed.code}`, 'channel-url')
+      return
+    }
+    if (state.favoriteChannels.some(channel => channel.key === parsed.key)) {
+      failChannel('channels.duplicate', 'channel-url')
+      return
+    }
+    state.channelSaving = true
+    state.channelFormError = null
+    state.channelFormErrorField = null
+    render()
+    try {
+      const result = await api('/channels', postJson({ ...parsed, name, createdAt: Date.now() }))
+      state.favoriteChannels = Channels.normalizeFavorites([...state.favoriteChannels, result.channel])
+      if (result.existing) {
+        state.channelFormError = message('channels.duplicate')
+        state.channelFormErrorField = 'channel-url'
+        return
+      }
+      state.channelName = ''
+      state.channelUrl = ''
+      applyChannelAddNotice(name, result.cloud)
+    } catch (error) {
+      state.channelFormError = errorMessage(error)
+      state.channelFormErrorField = 'channel-url'
+    } finally {
+      state.channelSaving = false
+      render({ key: 'channel-name' })
+    }
+  }
+
+  async function removeChannel(key) {
+    if (channelsBusy()) return
+    const channel = state.favoriteChannels.find(candidate => candidate.key === key)
+    if (!channel) return
+    state.channelRemovingKey = key
+    render()
+    try {
+      const result = await api(`/channels/${encodeURIComponent(key)}`, { method: 'DELETE' })
+      state.favoriteChannels = state.favoriteChannels.filter(candidate => candidate.key !== key)
+      applyChannelRemoveNotice(channel.name, result.cloud)
+    } catch (error) {
+      applyNotice('error', errorMessage(error))
+    } finally {
+      state.channelRemovingKey = null
+      render({ key: 'channel-name' })
+    }
+  }
+
+  async function syncChannels() {
+    if (channelsBusy() || !state.channelCloudConfigured || state.favoriteChannels.length === 0) return
+    state.channelSyncing = true
+    state.channelSyncResult = null
+    state.channelSyncError = null
+    render({ key: 'sync-channels' })
+    try {
+      const result = await api('/channels/sync', { method: 'POST' })
+      state.channelSyncResult = result
+      if (!result.configured) {
+        state.channelCloudConfigured = false
+        applyNotice('info', message('channels.syncNotConfigured'))
+      } else if (result.failed > 0) {
+        applyNotice('error', message(result.uploaded + result.skipped > 0 ? 'channels.syncPartial' : 'channels.syncFailed', result))
+      } else {
+        applyNotice('success', message('channels.syncComplete', result))
+      }
+    } catch (error) {
+      state.channelSyncError = error
+      applyNotice('error', errorMessage(error))
+    } finally {
+      state.channelSyncing = false
+      render({ key: 'sync-channels' })
+    }
+  }
+
   function renderDownloadTab() {
     const errorId = state.formError ? 'form-error' : ''
     const describedBy = errorId ? `${errorId} download-hint` : 'download-hint'
@@ -425,9 +921,9 @@
     const failedJobs = orderedJobs.filter(job => job.status === 'error')
     const formHtml = `
       <div class="card">
-        <h2 class="section-title">新建下载</h2>
+        <h2 class="section-title">${escapeHtml(t('download.title'))}</h2>
         <form class="form" id="download-form" novalidate>
-          <label class="field-label" for="video-url">目前支持 YouTube、哔哩哔哩</label>
+          <label class="field-label" for="video-url">${escapeHtml(t('download.supported'))}</label>
           <div class="form-row">
             <input
               id="video-url"
@@ -437,34 +933,34 @@
               inputmode="url"
               autocomplete="off"
               spellcheck="false"
-              placeholder="粘贴 YouTube 或 B 站视频链接"
+              placeholder="${escapeHtml(t('download.urlPlaceholder'))}"
               value="${escapeHtml(state.url)}"
               aria-invalid="${state.formError ? 'true' : 'false'}"
               aria-describedby="${describedBy}"
             >
             <div class="download-actions">
-              <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>${state.submitting === 'video' ? '提交中…' : '下载视频'}</button>
-              <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="audio-button" title="下载 MP3 音频"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio' ? '提交中…' : '下载音频'}</button>
+              <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>${state.submitting === 'video' ? escapeHtml(t('download.submitting')) : escapeHtml(t('download.submitVideo'))}</button>
+              <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="audio-button" title="${escapeHtml(t('download.audioTitle'))}"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio' ? escapeHtml(t('download.submitting')) : escapeHtml(t('download.submitAudio'))}</button>
             </div>
           </div>
           ${state.formError
-            ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(state.formError)}</p>`
+            ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.formError))}</p>`
             : ''}
-          <p id="download-hint" class="hint">视频保留原声，音频单独保存为 MP3。</p>
+          <p id="download-hint" class="hint">${escapeHtml(t('download.hint'))}</p>
         </form>
       </div>
     `
     const activeHtml = activeJobs.length > 0
       ? `
-        <section class="jobs" aria-label="下载任务">
-          <h2 class="section-title">下载任务</h2>
+        <section class="jobs" aria-label="${escapeHtml(t('download.jobsLabel'))}">
+          <h2 class="section-title">${escapeHtml(t('download.jobsLabel'))}</h2>
           ${activeJobs.map(renderJob).join('')}
         </section>
       `
       : ''
     const failedHtml = failedJobs.length > 0
       ? `
-        <section class="failures" aria-label="失败的下载">
+        <section class="failures" aria-label="${escapeHtml(t('download.failuresLabel'))}">
           ${failedJobs.map(renderFailedJob).join('')}
         </section>
       `
@@ -491,7 +987,7 @@
         <progress
           class="progress"
           max="100"${progressValue}
-          aria-label="下载进度：${escapeHtml(title)}"
+          aria-label="${escapeHtml(t('download.progress', { title }))}"
         ></progress>
       </div>
     `
@@ -503,7 +999,7 @@
     return `
       <div class="error-card">
         <div class="error-main">
-          <span class="error-head">${ICONS.error}<strong>下载失败</strong></span>
+          <span class="error-head">${ICONS.error}<strong>${escapeHtml(t('download.failed'))}</strong></span>
           <p class="error-title">${escapeHtml(title)}</p>
           <p class="inline-error" role="alert">${escapeHtml(errorText(job.error))}</p>
         </div>
@@ -514,14 +1010,14 @@
             data-action="retry-job"
             data-job-id="${escapeHtml(job.id)}"
             ${retrying ? 'disabled' : ''}
-          >${retrying ? '正在重试…' : '重试'}</button>
+          >${retrying ? escapeHtml(t('download.retrying')) : escapeHtml(t('common.retry'))}</button>
           <button
             type="button"
             class="btn btn-ghost btn-small"
             data-action="dismiss-job"
             data-job-id="${escapeHtml(job.id)}"
             ${retrying ? 'disabled' : ''}
-          >忽略</button>
+          >${escapeHtml(t('download.dismiss'))}</button>
         </div>
       </div>
     `
@@ -531,10 +1027,10 @@
     const videoCount = state.videos.filter(video => video.type !== 'audio').length
     const audioCount = state.videos.length - videoCount
     return `
-      <div class="tabs library-type-tabs" role="tablist" aria-label="库存类型">
+      <div class="tabs library-type-tabs" role="tablist" aria-label="${escapeHtml(t('library.typeLabel'))}">
         ${['video', 'audio'].map(type => {
           const selected = state.libraryType === type
-          const label = type === 'video' ? '视频' : '音频'
+          const label = t(type === 'video' ? 'common.video' : 'common.audio')
           const count = type === 'video' ? videoCount : audioCount
           return `
             <button
@@ -548,7 +1044,7 @@
               data-action="library-type"
               data-library-type="${type}"
               data-focus="library-type-${type}"
-            >${label}<span class="tab-count">${count}</span></button>
+            >${escapeHtml(label)}<span class="tab-count">${count}</span></button>
           `
         }).join('')}
       </div>
@@ -560,7 +1056,7 @@
       return `
         <div class="state" role="status">
           <span class="spinner" aria-hidden="true"></span>
-          <p>正在加载库存…</p>
+          <p>${escapeHtml(t('library.loading'))}</p>
         </div>
       `
     }
@@ -568,9 +1064,9 @@
       return `
         <div class="state" role="alert">
           <span class="state-icon">${ICONS.film}</span>
-          <h2>无法加载库存</h2>
+          <h2>${escapeHtml(t('library.loadFailed'))}</h2>
           <p>${escapeHtml(errorText(state.videosError))}</p>
-          <button type="button" class="btn btn-secondary" data-action="retry-load">重试</button>
+          <button type="button" class="btn btn-secondary" data-action="retry-load">${escapeHtml(t('common.retry'))}</button>
         </div>
       `
     }
@@ -578,9 +1074,9 @@
       return `
         <div class="state">
           <span class="state-icon">${ICONS.film}</span>
-          <h2>库存还是空的</h2>
-          <p>暂无已下载的视频或音频。</p>
-          <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">去下载</button>
+          <h2>${escapeHtml(t('library.emptyTitle'))}</h2>
+          <p>${escapeHtml(t('library.emptyBody'))}</p>
+          <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">${escapeHtml(t('library.goDownload'))}</button>
         </div>
       `
     }
@@ -589,21 +1085,21 @@
       ? `
         <div class="notice notice-error" role="alert">
           <span>${escapeHtml(errorText(state.videosError))}</span>
-          <button type="button" class="btn btn-secondary btn-small notice-action" data-action="refresh-library">重试</button>
+          <button type="button" class="btn btn-secondary btn-small notice-action" data-action="refresh-library">${escapeHtml(t('common.retry'))}</button>
         </div>
       `
       : ''
     const items = libraryVideos()
     if (items.length === 0) {
-      const label = state.libraryType === 'video' ? '视频' : '音频'
+      const label = t(state.libraryType === 'video' ? 'search.typeVideo' : 'search.typeAudio')
       return `
         ${errorBanner}
         ${renderLibraryTypeTabs()}
         <div class="state" id="library-panel" role="tabpanel" aria-labelledby="library-tab-${state.libraryType}">
           <span class="state-icon">${ICONS.film}</span>
-          <h2>暂无${label}</h2>
-          <p>当前页签没有已下载的${label}。</p>
-          <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">去下载</button>
+          <h2>${escapeHtml(t('library.noneTitle', { type: label }))}</h2>
+          <p>${escapeHtml(t('library.noneBody', { type: label }))}</p>
+          <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">${escapeHtml(t('library.goDownload'))}</button>
         </div>
       `
     }
@@ -621,13 +1117,13 @@
           aria-describedby="confirm-body"
         >
           <div class="confirm-text">
-            <strong id="confirm-title">删除 ${selectedCount} 项？</strong>
-            <p id="confirm-body">媒体文件和封面会从磁盘移除，此操作无法撤销。</p>
+            <strong id="confirm-title">${escapeHtml(t('library.confirmTitle', { count: selectedCount }))}</strong>
+            <p id="confirm-body">${escapeHtml(t('library.confirmBody'))}</p>
           </div>
           <div class="confirm-actions">
-            <button type="button" class="btn btn-secondary btn-small" data-action="cancel-delete"${state.deleting ? ' disabled' : ''}>取消</button>
+            <button type="button" class="btn btn-secondary btn-small" data-action="cancel-delete"${state.deleting ? ' disabled' : ''}>${escapeHtml(t('common.cancel'))}</button>
             <button type="button" class="btn btn-danger-filled btn-small" data-action="confirm-delete"${state.deleting ? ' disabled' : ''}>
-              ${state.deleting ? '正在删除…' : '删除'}
+              ${state.deleting ? escapeHtml(t('library.deleting')) : escapeHtml(t('common.delete'))}
             </button>
           </div>
         </div>
@@ -638,8 +1134,8 @@
       ${renderLibraryTypeTabs()}
       <div class="library-head">
         <div class="library-head-main">
-          <h2 class="section-title">已下载</h2>
-          <p class="muted">共 ${items.length} 项</p>
+          <h2 class="section-title">${escapeHtml(t('library.downloaded'))}</h2>
+          <p class="muted">${escapeHtml(t('library.itemCount', { count: items.length }))}</p>
         </div>
         <div class="toolbar">
           <label class="check-label">
@@ -651,13 +1147,13 @@
               ${allSelected() ? 'checked' : ''}
               ${state.deleting ? 'disabled' : ''}
             >
-            <span>全选</span>
+            <span>${escapeHtml(t('library.selectAll'))}</span>
           </label>
-          <span class="selected-count" aria-live="polite">已选 ${selectedCount} 个</span>
+          <span class="selected-count" aria-live="polite">${escapeHtml(t('library.selectedCount', { count: selectedCount }))}</span>
           <button type="button" class="btn btn-primary btn-small" data-action="upload-selected" data-focus="upload-selected"
             ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || converting ? 'disabled' : ''}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-7 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
-            ${state.uploadProgress || '上传'}
+            ${escapeHtml(messageText(state.uploadProgress) || t('library.upload'))}
           </button>
           ${state.libraryType === 'video' ? `
             <button
@@ -665,10 +1161,10 @@
               class="btn btn-secondary btn-small"
               data-action="convert-audio"
               data-focus="convert-audio"
-              title="将选中视频的音轨转换为 MP3"
+              title="${escapeHtml(t('library.convertTitle'))}"
               aria-busy="${converting ? 'true' : 'false'}"
               ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || converting ? 'disabled' : ''}
-            >${converting ? '转换中…' : '转为音频'}</button>
+            >${converting ? escapeHtml(t('library.converting')) : escapeHtml(t('library.convert'))}</button>
           ` : ''}
           ${state.libraryType === 'audio' ? `
             <button
@@ -676,10 +1172,10 @@
               class="btn btn-secondary btn-small"
               data-action="summarize-selected"
               data-focus="summarize-selected"
-              title="选择一个音频，识别字幕并生成内容总结"
+              title="${escapeHtml(t('library.recognitionTitle'))}"
               aria-busy="${summarizing ? 'true' : 'false'}"
               ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing ? 'disabled' : ''}
-            >${state.summary?.phase === 'loading' ? '加载中…' : state.summary?.phase === 'transcribing' ? '识别中…' : state.summary?.phase === 'summarizing' ? '总结中…' : '内容识别'}</button>
+            >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : escapeHtml(t('library.recognition'))}</button>
           ` : ''}
           <button
             type="button"
@@ -687,7 +1183,7 @@
             data-action="delete-selected"
             data-focus="delete-selected"
             ${selectedCount === 0 || state.deleting || state.uploadProgress || summarizing || converting ? 'disabled' : ''}
-          >${ICONS.trash}删除所选</button>
+          >${ICONS.trash}${escapeHtml(t('library.deleteSelected'))}</button>
         </div>
       </div>
       ${confirm}
@@ -723,9 +1219,9 @@
     const search = state.search
     return `
       <div class="card">
-        <h2 class="section-title">搜索库存</h2>
+        <h2 class="section-title">${escapeHtml(t('search.title'))}</h2>
         <form class="form" id="search-form" role="search" novalidate>
-          <label class="field-label" for="search-input">搜索视频和音频的标题、字幕与内容总结</label>
+          <label class="field-label" for="search-input">${escapeHtml(t('search.fieldLabel'))}</label>
           <div class="form-row">
             <input
               id="search-input"
@@ -736,16 +1232,16 @@
               spellcheck="false"
               enterkeyhint="search"
               maxlength="100"
-              placeholder="输入关键词，例如：GPU 微调"
+              placeholder="${escapeHtml(t('search.placeholder'))}"
               value="${escapeHtml(search.query)}"
               aria-describedby="search-hint"
             >
-            <button type="submit" class="btn btn-primary search-submit" data-focus="search-button">搜索</button>
+            <button type="submit" class="btn btn-primary search-submit" data-focus="search-button">${escapeHtml(t('search.submit'))}</button>
           </div>
-          <p id="search-hint" class="hint">多个关键词用空格分隔，需全部命中；字幕和内容总结来自已完成的「内容识别」。</p>
+          <p id="search-hint" class="hint">${escapeHtml(t('search.hint'))}</p>
         </form>
-        <div class="tabs search-type-tabs" role="tablist" aria-label="搜索范围">
-          ${SEARCH_TYPES.map(([value, label]) => `
+        <div class="tabs search-type-tabs" role="tablist" aria-label="${escapeHtml(t('search.scopeLabel'))}">
+          ${SEARCH_TYPES.map(([value, labelKey]) => `
             <button
               type="button"
               class="tab"
@@ -757,7 +1253,7 @@
               data-action="search-type"
               data-search-type="${value}"
               data-focus="search-type-${value}"
-            >${label}</button>
+            >${escapeHtml(t(labelKey))}</button>
           `).join('')}
         </div>
       </div>
@@ -767,9 +1263,9 @@
 
   function searchStatusText() {
     const search = state.search
-    if (search.status === 'loading') return '正在搜索…'
-    if (search.results.length === 0) return `没有找到与「${search.submitted}」相关的内容`
-    return `找到 ${search.total} 项${search.truncated ? `，显示前 ${search.results.length} 项` : ''}`
+    if (search.status === 'loading') return t('search.searching')
+    if (search.results.length === 0) return t('search.statusNoResults', { query: search.submitted })
+    return `${t('search.statusResults', { total: search.total })}${search.truncated ? t('search.statusTruncated', { count: search.results.length }) : ''}`
   }
 
   function renderSearchResults() {
@@ -779,9 +1275,9 @@
       return `
         <div class="state" role="alert">
           <span class="state-icon">${ICONS.search}</span>
-          <h2>搜索失败</h2>
+          <h2>${escapeHtml(t('search.failed'))}</h2>
           <p>${escapeHtml(errorText(search.error))}</p>
-          <button type="button" class="btn btn-secondary" data-action="retry-search" data-focus="retry-search">重试</button>
+          <button type="button" class="btn btn-secondary" data-action="retry-search" data-focus="retry-search">${escapeHtml(t('common.retry'))}</button>
         </div>
       `
     }
@@ -789,7 +1285,7 @@
       return `
         <div class="state" role="status">
           <span class="spinner" aria-hidden="true"></span>
-          <p>正在搜索…</p>
+          <p>${escapeHtml(t('search.searching'))}</p>
         </div>
       `
     }
@@ -797,8 +1293,8 @@
       return `
         <div class="state">
           <span class="state-icon">${ICONS.search}</span>
-          <h2>搜索标题、字幕和内容总结</h2>
-          <p>输入关键词开始搜索，例如标题中的词、字幕里听到的话，或总结里的要点。</p>
+          <h2>${escapeHtml(t('search.emptyTitle'))}</h2>
+          <p>${escapeHtml(t('search.emptyBody'))}</p>
         </div>
       `
     }
@@ -806,8 +1302,8 @@
       return `
         <div class="state">
           <span class="state-icon">${ICONS.search}</span>
-          <h2>没有找到「${escapeHtml(search.submitted)}」</h2>
-          <p>试试更短的关键词，或切换搜索范围。只有完成「内容识别」的音频才有字幕和内容总结可搜索。</p>
+          <h2>${escapeHtml(t('search.noResultsTitle', { query: search.submitted }))}</h2>
+          <p>${escapeHtml(t('search.noResultsBody'))}</p>
         </div>
       `
     }
@@ -829,7 +1325,7 @@
     const title = titleMatch ? highlightText(titleMatch.text, titleMatch.ranges) : escapeHtml(titleText)
     const created = formatDateTime(result.createdAt)
     const metaParts = [
-      `<span class="video-created">${ICONS.calendar}<time datetime="${escapeHtml(result.createdAt)}" title="${escapeHtml(created)}">创建于 ${escapeHtml(created)}</time></span>`,
+      `<span class="video-created">${ICONS.calendar}<time datetime="${escapeHtml(result.createdAt)}" title="${escapeHtml(created)}">${escapeHtml(t('media.createdAt', { date: created }))}</time></span>`,
     ]
     if (result.channel) metaParts.push(`<span>${escapeHtml(result.channel)}</span>`)
     if (result.duration !== null && result.duration !== undefined) {
@@ -842,7 +1338,7 @@
     return `
       <article class="search-result">
         <div class="search-cover">
-          ${renderCover(result, `播放 ${titleText}`)}
+          ${renderCover(result, t('media.play', { title: titleText }))}
         </div>
         <div class="search-body">
           <div class="search-head">
@@ -856,7 +1352,7 @@
                 title="${escapeHtml(titleText)}"
               >${title}</button>
             </h3>
-            <span class="search-badge">${result.type === 'audio' ? '音频' : '视频'}</span>
+            <span class="search-badge">${escapeHtml(t(result.type === 'audio' ? 'common.audio' : 'common.video'))}</span>
           </div>
           <p class="video-meta">${metaParts.join('')}</p>
           ${matches.length > 0 ? `
@@ -864,7 +1360,7 @@
               ${matches.map((match, index) => renderSearchMatch(result, match, index)).join('')}
             </ul>
           ` : ''}
-          ${remaining > 0 ? `<p class="search-more">还有 ${remaining} 处匹配未显示</p>` : ''}
+          ${remaining > 0 ? `<p class="search-more">${escapeHtml(t('search.moreMatches', { count: remaining }))}</p>` : ''}
         </div>
       </article>
     `
@@ -874,7 +1370,7 @@
     const id = result.id
     const subtitle = match.field === 'subtitle'
     const time = subtitle && Number.isFinite(match.start) ? subtitleTime(match.start) : ''
-    const action = subtitle ? (time ? `从 ${time} 处播放` : '播放') : '查看内容总结'
+    const action = subtitle ? (time ? t('search.playFrom', { time }) : t('common.play')) : t('search.viewSummary')
     return `
       <li>
         <button
@@ -887,7 +1383,7 @@
           data-focus="search-match-${escapeHtml(id)}-${index}"
           title="${escapeHtml(action)}"
         >
-          <span class="search-match-field">${subtitle ? '字幕' : '总结'}</span>
+          <span class="search-match-field">${escapeHtml(t(subtitle ? 'search.subtitle' : 'search.summary'))}</span>
           ${time ? `<span class="search-match-time">${time}</span>` : ''}
           <span class="search-match-text">${highlightText(match.text, match.ranges)}</span>
         </button>
@@ -897,7 +1393,7 @@
 
   function renderSubtitles(summary) {
     if (summary.subtitles.length === 0) {
-      return `<p class="summary-placeholder">${summary.phase === 'transcribing' ? '正在等待识别结果…' : '暂无字幕'}</p>`
+      return `<p class="summary-placeholder">${escapeHtml(t(summary.phase === 'transcribing' ? 'summary.waitingTranscript' : 'summary.noSubtitles'))}</p>`
     }
     return summary.subtitles.map(segment => `
       <p class="subtitle-line">${Number.isFinite(segment.start) ? `<span class="subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
@@ -906,10 +1402,10 @@
 
   function summaryOutput(summary) {
     if (summary.summary) return summary.summary
-    if (summary.phase === 'loading') return '正在读取已保存的内容总结…'
-    if (summary.phase === 'transcribing') return '字幕识别完成后开始总结。'
-    if (summary.phase === 'summarizing') return '正在等待总结结果…'
-    return '暂无内容总结。'
+    if (summary.phase === 'loading') return t('summary.loadingOutput')
+    if (summary.phase === 'transcribing') return t('summary.afterTranscribing')
+    if (summary.phase === 'summarizing') return t('summary.waitingOutput')
+    return t('summary.noSummary')
   }
 
   function renderSummaryPanel() {
@@ -917,20 +1413,20 @@
     if (!summary || state.libraryType !== 'audio') return ''
     const busy = summaryBusy()
     const status = summary.phase === 'transcribing'
-      ? '正在识别字幕，时长取决于音频长度和 ASR 服务。'
+      ? t('summary.statusTranscribing')
       : summary.phase === 'summarizing'
-        ? '字幕识别完成，正在生成内容总结…'
+        ? t('summary.statusSummarizing')
         : summary.phase === 'loading'
-          ? '正在读取已保存的字幕和总结…'
-          : summary.phase === 'done' ? '字幕识别与内容总结已保存。' : '处理未完成。'
+          ? t('summary.statusLoading')
+          : summary.phase === 'done' ? t('summary.statusDone') : t('summary.statusIncomplete')
     return `
       <section class="summary-panel" data-focus="summary-panel" tabindex="-1" aria-labelledby="summary-panel-title">
         <div class="summary-head">
           <div class="summary-heading">
-            <h2 class="section-title" id="summary-panel-title">内容识别</h2>
+            <h2 class="section-title" id="summary-panel-title">${escapeHtml(t('library.recognition'))}</h2>
             <p class="muted" title="${escapeHtml(summary.title)}">${escapeHtml(summary.title)}</p>
           </div>
-          <button type="button" class="btn btn-ghost btn-small" data-action="close-summary" data-focus="close-summary">关闭</button>
+          <button type="button" class="btn btn-ghost btn-small" data-action="close-summary" data-focus="close-summary">${escapeHtml(t('common.close'))}</button>
         </div>
         <p class="summary-status" role="status">
           ${busy ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}
@@ -939,11 +1435,11 @@
         ${summary.error ? `<p class="inline-error" role="alert">${escapeHtml(errorText(summary.error))}</p>` : ''}
         <div class="summary-results">
           <section class="summary-result" aria-labelledby="subtitle-title">
-            <h3 id="subtitle-title">字幕</h3>
+            <h3 id="subtitle-title">${escapeHtml(t('summary.subtitleTitle'))}</h3>
             <div class="subtitle-output" id="subtitle-output">${renderSubtitles(summary)}</div>
           </section>
           <section class="summary-result" aria-labelledby="summary-title">
-            <h3 id="summary-title">内容总结</h3>
+            <h3 id="summary-title">${escapeHtml(t('summary.summaryTitle'))}</h3>
             <pre class="summary-output${summary.summary ? '' : ' summary-placeholder'}" id="summary-output">${escapeHtml(summaryOutput(summary))}</pre>
           </section>
         </div>
@@ -981,13 +1477,13 @@
   }
 
   function renderPlayerSubtitleContent() {
-    if (state.playerSummaryStatus === 'loading') return '<p class="summary-placeholder">字幕加载中…</p>'
-    if (state.playerSummaryStatus === 'empty') return '<p class="summary-placeholder">暂无已保存字幕，可先在音频页签进行内容识别。</p>'
+    if (state.playerSummaryStatus === 'loading') return `<p class="summary-placeholder">${escapeHtml(t('player.subtitleLoading'))}</p>`
+    if (state.playerSummaryStatus === 'empty') return `<p class="summary-placeholder">${escapeHtml(t('player.noSavedSubtitles'))}</p>`
     if (state.playerSummaryStatus === 'error') {
       return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
     }
     if (state.playerSummaryStatus !== 'ready' || state.playerSubtitles.length === 0) {
-      return '<p class="summary-placeholder">暂无字幕。</p>'
+      return `<p class="summary-placeholder">${escapeHtml(t('player.noSubtitles'))}</p>`
     }
     return state.playerSubtitles.map((segment, index) => `
       <p class="player-subtitle-line${index === state.playerActiveSubtitle ? ' is-active' : ''}" data-subtitle-index="${index}"${index === state.playerActiveSubtitle ? ' aria-current="true"' : ''}>${Number.isFinite(segment.start) ? `<span class="player-subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
@@ -995,10 +1491,10 @@
   }
 
   function playerSummaryContent() {
-    if (state.playerSummaryStatus === 'loading') return '内容总结加载中…'
-    if (state.playerSummaryStatus === 'empty') return '暂无已保存内容总结，可先在音频页签进行内容识别。'
+    if (state.playerSummaryStatus === 'loading') return t('player.summaryLoading')
+    if (state.playerSummaryStatus === 'empty') return t('player.noSavedSummary')
     if (state.playerSummaryStatus === 'error') return errorText(state.playerSummaryError)
-    return state.playerSummaryText || '暂无内容总结。'
+    return state.playerSummaryText || t('player.noSummary')
   }
 
   function playerSubtitleIndex(seconds) {
@@ -1096,14 +1592,14 @@
       ? ` poster="${escapeHtml(videoThumbnailUrl(video.id))}"`
       : ''
     const metaParts = [
-      `<span>${ICONS.calendar}<time datetime="${escapeHtml(video.createdAt)}" title="${escapeHtml(created)}">创建于 ${escapeHtml(created)}</time></span>`,
+      `<span>${ICONS.calendar}<time id="player-created-at" datetime="${escapeHtml(video.createdAt)}" title="${escapeHtml(created)}">${escapeHtml(t('media.createdAt', { date: created }))}</time></span>`,
     ]
     if (video.channel) metaParts.push(`<span>${escapeHtml(video.channel)}</span>`)
     if (video.size !== null && video.size !== undefined) metaParts.push(`<span>${escapeHtml(formatBytes(video.size))}</span>`)
     return `
       <div class="player-view">
         <button type="button" class="back-btn" data-action="back" data-focus="player-back">
-          ${ICONS.back}${state.playingFrom === 'search' ? '返回搜索结果' : '返回库存'}
+          ${ICONS.back}<span id="player-back-label">${escapeHtml(t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.backLibrary'))}</span>
         </button>
         <div class="${audio ? 'audio-frame' : 'player-frame'}">
           <${tag}
@@ -1115,28 +1611,50 @@
             autoplay
             playsinline
             preload="metadata"
-            aria-label="播放器：${escapeHtml(mediaTitle(video))}"
+            aria-label="${escapeHtml(t('player.aria', { title: mediaTitle(video) }))}"
           ></${tag}>
         </div>
         ${state.videoError
-          ? '<p class="inline-error player-error" role="alert">无法播放该文件。文件可能已损坏，或编码不受当前浏览器支持。</p>'
+          ? `<p class="inline-error player-error" id="player-error" role="alert">${escapeHtml(t('player.error'))}</p>`
           : ''}
         <h2 class="player-title">${escapeHtml(mediaTitle(video))}</h2>
         <p class="player-meta">${metaParts.join('')}</p>
         ${audio ? `
           <div class="player-analysis">
             <section class="player-subtitles" aria-labelledby="player-subtitles-title">
-              <h3 id="player-subtitles-title">同步字幕</h3>
+              <h3 id="player-subtitles-title">${escapeHtml(t('player.synchronizedSubtitles'))}</h3>
               <div class="player-subtitle-output" id="player-subtitle-output">${renderPlayerSubtitleContent()}</div>
             </section>
             <section class="player-summary" aria-labelledby="player-summary-title">
-              <h3 id="player-summary-title">内容总结</h3>
+              <h3 id="player-summary-title">${escapeHtml(t('summary.summaryTitle'))}</h3>
               <pre class="player-summary-output${state.playerSummaryText ? '' : ' summary-placeholder'}" id="player-summary-output">${escapeHtml(playerSummaryContent())}</pre>
             </section>
           </div>
         ` : ''}
       </div>
     `
+  }
+
+  function updatePlayerTranslations() {
+    const video = state.videos.find(candidate => candidate.id === state.playingId)
+    if (!video) return
+    const backLabel = document.getElementById('player-back-label')
+    if (backLabel) backLabel.textContent = t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.backLibrary')
+    const player = document.getElementById('player-video')
+    if (player) player.setAttribute('aria-label', t('player.aria', { title: mediaTitle(video) }))
+    const error = document.getElementById('player-error')
+    if (error) error.textContent = t('player.error')
+    const created = document.getElementById('player-created-at')
+    if (created) {
+      const formatted = formatDateTime(video.createdAt)
+      created.textContent = t('media.createdAt', { date: formatted })
+      created.title = formatted
+    }
+    const subtitlesTitle = document.getElementById('player-subtitles-title')
+    if (subtitlesTitle) subtitlesTitle.textContent = t('player.synchronizedSubtitles')
+    const summaryTitle = document.getElementById('player-summary-title')
+    if (summaryTitle) summaryTitle.textContent = t('summary.summaryTitle')
+    updatePlayerSummaryPanel()
   }
 
   function renderVideoCard(video) {
@@ -1150,14 +1668,14 @@
     return `
       <article class="video-card${selected ? ' is-selected' : ''}">
         <div class="cover-wrap">
-          ${renderCover(video, `播放 ${mediaTitle(video)}`)}
+          ${renderCover(video, t('media.play', { title: mediaTitle(video) }))}
           <input
             type="checkbox"
             class="card-check"
             data-select="video"
             data-video-id="${escapeHtml(id)}"
             data-focus="select-${escapeHtml(id)}"
-            aria-label="选择 ${titleAttribute}"
+            aria-label="${escapeHtml(t('media.select', { title: mediaTitle(video) }))}"
             ${selected ? 'checked' : ''}
           >
         </div>
@@ -1175,7 +1693,7 @@
           <p class="video-meta">
             <span class="video-created">
               ${ICONS.calendar}
-              <time datetime="${escapeHtml(video.createdAt)}" title="${escapeHtml(created)}">创建于 ${escapeHtml(created)}</time>
+              <time datetime="${escapeHtml(video.createdAt)}" title="${escapeHtml(created)}">${escapeHtml(t('media.createdAt', { date: created }))}</time>
             </span>
             ${size}
           </p>
@@ -1269,7 +1787,7 @@
     if (state.submitting) return
     const raw = state.url.trim()
     if (raw.length === 0) {
-      state.formError = '请先粘贴视频链接。'
+      state.formError = message('download.urlRequired')
       render({ key: 'url-input', selection: 'end' })
       return
     }
@@ -1283,11 +1801,12 @@
         state.url = ''
         state.submitting = false
         state.tab = 'library'
+        saveTabPreferences()
         state.playingId = null
         state.videoError = false
         state.confirmDelete = false
         state.restoreScroll = 0
-        applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
+        applyNotice('info', message('notice.alreadyInLibrary', { title: mediaTitle(data.existing) }))
         render({ key: 'tab-library' })
         void loadVideos(false)
         return
@@ -1302,11 +1821,11 @@
         return
       }
       state.submitting = false
-      state.formError = ERROR_MESSAGES.unknown
+      state.formError = errorMessage({ code: 'unknown' })
       render({ key: 'url-input', selection: 'end' })
     } catch (error) {
       state.submitting = false
-      state.formError = errorText(error)
+      state.formError = errorMessage(error)
       render({ key: 'url-input', selection: 'end' })
     }
   }
@@ -1318,7 +1837,7 @@
       state.jobsSignature = ''
       render({ key: 'tab-download' })
     } catch (error) {
-      applyNotice('error', errorText(error))
+      applyNotice('error', errorMessage(error))
       render({ key: 'tab-download' })
     }
   }
@@ -1334,7 +1853,7 @@
       const data = await api('/download', postJson({ url: job.url, type: job.type }))
       state.retryingId = null
       if (data.existing) {
-        applyNotice('info', `已在库存中：${mediaTitle(data.existing)}`)
+        applyNotice('info', message('notice.alreadyInLibrary', { title: mediaTitle(data.existing) }))
         render({ key: 'tab-download' })
         return
       }
@@ -1345,11 +1864,11 @@
         render({ key: 'tab-download' })
         return
       }
-      applyNotice('error', ERROR_MESSAGES.unknown)
+      applyNotice('error', errorMessage({ code: 'unknown' }))
       render({ key: 'tab-download' })
     } catch (error) {
       state.retryingId = null
-      applyNotice('error', errorText(error))
+      applyNotice('error', errorMessage(error))
       render({ key: 'tab-download' })
     }
   }
@@ -1361,10 +1880,10 @@
     const ids = selectedLibraryIds()
     let uploaded = 0
     let skipped = 0
-    let failure = ''
+    let failure = null
     clearNotice()
     for (const [i, id] of ids.entries()) {
-      state.uploadProgress = `上传中 ${i + 1}/${ids.length}`
+      state.uploadProgress = message('library.uploading', { current: i + 1, total: ids.length })
       renderBackground()
       try {
         const result = await api('/upload', postJson({ id }))
@@ -1372,14 +1891,18 @@
         else uploaded++
         state.selected.delete(id)
       } catch (error) {
-        failure = errorText(error)
+        failure = error
         if (['upload_config', 'upload_denied'].includes(error.code)) break
       }
     }
     state.uploadProgress = ''
     const remaining = ids.length - uploaded - skipped
-    const summary = `已上传 ${uploaded} 项，跳过已有 ${skipped} 项。`
-    applyNotice(failure ? 'error' : 'success', remaining ? `${summary}还有 ${remaining} 项未上传。${failure}` : summary)
+    applyNotice(
+      failure ? 'error' : 'success',
+      remaining
+        ? message('notice.uploadRemaining', { uploaded, skipped, remaining, failure: errorMessage(failure) })
+        : message('notice.uploadSummary', { uploaded, skipped }),
+    )
     renderBackground()
   }
 
@@ -1400,12 +1923,12 @@
       state.videos = [...state.videos.filter(video => video.id !== data.audio.id), data.audio]
         .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
       state.selected.delete(id)
-      applyNotice('success', data.existing ? '该视频已有音频，可在音频页签查看。' : '转换完成，可在音频页签查看。')
+      applyNotice('success', message(data.existing ? 'notice.conversionExisting' : 'notice.conversionDone'))
       render({ key: `library-type-${state.libraryType}` })
       void loadVideos(false)
     } catch (error) {
       state.convertingId = null
-      applyNotice('error', errorText(error))
+      applyNotice('error', errorMessage(error))
       render({ key: `library-type-${state.libraryType}` })
     }
   }
@@ -1633,6 +2156,7 @@
   function switchSearchType(next) {
     if (!SEARCH_TYPES.some(([value]) => value === next) || next === state.search.type) return
     state.search.type = next
+    saveTabPreferences()
     void runSearch({ key: `search-type-${next}` })
   }
 
@@ -1707,12 +2231,12 @@
       state.selected = new Set()
       state.confirmDelete = false
       state.deleting = false
-      applyNotice('success', `已删除 ${typeof data.deleted === 'number' ? data.deleted : ids.length} 项。`)
+      applyNotice('success', message('notice.deleted', { count: typeof data.deleted === 'number' ? data.deleted : ids.length }))
       render({ key: 'tab-library' })
       void loadVideos(false)
     } catch (error) {
       state.deleting = false
-      applyNotice('error', errorText(error))
+      applyNotice('error', errorMessage(error))
       render({ key: 'delete-confirm' })
     }
   }
@@ -1751,6 +2275,7 @@
   function stopPlay() {
     const focus = state.lastPlayedFocus
     state.tab = state.playingFrom
+    saveTabPreferences()
     state.playingId = null
     state.pendingSeek = null
     resetPlayerSummary()
@@ -1760,8 +2285,9 @@
   }
 
   function switchLibraryType(next) {
-    if (next !== 'video' && next !== 'audio' || next === state.libraryType) return
+    if (!LIBRARY_TYPES.includes(next) || next === state.libraryType) return
     state.libraryType = next
+    saveTabPreferences()
     state.selected = new Set()
     state.confirmDelete = false
     state.playingId = null
@@ -1775,12 +2301,15 @@
   function switchTab(next) {
     if (!TAB_ORDER.includes(next)) return
     state.tab = next
+    saveTabPreferences()
     state.playingId = null
     state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
     state.confirmDelete = false
     state.formError = null
+    state.channelFormError = null
+    state.channelFormErrorField = null
     state.restoreScroll = 0
     render({ key: `tab-${next}` })
   }
@@ -1838,11 +2367,11 @@
       }
       if (completed) {
         needsRefresh = true
-        applyNotice('success', `下载完成：${mediaTitle(completed)}`)
+        applyNotice('success', message('notice.downloadComplete', { title: mediaTitle(completed) }))
         changed = true
       }
       if (failedJob) {
-        applyNotice('error', `下载失败：${mediaTitle(failedJob)}`)
+        applyNotice('error', message('notice.downloadFailed', { title: mediaTitle(failedJob) }))
         changed = true
       }
       if (needsRefresh) {
@@ -1865,6 +2394,26 @@
     const target = event.target instanceof Element ? event.target.closest('[data-action]') : null
     if (!target) return
     const action = target.dataset.action
+    if (action === 'toggle-language') {
+      toggleLanguage()
+      return
+    }
+    if (action === 'toggle-theme') {
+      toggleTheme()
+      return
+    }
+    if (action === 'retry-channels') {
+      void loadChannels()
+      return
+    }
+    if (action === 'sync-channels') {
+      void syncChannels()
+      return
+    }
+    if (action === 'remove-channel') {
+      void removeChannel(target.dataset.channelKey)
+      return
+    }
     if (action === 'tab') {
       switchTab(target.dataset.tab)
       return
@@ -1951,6 +2500,11 @@
   function handleSubmit(event) {
     const form = event.target
     if (!(form instanceof HTMLFormElement)) return
+    if (form.id === 'channel-form') {
+      event.preventDefault()
+      addChannel()
+      return
+    }
     if (form.id === 'search-form') {
       event.preventDefault()
       void runSearch()
@@ -1966,6 +2520,14 @@
     if (!(target instanceof HTMLInputElement)) return
     if (target.id === 'video-url') {
       state.url = target.value
+      return
+    }
+    if (target.id === 'channel-name') {
+      state.channelName = target.value
+      return
+    }
+    if (target.id === 'channel-url') {
+      state.channelUrl = target.value
       return
     }
     if (target.id === 'search-input') {
@@ -2078,7 +2640,11 @@
   els.content.addEventListener('seeked', handleSubtitleTiming, true)
   els.content.addEventListener('loadedmetadata', handleSubtitleTiming, true)
 
+  applyStaticTranslations()
+  window.setInterval(syncAutomaticTheme, 60_000)
+
   // Let the initial fetch paint the loading state and the tab controls.
   void loadVideos(true)
   void pollJobs()
+  void loadChannels()
 })()

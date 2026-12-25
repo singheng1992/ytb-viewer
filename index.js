@@ -50,6 +50,11 @@ const SEARCH_SNIPPET_CONTEXT = 30
 const SEARCH_TITLE_RANGE_LIMIT = 20
 const SEARCH_MATCH_LIMITS = { subtitle: 3, summary: 2 }
 const SEARCH_CACHE_MAX_CHARS = 8 * 1024 * 1024
+const CHANNEL_NAME_MAX_LENGTH = 200
+const CHANNEL_URL_MAX_LENGTH = 2048
+const CHANNELS_MAX = 500
+const CHANNEL_MAX_FUTURE_MS = 5 * 60 * 1000
+const CHANNEL_CLOUD_TIMEOUT_MS = 15000
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'youtu.be', 'www.youtu.be', 'youtube-nocookie.com'])
 const CSP = [
@@ -157,6 +162,62 @@ function parseVideo(input) {
   }
   const videoId = youtubeId(url)
   return { videoId, url: canonicalVideoUrl(videoId), platform: 'YouTube' }
+}
+
+function parseFavoriteChannelUrl(input) {
+  const originalUrl = typeof input === 'string' ? input.trim() : ''
+  if (originalUrl.length === 0) throw new AppError('channel_url_required')
+  if (originalUrl.length > CHANNEL_URL_MAX_LENGTH) throw new AppError('channel_invalid_url')
+  let url
+  try { url = new URL(originalUrl) } catch { throw new AppError('channel_invalid_url') }
+  if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) {
+    throw new AppError('channel_invalid_url')
+  }
+  const decode = segment => {
+    try {
+      const value = decodeURIComponent(segment)
+      return value.length > 0 && !/[\s/\\?#]/.test(value) ? value : ''
+    } catch {
+      return ''
+    }
+  }
+  const host = url.hostname.toLowerCase()
+  const segments = url.pathname.split('/').filter(Boolean)
+  if (['youtube.com', 'www.youtube.com', 'm.youtube.com'].includes(host)) {
+    if (segments.length === 1 && segments[0].startsWith('@')) {
+      const handle = decode(segments[0].slice(1))
+      if (handle) return { platform: 'youtube', url: originalUrl, key: `youtube:handle:${handle.toLowerCase()}` }
+    }
+    if (segments.length === 2 && ['channel', 'c', 'user'].includes(segments[0])) {
+      const name = decode(segments[1])
+      if (name) {
+        const kind = segments[0]
+        return { platform: 'youtube', url: originalUrl, key: `youtube:${kind}:${kind === 'channel' ? name : name.toLowerCase()}` }
+      }
+    }
+    throw new AppError('channel_unsupported')
+  }
+  if (host === 'space.bilibili.com' && segments.length === 1 && /^[1-9]\d{0,19}$/.test(segments[0])) {
+    return { platform: 'bilibili', url: originalUrl, key: `bilibili:${segments[0]}` }
+  }
+  throw new AppError('channel_unsupported')
+}
+
+function validateChannelRecord(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new AppError('channel_invalid')
+  if (typeof input.name !== 'string' || input.name.trim().length === 0) throw new AppError('channel_name_required')
+  if (input.name.length > CHANNEL_NAME_MAX_LENGTH) throw new AppError('channel_name_too_long')
+  const parsed = parseFavoriteChannelUrl(input.url)
+  if (input.platform !== parsed.platform || input.key !== parsed.key) throw new AppError('channel_invalid')
+  if (!Number.isSafeInteger(input.createdAt) || input.createdAt < 0
+    || input.createdAt > Date.now() + CHANNEL_MAX_FUTURE_MS) throw new AppError('channel_invalid')
+  return {
+    key: parsed.key,
+    name: input.name.trim(),
+    url: parsed.url,
+    platform: parsed.platform,
+    createdAt: input.createdAt,
+  }
 }
 
 function canonicalVideoUrl(id) {
@@ -446,6 +507,7 @@ export function createApp(overrides = {}) {
   const queue = []
   let activeCount = 0
   let jobSequence = 0
+  let channelWriteSequence = 0
   let disposed = false
   let dirsCache = null
   let ytDlpCache = null
@@ -514,6 +576,74 @@ export function createApp(overrides = {}) {
     const temporary = `${file}.${process.pid}.tmp`
     writeFileSync(temporary, JSON.stringify({ version: 1, videos }, null, 2), 'utf8')
     renameSync(temporary, file)
+  }
+
+  function channelsPath() {
+    return path.join(dirsOf().root, 'channels.json')
+  }
+
+  function readChannels() {
+    const file = channelsPath()
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return []
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new AppError('channels_corrupt', null, 500)
+    }
+    const list = Array.isArray(parsed) ? parsed : parsed && parsed.channels
+    if (!Array.isArray(list)) throw new AppError('channels_corrupt', null, 500)
+    const channels = []
+    for (const record of list) {
+      try { channels.push(validateChannelRecord(record)) } catch { /* Skip invalid records without trusting them. */ }
+    }
+    channels.sort((left, right) => right.createdAt - left.createdAt)
+    const seen = new Set()
+    return channels.filter(channel => {
+      if (seen.has(channel.key)) return false
+      seen.add(channel.key)
+      return true
+    })
+  }
+
+  function writeChannels(channels) {
+    const file = channelsPath()
+    channelWriteSequence += 1
+    const temporary = `${file}.${process.pid}.${channelWriteSequence}.tmp`
+    try {
+      writeFileSync(temporary, JSON.stringify({ version: 1, channels }, null, 2), 'utf8')
+      renameSync(temporary, file)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+  }
+
+  function addChannelLocal(input) {
+    const channel = validateChannelRecord(input)
+    const channels = readChannels()
+    const existing = channels.find(candidate => candidate.key === channel.key)
+    if (existing) return { channel: existing, existing: true }
+    if (channels.length >= CHANNELS_MAX) throw new AppError('channel_limit', null, 409)
+    const next = [...channels, channel].sort((left, right) => right.createdAt - left.createdAt)
+    writeChannels(next)
+    return { channel, existing: false }
+  }
+
+  function removeChannelLocal(key) {
+    if (typeof key !== 'string' || key.length === 0 || key.length > CHANNEL_URL_MAX_LENGTH) {
+      throw new AppError('not_found', null, 404)
+    }
+    const channels = readChannels()
+    const channel = channels.find(candidate => candidate.key === key)
+    if (!channel) throw new AppError('not_found', null, 404)
+    writeChannels(channels.filter(candidate => candidate.key !== key))
+    return channel
   }
 
   function summaryPath(id) {
@@ -1385,6 +1515,104 @@ export function createApp(overrides = {}) {
     sendJson(res, body.ok ? 200 : 503, body)
   }
 
+  function cloudChannelsConfigured() {
+    return Boolean(options.cloudUrl && options.uploadToken)
+  }
+
+  function channelCloudEndpoint() {
+    if (!cloudChannelsConfigured()) throw new AppError('upload_config')
+    let endpoint
+    try { endpoint = new URL('/api/channel-import', options.cloudUrl) } catch { throw new AppError('upload_config') }
+    if (endpoint.protocol !== 'https:' && !(endpoint.protocol === 'http:' && endpoint.hostname === '127.0.0.1')) {
+      throw new AppError('upload_config')
+    }
+    return endpoint
+  }
+
+  async function cloudChannelRequest(method, channel) {
+    let response
+    try {
+      response = await fetch(channelCloudEndpoint(), {
+        method,
+        redirect: 'error',
+        signal: AbortSignal.timeout(CHANNEL_CLOUD_TIMEOUT_MS),
+        headers: {
+          authorization: `Bearer ${options.uploadToken}`,
+          ...(method === 'POST' || method === 'DELETE' ? { 'content-type': 'application/json' } : {}),
+        },
+        body: JSON.stringify(method === 'DELETE' ? { key: channel.key } : channel),
+      })
+    } catch (error) {
+      if (error instanceof AppError) throw error
+      throw new AppError('upload_failed', null, 502)
+    }
+    if (method === 'DELETE' && response.status === 404) return { deleted: true, key: channel.key }
+    if (response.status === 401 || response.status === 403) throw new AppError('upload_denied')
+    if (response.status === 413) throw new AppError('upload_size')
+    if (!response.ok) throw new AppError('upload_failed')
+    let result
+    try { result = await response.json() } catch { throw new AppError('upload_failed') }
+    if (!result || result.key !== channel.key) throw new AppError('upload_failed')
+    return result
+  }
+
+  function cloudFailure(error) {
+    return {
+      configured: true,
+      status: 'failed',
+      error: error instanceof AppError ? error.code : 'upload_failed',
+    }
+  }
+
+  async function addChannelWithCloud(input) {
+    const local = addChannelLocal(input)
+    if (!cloudChannelsConfigured()) {
+      return { ...local, cloud: { configured: false, status: 'not_configured' } }
+    }
+    try {
+      const result = await cloudChannelRequest('POST', local.channel)
+      return {
+        ...local,
+        cloud: { configured: true, status: result.existing === true ? 'existing' : 'synced' },
+      }
+    } catch (error) {
+      return { ...local, cloud: cloudFailure(error) }
+    }
+  }
+
+  async function removeChannelWithCloud(key) {
+    const channel = removeChannelLocal(key)
+    if (!cloudChannelsConfigured()) {
+      return { deleted: true, channel, cloud: { configured: false, status: 'not_configured' } }
+    }
+    try {
+      await cloudChannelRequest('DELETE', channel)
+      return { deleted: true, channel, cloud: { configured: true, status: 'synced' } }
+    } catch (error) {
+      return { deleted: true, channel, cloud: cloudFailure(error) }
+    }
+  }
+
+  async function syncChannelsWithCloud() {
+    const channels = readChannels()
+    if (!cloudChannelsConfigured()) {
+      return { configured: false, uploaded: 0, skipped: 0, failed: 0, total: channels.length }
+    }
+    let uploaded = 0
+    let skipped = 0
+    let failed = 0
+    for (const channel of channels) {
+      try {
+        const result = await cloudChannelRequest('POST', channel)
+        if (result.existing === true) skipped += 1
+        else uploaded += 1
+      } catch {
+        failed += 1
+      }
+    }
+    return { configured: true, uploaded, skipped, failed, total: channels.length }
+  }
+
   async function uploadItem(id) {
     if (!options.cloudUrl || !options.uploadToken) throw new AppError('upload_config')
     const record = findVideo(id)
@@ -1493,6 +1721,30 @@ export function createApp(overrides = {}) {
       rmSync(tmp, { recursive: true, force: true })
     }
     sendJson(res, 201, { id, existing: false })
+  }
+
+  async function importChannel(req, res) {
+    if (!options.uploadToken || !safeEqual(req.headers.authorization ?? '', `Bearer ${options.uploadToken}`)) {
+      throw new AppError('unauthorized', null, 401)
+    }
+    if (req.method === 'POST') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const result = addChannelLocal(await readJsonBody(req))
+      sendJson(res, result.existing ? 200 : 201, {
+        key: result.channel.key,
+        existing: result.existing,
+        channel: result.channel,
+      })
+      return
+    }
+    if (req.method === 'DELETE') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const { key } = await readJsonBody(req)
+      const channel = removeChannelLocal(key)
+      sendJson(res, 200, { key: channel.key, deleted: true })
+      return
+    }
+    throw new AppError('method_not_allowed', null, 405)
   }
 
   async function convertVideoToAudio(req, res, id) {
@@ -1838,6 +2090,29 @@ export function createApp(overrides = {}) {
   async function handleApi(req, res, url) {
     const segments = url.pathname.slice(API_PREFIX.length).split('/').filter(Boolean)
 
+    if (req.method === 'GET' && url.pathname === '/api/channels') {
+      sendJson(res, 200, { channels: readChannels(), cloudConfigured: cloudChannelsConfigured() })
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/channels/sync') {
+      sendJson(res, 200, await syncChannelsWithCloud())
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/channels') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const result = await addChannelWithCloud(await readJsonBody(req))
+      sendJson(res, result.existing ? 200 : 201, result)
+      return
+    }
+
+    if (req.method === 'DELETE' && segments.length === 2 && segments[0] === 'channels') {
+      const key = decodeSegment(segments[1])
+      sendJson(res, 200, await removeChannelWithCloud(key))
+      return
+    }
+
     if (req.method === 'POST' && url.pathname === '/api/upload') {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
       const { id } = await readJsonBody(req)
@@ -1929,6 +2204,10 @@ export function createApp(overrides = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/import') {
         await importItem(req, res)
+        return
+      }
+      if ((req.method === 'POST' || req.method === 'DELETE') && url.pathname === '/api/channel-import') {
+        await importChannel(req, res)
         return
       }
       if (!isAuthorized(req, res)) return
