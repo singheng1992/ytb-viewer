@@ -356,6 +356,11 @@ export function extractYouTubeChannelId(html) {
   return null
 }
 
+/** Whether a value is a canonical `UC…` channel ID. */
+export function isYouTubeChannelId(value) {
+  return typeof value === 'string' && YOUTUBE_CHANNEL_ID.test(value)
+}
+
 /** Channel name and avatar from a YouTube channel page. */
 export function parseYouTubeChannelPage(html) {
   const source = String(html ?? '')
@@ -615,15 +620,33 @@ export async function fetchChannelProfile(channel, context = {}) {
     : fetchBilibiliChannelProfile(channel, context)
 }
 
+/**
+ * Newest uploads of a YouTube channel whose `UC…` ID is already known, read
+ * from its public Atom feed. Unlike a flat `yt-dlp` listing, the feed carries
+ * the upload date of every video.
+ */
+export async function fetchYouTubeFeedVideos(channelId, context = {}) {
+  if (!isYouTubeChannelId(channelId)) throw new Error('invalid YouTube channel ID')
+  const { fetch, proxy, timeoutMs, retryDelayMs } = feedContext(context)
+  const feed = await fetchWithRetry(fetch, `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`, {
+    proxy,
+    timeoutMs,
+    maxBytes: 2 * 1024 * 1024,
+    headers: requestHeaders(),
+  }, retryDelayMs)
+  if (feed.status !== 200) throw httpError(`YouTube feed returned HTTP ${String(feed.status)}`, feed.status)
+  return parseYouTubeFeed(feed.text)
+}
+
 /** Newest uploads of a YouTube channel from its public Atom feed. */
 export async function fetchYouTubeChannelVideos(channel, context = {}) {
   const { fetch, proxy, timeoutMs, retryDelayMs } = feedContext(context)
   let channelId = typeof channel?.key === 'string' && channel.key.startsWith('youtube:channel:')
     ? channel.key.slice('youtube:channel:'.length)
     : ''
-  if (!YOUTUBE_CHANNEL_ID.test(channelId)) {
+  if (!isYouTubeChannelId(channelId)) {
     channelId = context.channelIds?.get(channel.key) ?? ''
-    if (!channelId) {
+    if (!isYouTubeChannelId(channelId)) {
       const page = await fetchWithRetry(fetch, youtubeChannelPageUrl(channel), {
         proxy,
         timeoutMs,
@@ -636,14 +659,7 @@ export async function fetchYouTubeChannelVideos(channel, context = {}) {
       context.channelIds?.set(channel.key, channelId)
     }
   }
-  const feed = await fetchWithRetry(fetch, `https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`, {
-    proxy,
-    timeoutMs,
-    maxBytes: 2 * 1024 * 1024,
-    headers: requestHeaders(),
-  }, retryDelayMs)
-  if (feed.status !== 200) throw httpError(`YouTube feed returned HTTP ${String(feed.status)}`, feed.status)
-  return parseYouTubeFeed(feed.text)
+  return fetchYouTubeFeedVideos(channelId, context)
 }
 
 /** Newest uploads of a Bilibili space from its public archive list. */
@@ -658,7 +674,8 @@ export async function fetchBilibiliChannelVideos(channel, context = {}) {
     attempts: 5,
     headers: requestHeaders({ referer: `https://space.bilibili.com/${uid}/video`, accept: 'application/json' }),
   }
-  const response = await fetchWithRetry(fetch, endpoint, request, retryDelayMs)
+  // The 412 is drawn per request, so short pauses between attempts are enough.
+  const response = await fetchWithRetry(fetch, endpoint, request, Math.min(retryDelayMs, 800))
   if (response.status !== 200) throw httpError(`Bilibili API returned HTTP ${String(response.status)}`, response.status)
   let payload
   try {

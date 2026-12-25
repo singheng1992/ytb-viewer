@@ -212,6 +212,26 @@ async function click(call, selector) {
   await evaluate(call, `document.querySelector(${JSON.stringify(selector)}).click()`)
 }
 
+// Served in place of /api/jobs for the first screenshots, so the download page shows its
+// progress list, a failure, and the tab badge without downloading anything.
+const demoJobs = [
+  {
+    id: 'demo-job-1', videoId: 'demoVideo03', type: 'video', url: 'https://www.youtube.com/watch?v=demoVideo03',
+    status: 'running', phase: 'downloading', progress: 46, title: 'DeepSeek 本地部署进阶：GPU 推理配置',
+    error: null, createdAt: '2026-12-25T08:00:00.000Z', updatedAt: '2026-12-25T08:00:40.000Z',
+  },
+  {
+    id: 'demo-job-2', videoId: 'demoVideo04', type: 'audio', url: 'https://www.bilibili.com/video/BV1Demo00004',
+    status: 'queued', phase: 'queued', progress: 0, title: null,
+    error: null, createdAt: '2026-12-25T08:01:00.000Z', updatedAt: null,
+  },
+  {
+    id: 'demo-job-3', videoId: 'demoVideo05', type: 'video', url: 'https://www.youtube.com/watch?v=demoVideo05',
+    status: 'error', phase: 'error', progress: 0, title: 'Open Source · Bilibili Creator Series',
+    error: { code: 'download_failed', detail: null }, createdAt: '2026-12-25T07:50:00.000Z', updatedAt: '2026-12-25T07:50:12.000Z',
+  },
+]
+
 let app
 let socket
 let chromeProcess
@@ -232,6 +252,18 @@ try {
   socket = chrome.socket
   const call = chrome.call
   console.log('headless Chrome connected')
+  let activeDemoJobs = demoJobs
+  socket.addEventListener('message', event => {
+    const message = JSON.parse(event.data)
+    if (message.method !== 'Fetch.requestPaused') return
+    void call('Fetch.fulfillRequest', {
+      requestId: message.params.requestId,
+      responseCode: 200,
+      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+      body: Buffer.from(JSON.stringify({ jobs: activeDemoJobs })).toString('base64'),
+    })
+  })
+  await call('Fetch.enable', { patterns: [{ urlPattern: '*/api/jobs' }] })
   await call('Page.navigate', { url: app.url })
   await waitFor(call, 'document.readyState === "complete" && window.YtbI18n && document.getElementById("download-form")')
   await evaluate(call, `
@@ -242,11 +274,15 @@ try {
   await call('Page.reload', { ignoreCache: true })
   await waitFor(call, 'document.getElementById("download-form") && document.querySelectorAll(".channel-item").length === 0')
   await waitFor(call, 'document.querySelectorAll(".video-card").length === 0 && document.querySelector("#tab-download").getAttribute("aria-selected") === "true"')
+  await waitFor(call, 'document.querySelectorAll(".job").length === 2 && document.querySelector(".error-card") && !document.getElementById("download-count").hidden')
   await capture(call, '01-download.png')
 
   await click(call, '#tab-library')
   await waitFor(call, 'document.querySelectorAll(".video-card").length === 2')
   await capture(call, '02-library-videos.png')
+
+  activeDemoJobs = []
+  await waitFor(call, 'document.getElementById("download-count").hidden')
 
   await click(call, '[data-action="library-type"][data-library-type="audio"]')
   await waitFor(call, 'document.querySelectorAll(".video-card").length === 1')

@@ -6,8 +6,8 @@
  * - static web UI in `public/`
  * - `GET    /api/health`
  * - `GET    /api/channels` (local favorite channels)
- * - `POST   /api/channels` (URL-only additions fetch their name; complete records stay compatible)
- * - `DELETE /api/channels/:key` (delete locally, then attempt cloud delete)
+ * - `POST   /api/channels` (add locally only; URL-only additions fetch their name)
+ * - `DELETE /api/channels/:key` (delete locally only)
  * - `POST   /api/channels/sync` (additive cloud backfill)
  * - `POST   /api/channel-import` (Bearer-authenticated cloud channel receiver)
  * - `DELETE /api/channel-import` (Bearer-authenticated cloud channel deletion)
@@ -45,8 +45,8 @@ import { pipeline } from 'node:stream/promises'
 
 import {
   CHANNEL_FEED_LIMIT, fetchBilibiliChannelVideos, fetchBilibiliOwnerProfile, fetchBilibiliVideoDetails,
-  fetchChannelProfile, fetchChannelThumbnail, fetchYouTubeChannelVideos, isAllowedThumbnailUrl,
-  mergeBilibiliDetails, parseProxyUrl, parseYtDlpEntries,
+  fetchChannelProfile, fetchChannelThumbnail, fetchYouTubeChannelVideos, fetchYouTubeFeedVideos,
+  isAllowedThumbnailUrl, isYouTubeChannelId, mergeBilibiliDetails, parseProxyUrl, parseYtDlpEntries,
 } from './channel-feed.js'
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -1652,44 +1652,37 @@ export function createApp(overrides = {}) {
     return endpoint
   }
 
-  async function cloudChannelRequest(method, channel) {
+  // The only cloud call this server makes on its own is the additive backfill.
+  async function cloudChannelUpload(channel) {
     let response
     try {
       response = await fetch(channelCloudEndpoint(), {
-        method,
+        method: 'POST',
         redirect: 'error',
         signal: AbortSignal.timeout(CHANNEL_CLOUD_TIMEOUT_MS),
         headers: {
           authorization: `Bearer ${options.uploadToken}`,
-          ...(method === 'POST' || method === 'DELETE' ? { 'content-type': 'application/json' } : {}),
+          'content-type': 'application/json',
         },
-        body: JSON.stringify(method === 'DELETE' ? { key: channel.key } : channel),
+        body: JSON.stringify(channel),
       })
     } catch (error) {
       if (error instanceof AppError) throw error
       throw new AppError('upload_failed', null, 502)
     }
-    if (method === 'DELETE' && response.status === 404) return { deleted: true, key: channel.key }
     if (response.status === 401 || response.status === 403) throw new AppError('upload_denied')
     if (response.status === 413) throw new AppError('upload_size')
     if (!response.ok) throw new AppError('upload_failed')
     let result
     try { result = await response.json() } catch { throw new AppError('upload_failed') }
     if (!result || result.key !== channel.key) throw new AppError('upload_failed')
-    if (method === 'POST' && typeof result.existing !== 'boolean') throw new AppError('upload_failed')
-    if (method === 'DELETE' && result.deleted !== true) throw new AppError('upload_failed')
+    if (typeof result.existing !== 'boolean') throw new AppError('upload_failed')
     return result
   }
 
-  function cloudFailure(error) {
-    return {
-      configured: true,
-      status: 'failed',
-      error: error instanceof AppError ? error.code : 'upload_failed',
-    }
-  }
-
-  async function addChannelWithCloud(input) {
+  // Following and unfollowing a channel only touch the local store. The cloud
+  // is reached by the explicit backfill endpoint, never as a side effect.
+  async function addChannel(input) {
     let local
     const urlOnly = input && typeof input === 'object' && !Array.isArray(input)
       && !Object.hasOwn(input, 'name') && !Object.hasOwn(input, 'createdAt')
@@ -1707,31 +1700,14 @@ export function createApp(overrides = {}) {
     } else {
       local = addChannelLocal(input)
     }
-    if (!cloudChannelsConfigured()) {
-      return { ...local, cloud: { configured: false, status: 'not_configured' } }
-    }
-    try {
-      const result = await cloudChannelRequest('POST', local.channel)
-      return {
-        ...local,
-        cloud: { configured: true, status: result.existing === true ? 'existing' : 'synced' },
-      }
-    } catch (error) {
-      return { ...local, cloud: cloudFailure(error) }
-    }
+    const configured = cloudChannelsConfigured()
+    return { ...local, cloud: { configured, status: configured ? 'manual' : 'not_configured' } }
   }
 
-  async function removeChannelWithCloud(key) {
+  function removeChannel(key) {
     const channel = removeChannelLocal(key)
-    if (!cloudChannelsConfigured()) {
-      return { deleted: true, channel, cloud: { configured: false, status: 'not_configured' } }
-    }
-    try {
-      await cloudChannelRequest('DELETE', channel)
-      return { deleted: true, channel, cloud: { configured: true, status: 'synced' } }
-    } catch (error) {
-      return { deleted: true, channel, cloud: cloudFailure(error) }
-    }
+    const configured = cloudChannelsConfigured()
+    return { deleted: true, channel, cloud: { configured, status: configured ? 'manual' : 'not_configured' } }
   }
 
   async function syncChannelsWithCloud() {
@@ -1744,7 +1720,7 @@ export function createApp(overrides = {}) {
     let failed = 0
     for (const channel of channels) {
       try {
-        const result = await cloudChannelRequest('POST', channel)
+        const result = await cloudChannelUpload(channel)
         if (result.existing === true) skipped += 1
         else uploaded += 1
       } catch {
@@ -1780,6 +1756,8 @@ export function createApp(overrides = {}) {
     return channel.platform === 'youtube' ? `${base}/videos` : `${base}/video`
   }
 
+  // Lists a channel with yt-dlp. Besides the videos, the result carries the
+  // YouTube channel ID that the listing resolved, or null.
   async function fetchChannelVideosWithYtDlp(channel) {
     const ytDlp = resolveYtDlp()
     const args = [
@@ -1803,12 +1781,15 @@ export function createApp(overrides = {}) {
       errorCode: 'channel_feed_failed',
       timeoutMs: options.metadataTimeoutMs,
     })
-    const videos = parseYtDlpEntries(parseYtDlpJson(stdout, 'channel_feed_failed'), channel.platform)
-    if (channel.platform !== 'bilibili' || !videos.some(video => video.title === video.id)) return videos
+    const payload = parseYtDlpJson(stdout, 'channel_feed_failed')
+    const videos = parseYtDlpEntries(payload, channel.platform)
+    if (channel.platform !== 'bilibili' || !videos.some(video => video.title === video.id)) {
+      return { videos, channelId: channel.platform === 'youtube' ? payload.channel_id : null }
+    }
     // A flat Bilibili listing only carries BV IDs, so titles come from the
     // public video pages; a detail that fails to load keeps its bare ID.
     const details = await fetchBilibiliVideoDetails(videos.map(video => video.id), channelFeedContext())
-    return mergeBilibiliDetails(videos, details)
+    return { videos: mergeBilibiliDetails(videos, details), channelId: null }
   }
 
   async function fetchChannelVideos(channel) {
@@ -1831,7 +1812,19 @@ export function createApp(overrides = {}) {
       }
     }
     try {
-      return { videos: await fetchChannelVideosWithYtDlp(channel), source: 'yt-dlp' }
+      const { videos, channelId } = await fetchChannelVideosWithYtDlp(channel)
+      if (isYouTubeChannelId(channelId)) {
+        // A flat YouTube listing carries no upload dates, but the Atom feed
+        // does, and the ID that yt-dlp just resolved is all the feed needs;
+        // remembering it also lets later refreshes skip the channel page.
+        channelIdCache.set(channel.key, channelId)
+        try {
+          return { videos: await fetchYouTubeFeedVideos(channelId, channelFeedContext()), source: 'youtube-feed' }
+        } catch {
+          // The listing without dates is still the best that is available.
+        }
+      }
+      return { videos, source: 'yt-dlp' }
     } catch (error) {
       failures.push(`yt-dlp: ${cleanDetail(error instanceof Error ? error.message : String(error))}`)
     }
@@ -2434,7 +2427,7 @@ export function createApp(overrides = {}) {
 
     if (req.method === 'POST' && url.pathname === '/api/channels') {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
-      const result = await addChannelWithCloud(await readJsonBody(req))
+      const result = await addChannel(await readJsonBody(req))
       sendJson(res, result.existing ? 200 : 201, result)
       return
     }
@@ -2454,7 +2447,7 @@ export function createApp(overrides = {}) {
 
     if (req.method === 'DELETE' && segments.length === 2 && segments[0] === 'channels') {
       const key = decodeSegment(segments[1])
-      sendJson(res, 200, await removeChannelWithCloud(key))
+      sendJson(res, 200, removeChannel(key))
       return
     }
 

@@ -154,10 +154,12 @@ function bootApp(savedLanguage = null, {
   savedChannels = null,
   blockChannelStorage = false,
   channelServer = {},
+  jobs = null,
+  videos = null,
 } = {}) {
   const ids = [
     'content', 'main-scroll', 'notice-area', 'live-status', 'live-alert',
-    'tab-channels', 'tab-download', 'tab-library', 'tab-search', 'library-count', 'theme-toggle',
+    'tab-channels', 'tab-download', 'tab-library', 'tab-search', 'library-count', 'download-count', 'theme-toggle',
     'language-toggle', 'brand-title', 'brand-tagline', 'main-tabs',
     'tab-channels-label', 'tab-download-label', 'tab-library-label', 'tab-search-label', 'initial-loading',
     'channel-url', 'channel-submit', 'sync-channels',
@@ -178,7 +180,6 @@ function bootApp(savedLanguage = null, {
     postFailures: channelServer.postFailures || 0,
     syncFailures: channelServer.syncFailures || 0,
     failKeys: new Set(channelServer.failKeys || []),
-    cloudFailKeys: new Set(channelServer.cloudFailKeys || []),
     syncResults: [...(channelServer.syncResults || [])],
     metadataRequests: [],
     requests: [],
@@ -189,11 +190,11 @@ function bootApp(savedLanguage = null, {
     async json() { return body },
   })
   const apiError = (code, status = 500) => respond({ error: { code, detail: null } }, status)
-  const cloudResult = (key, existing) => {
-    if (!channelApi.cloudConfigured) return { configured: false, status: 'not_configured' }
-    if (channelApi.cloudFailKeys.has(key)) return { configured: true, status: 'failed', error: 'upload_failed' }
-    return { configured: true, status: existing ? 'existing' : 'synced' }
-  }
+  // Following and unfollowing a channel never reach the cloud; only backfill does.
+  const localCloud = () => ({
+    configured: channelApi.cloudConfigured,
+    status: channelApi.cloudConfigured ? 'manual' : 'not_configured',
+  })
   const description = { content: '' }
   const document = {
     documentElement: { lang: '', dataset: { theme: 'light' } },
@@ -263,7 +264,7 @@ function bootApp(savedLanguage = null, {
           const parsed = context.YtbChannels.parseChannelUrl(body.url)
           if (!parsed.ok) return apiError('channel_invalid_url', 400)
           const existing = channelApi.channels.find(candidate => candidate.key === parsed.key)
-          if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(existing.key, true) })
+          if (existing) return respond({ channel: existing, existing: true, cloud: localCloud() })
           channelApi.metadataRequests.push(parsed.url)
           if (channelServer.metadataError) return apiError(channelServer.metadataError, 400)
           const name = typeof channelServer.metadataName === 'function'
@@ -277,10 +278,10 @@ function bootApp(savedLanguage = null, {
           return apiError('network')
         }
         const existing = channelApi.channels.find(candidate => candidate.key === record.key)
-        if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(record.key, true) })
+        if (existing) return respond({ channel: existing, existing: true, cloud: localCloud() })
         channelApi.channels.push({ ...record })
         channelApi.channels.sort((left, right) => right.createdAt - left.createdAt)
-        return respond({ channel: record, existing: false, cloud: cloudResult(record.key, false) }, 201)
+        return respond({ channel: record, existing: false, cloud: localCloud() }, 201)
       }
       if (url.startsWith('/api/channels/') && method === 'DELETE') {
         const key = decodeURIComponent(url.slice('/api/channels/'.length))
@@ -288,7 +289,7 @@ function bootApp(savedLanguage = null, {
         const existing = channelApi.channels.find(record => record.key === key)
         if (!existing) return apiError('not_found', 404)
         channelApi.channels = channelApi.channels.filter(record => record.key !== key)
-        return respond({ deleted: true, channel: existing, cloud: cloudResult(key, false) })
+        return respond({ deleted: true, channel: existing, cloud: localCloud() })
       }
       if (url === '/api/channels/sync' && method === 'POST') {
         channelApi.requests.push({ method, url })
@@ -315,6 +316,8 @@ function bootApp(savedLanguage = null, {
           },
         })
       }
+      if (url === '/api/jobs' && jobs !== null) return respond({ jobs })
+      if (url === '/api/videos' && videos !== null) return respond({ videos })
       return new Promise(() => {})
     },
     Element: FakeElement,
@@ -584,25 +587,27 @@ test('server channels load asynchronously in newest-first order without using lo
   assert.deepEqual(restored.removals, [])
 })
 
-test('cloud add and remove failures preserve the successful local result and show warnings', async () => {
+test('favoriting and unfollowing stay local without any cloud request', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
   const key = 'youtube:handle:deepseek'
   const booted = bootApp(null, {
     savedTabs,
-    channelServer: { cloudConfigured: true, cloudFailKeys: [key], metadataName: '本地成功' },
+    channelServer: { cloudConfigured: true, metadataName: '本地成功' },
   })
   await settle()
   setChannelInput(booted, 'url', 'https://www.youtube.com/@DeepSeek')
   submitChannel(booted)
   await settle()
   assert.match(booted.elements.get('content').innerHTML, /本地成功/)
-  assert.match(booted.elements.get('notice-area').innerHTML, /已保存到本地数据库，但云端同步失败/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /收藏不会自动同步云端/)
   assert.equal(booted.channelApi.channels.length, 1)
 
   clickDataAction(booted, { action: 'remove-channel', channelKey: key })
   await settle()
   assert.equal(booted.channelApi.channels.length, 0)
-  assert.match(booted.elements.get('notice-area').innerHTML, /已从本地数据库取消收藏，但云端删除失败/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /已从本地数据库取消收藏/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /不会同步到云端/)
+  assert.deepEqual(booted.channelApi.requests.filter(request => request.url === '/api/channels/sync'), [])
 })
 
 test('cloud backfill shows busy, partial success, and retry feedback', async () => {
@@ -689,19 +694,20 @@ test('channel loading errors keep legacy data until loading and migration succee
   assert.deepEqual(booted.removals, ['ytb-viewer-favorite-channels'])
 })
 
-test('migration reports cloud failure after local success and invalid or blocked storage is safe', async () => {
+test('migration never reports a cloud failure and invalid or blocked storage is safe', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
   const savedChannels = JSON.stringify([
     { key: 'youtube:handle:deepseek', name: '本地迁移成功', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 100 },
   ])
-  const cloudFailure = bootApp(null, {
+  const withCloud = bootApp(null, {
     savedTabs,
     savedChannels,
-    channelServer: { cloudConfigured: true, cloudFailKeys: ['youtube:handle:deepseek'] },
+    channelServer: { cloudConfigured: true },
   })
   await settle()
-  assert.deepEqual(cloudFailure.removals, ['ytb-viewer-favorite-channels'])
-  assert.match(cloudFailure.elements.get('content').innerHTML, /云端同步失败/)
+  assert.deepEqual(withCloud.removals, ['ytb-viewer-favorite-channels'])
+  assert.match(withCloud.elements.get('content').innerHTML, /已将 1 个旧收藏迁移到本地数据库/)
+  assert.doesNotMatch(withCloud.elements.get('content').innerHTML, /云端同步失败/)
 
   const invalid = bootApp(null, { savedTabs, savedChannels: '{not json' })
   await settle()
@@ -728,4 +734,53 @@ test('channels is the first keyboard tab and participates in tab persistence', a
   booted.listeners.keydown({ target: booted.elements.get('tab-search'), key: 'Home', preventDefault() {} })
   assert.deepEqual(lastSavedTabs(booted), { tab: 'channels', libraryType: 'audio', searchType: 'video' })
   assert.equal(booted.elements.get('tab-channels').attributes['aria-selected'], 'true')
+})
+
+test('download tab badge counts only queued and running jobs', async () => {
+  const job = (id, status) => ({
+    id, status, title: `Media ${id}`, createdAt: `2026-01-0${id}T00:00:00.000Z`,
+    progress: status === 'done' ? 100 : 0,
+    phase: status === 'done' ? 'done' : 'queued',
+  })
+  const active = bootApp(null, { jobs: [job(1, 'running'), job(2, 'queued'), job(3, 'done'), job(4, 'error')] })
+  await settle()
+  const badge = active.elements.get('download-count')
+  assert.equal(badge.hidden, false)
+  assert.equal(badge.textContent, '2')
+  assert.equal(badge.title, '2 个下载任务进行中')
+  assert.match(active.elements.get('content').innerHTML, /下载任务/)
+
+  const idle = bootApp('en', { jobs: [job(3, 'done'), job(4, 'error')] })
+  await settle()
+  assert.equal(idle.elements.get('download-count').hidden, true)
+  assert.equal(idle.elements.get('download-count').textContent, '')
+})
+
+test('library cards badge only recognized audio, or the one being recognized', async () => {
+  const video = (id, type, hasSummary) => ({
+    id, type, hasSummary, title: `Item ${id}`, createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false,
+  })
+  const videos = [
+    video('v1', 'video', false),
+    video('a1', 'audio', true),
+    video('a2', 'audio', false),
+  ]
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, videos })
+  await settle()
+  const audioHtml = booted.elements.get('content').innerHTML
+  assert.match(audioHtml, /id="library-tab-audio"[^]*?aria-selected="true"/)
+  assert.equal(audioHtml.match(/class="cover-badge/g)?.length, 1, 'only the recognized audio gets a badge')
+  assert.match(audioHtml, /cover-badge cover-badge-recognized">[^]*?已识别/)
+  assert.doesNotMatch(audioHtml, /未识别/)
+
+  clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
+  const videoHtml = booted.elements.get('content').innerHTML
+  assert.match(videoHtml, /id="library-tab-video"[^]*?aria-selected="true"/)
+  assert.doesNotMatch(videoHtml, /cover-badge/)
+
+  clickDataAction(booted, { action: 'library-type', libraryType: 'audio' })
+  booted.listeners.click({ target: booted.elements.get('language-toggle') })
+  const englishHtml = booted.elements.get('content').innerHTML
+  assert.match(englishHtml, /cover-badge cover-badge-recognized">[^]*?Recognized/)
 })

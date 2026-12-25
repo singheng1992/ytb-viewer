@@ -238,6 +238,12 @@ button {
   background: var(--bg-subtle);
 }
 
+.tab-count-active,
+.tab[aria-selected="true"] .tab-count-active {
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
 .main-scroll {
   flex: 1;
   min-height: 0;
@@ -375,7 +381,7 @@ button {
 .download-actions {
   display: flex;
   gap: 10px;
-  flex: 1 0 220px;
+  flex: 1 0 300px;
   max-width: 100%;
 }
 
@@ -1406,6 +1412,35 @@ button {
   font-size: 12px;
   line-height: 18px;
   font-variant-numeric: tabular-nums;
+}
+
+.cover-badge {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: calc(100% - 76px);
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-overlay);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cover-badge svg {
+  flex: none;
+}
+
+.cover-badge-recognized {
+  background: var(--accent);
+  color: var(--on-accent);
 }
 
 .card-check {

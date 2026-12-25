@@ -358,7 +358,7 @@ async function fakeCloud(t) {
   return { channels, requests, failKeys, url: `http://127.0.0.1:${address.port}` }
 }
 
-test('cloud channel sync follows Bearer rules and supports success, failure, duplicates, deletion, and additive backfill', async t => {
+test('favoriting and unfollowing stay local while manual backfill follows Bearer rules', async t => {
   const cloud = await fakeCloud(t)
   const dataDir = path.join(workspace(t), 'data')
   const app = await launch({ dataDir })
@@ -378,31 +378,38 @@ test('cloud channel sync follows Bearer rules and supports success, failure, dup
     app.app.options.cloudUrl = cloud.url
     app.app.options.uploadToken = 'cloud-secret'
 
-    const auto = channel('自动同步', 'Auto', Date.now())
+    const auto = channel('手动补传', 'Auto', Date.now())
     const added = await request(app, 'POST', '/api/channels', auto)
-    assert.deepEqual(added.body.cloud, { configured: true, status: 'synced' })
-    assert.equal(cloud.channels.get(auto.key).name, auto.name)
+    assert.deepEqual(added.body.cloud, { configured: true, status: 'manual' })
+    assert.equal(cloud.channels.has(auto.key), false)
+    assert.deepEqual(cloud.requests, [], 'following a channel sends nothing to the cloud')
     const duplicate = await request(app, 'POST', '/api/channels', auto)
-    assert.equal(duplicate.body.cloud.status, 'existing')
+    assert.equal(duplicate.body.cloud.status, 'manual')
 
     app.app.options.uploadToken = 'wrong-token'
-    const failed = await request(app, 'POST', '/api/channels', channel('本地保留', 'LocalOnly', Date.now()))
-    assert.equal(failed.status, 201)
-    assert.equal(failed.body.cloud.status, 'failed')
-    assert.equal(failed.body.cloud.error, 'upload_denied')
+    const localOnly = await request(app, 'POST', '/api/channels', channel('本地保留', 'LocalOnly', Date.now()))
+    assert.equal(localOnly.status, 201)
+    assert.deepEqual(localOnly.body.cloud, { configured: true, status: 'manual' })
+    assert.deepEqual(cloud.requests, [])
+    const denied = await request(app, 'POST', '/api/channels/sync')
+    assert.deepEqual(denied.body, { configured: true, uploaded: 0, skipped: 0, failed: 6, total: 6 })
     app.app.options.uploadToken = 'cloud-secret'
 
     cloud.failKeys.add(records[2].key)
     const synced = await request(app, 'POST', '/api/channels/sync')
-    assert.deepEqual(synced.body, { configured: true, uploaded: 3, skipped: 2, failed: 1, total: 6 })
+    assert.deepEqual(synced.body, { configured: true, uploaded: 4, skipped: 1, failed: 1, total: 6 })
     assert.equal(cloud.channels.has(extra.key), true)
+    assert.equal(cloud.channels.has(auto.key), true)
     assert.equal(cloud.channels.has(records[1].key), true)
     assert.equal(cloud.channels.has(records[3].key), true)
+    assert.equal(cloud.channels.has(records[2].key), false)
 
+    const requestsBeforeRemoval = cloud.requests.length
     const removed = await request(app, 'DELETE', `/api/channels/${encodeURIComponent(records[1].key)}`)
     assert.equal(removed.body.deleted, true)
-    assert.deepEqual(removed.body.cloud, { configured: true, status: 'synced' })
-    assert.equal(cloud.channels.has(records[1].key), false)
+    assert.deepEqual(removed.body.cloud, { configured: true, status: 'manual' })
+    assert.equal(cloud.channels.has(records[1].key), true, 'unfollowing leaves the cloud copy alone')
+    assert.equal(cloud.requests.length, requestsBeforeRemoval, 'unfollowing sends nothing to the cloud')
     assert.equal(cloud.channels.has(extra.key), true)
 
     const wrongAuth = await fetch(`${cloud.url}/api/channel-import`, {
@@ -416,14 +423,13 @@ test('cloud channel sync follows Bearer rules and supports success, failure, dup
   }
 })
 
-test('cloud URL restrictions leave the local add intact on failure', async t => {
+test('an unreachable cloud URL does not affect favoriting', async t => {
   const dataDir = path.join(workspace(t), 'data')
   const app = await launch({ dataDir, cloudUrl: 'http://localhost:3000', uploadToken: 'secret' })
   try {
     const result = await request(app, 'POST', '/api/channels', channel('仍保存在本地', 'StillLocal', Date.now()))
     assert.equal(result.status, 201)
-    assert.equal(result.body.cloud.status, 'failed')
-    assert.equal(result.body.cloud.error, 'upload_config')
+    assert.deepEqual(result.body.cloud, { configured: true, status: 'manual' })
     const listed = await request(app, 'GET', '/api/channels')
     assert.equal(listed.body.channels.length, 1)
     assert.equal(listed.body.cloudConfigured, true)

@@ -7,7 +7,8 @@ import test from 'node:test'
 
 import {
   extractYouTubeChannelId, fetchBilibiliChannelVideos, fetchChannelProfile, fetchChannelThumbnail,
-  fetchResource, fetchYouTubeChannelVideos, isAllowedThumbnailUrl, mergeBilibiliDetails,
+  fetchResource, fetchYouTubeChannelVideos, fetchYouTubeFeedVideos, isAllowedThumbnailUrl,
+  isYouTubeChannelId, mergeBilibiliDetails,
   parseBilibiliArchives, parseBilibiliCard, parseBilibiliOwner, parseProxyUrl, parseYtDlpEntries,
   parseYouTubeChannelPage, parseYouTubeFeed,
 } from '../channel-feed.js'
@@ -379,6 +380,24 @@ test('fetchYouTubeChannelVideos retries a busy feed once', async () => {
   )
 })
 
+test('fetchYouTubeFeedVideos reads the feed of a known channel ID and refuses anything else', async () => {
+  const requested = []
+  const fetchText = async (url) => {
+    requested.push(url)
+    return { status: 200, text: youtubeFeed(1) }
+  }
+  const videos = await fetchYouTubeFeedVideos(CHANNEL_ID, { fetchText, retryDelayMs: 0 })
+  assert.equal(videos[0].id, 'video000000')
+  assert.deepEqual(requested, [`https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`])
+  for (const rejected of ['', 'UCshort', CHANNEL_ID.toLowerCase(), `UC${'x'.repeat(23)}`, null, undefined, 42]) {
+    await assert.rejects(fetchYouTubeFeedVideos(rejected, { fetchText }), /invalid YouTube channel ID/)
+  }
+  assert.equal(requested.length, 1, 'an invalid ID is refused before any request')
+  assert.equal(isYouTubeChannelId(CHANNEL_ID), true)
+  assert.equal(isYouTubeChannelId(`UC${'x'.repeat(21)}`), false)
+  assert.equal(isYouTubeChannelId(undefined), false)
+})
+
 test('fetchBilibiliChannelVideos retries a rate-limited request once', async () => {
   const requested = []
   let attempts = 0
@@ -418,7 +437,7 @@ test('fetchBilibiliChannelVideos retries a rate-limited request once', async () 
   )
 })
 
-function writeFakeYtDlp(directory, { entries = [], fail = false } = {}) {
+function writeFakeYtDlp(directory, { entries = [], fail = false, playlist = {} } = {}) {
   const file = path.join(directory, 'fake-yt-dlp')
   writeFileSync(file, `#!${process.execPath}
 const { appendFileSync } = require('node:fs')
@@ -432,7 +451,7 @@ if (${fail ? 'true' : 'false'}) {
   process.stderr.write('ERROR: simulated listing failure\\n')
   process.exit(1)
 }
-process.stdout.write(JSON.stringify({ _type: 'playlist', entries: ${JSON.stringify(entries)} }))
+process.stdout.write(JSON.stringify({ _type: 'playlist', ...${JSON.stringify(playlist)}, entries: ${JSON.stringify(entries)} }))
 `, 'utf8')
   chmodSync(file, 0o755)
   return file
@@ -552,6 +571,62 @@ test('a failed public API falls back to yt-dlp and enriches Bilibili IDs', async
     assert.equal(args[args.indexOf('--playlist-end') + 1], '10')
     assert.ok(args.includes('--flat-playlist'))
     assert.ok(args.includes('--dump-single-json'))
+  } finally {
+    await app.close()
+  }
+})
+
+test('a YouTube listing without upload dates is completed from the feed by the channel ID yt-dlp resolved', async () => {
+  const requested = []
+  const feedFetchText = async (url) => {
+    requested.push(url)
+    if (url.startsWith('https://www.youtube.com/feeds/videos.xml?channel_id=')) return { status: 200, text: youtubeFeed(2) }
+    // The channel page behind the handle cannot be read, so the feed by ID is
+    // the only way to learn when the videos were uploaded.
+    return { status: 404, text: '' }
+  }
+  const { app, log, add } = await launchChannelServer({
+    feedFetchText,
+    ytDlp: {
+      entries: [{ id: 'abcdefghijk', title: 'Flat entry', duration: 294, view_count: 83000 }],
+      playlist: { channel_id: CHANNEL_ID },
+    },
+  })
+  try {
+    assert.equal((await add(YOUTUBE_CHANNEL)).status, 201)
+    const response = await fetch(`${app.url}/api/channels/${encodeURIComponent(YOUTUBE_CHANNEL.key)}/videos`)
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.source, 'youtube-feed', 'the feed with dates wins over the dateless listing')
+    assert.deepEqual(body.videos.map(video => [video.id, video.publishedAt]), [
+      ['video000000', '2026-12-25T00:00:00.000Z'],
+      ['video000001', '2026-12-24T00:00:00.000Z'],
+    ])
+    assert.deepEqual(requested.filter(url => url.includes('/feeds/videos.xml')), [
+      `https://www.youtube.com/feeds/videos.xml?channel_id=${CHANNEL_ID}`,
+    ])
+    const args = JSON.parse(readFileSync(log, 'utf8').trim().split('\n').pop())
+    assert.equal(args[args.length - 1], 'https://www.youtube.com/@example/videos')
+  } finally {
+    await app.close()
+  }
+})
+
+test('a YouTube listing stays usable without dates when the feed cannot be read either', async () => {
+  const { app, add } = await launchChannelServer({
+    feedFetchText: async () => ({ status: 404, text: '' }),
+    ytDlp: {
+      entries: [{ id: 'abcdefghijk', title: 'Flat entry', duration: 294, view_count: 83000 }],
+      playlist: { channel_id: CHANNEL_ID },
+    },
+  })
+  try {
+    assert.equal((await add(YOUTUBE_CHANNEL)).status, 201)
+    const response = await fetch(`${app.url}/api/channels/${encodeURIComponent(YOUTUBE_CHANNEL.key)}/videos`)
+    assert.equal(response.status, 200)
+    const body = await response.json()
+    assert.equal(body.source, 'yt-dlp')
+    assert.deepEqual(body.videos.map(video => [video.id, video.title, video.publishedAt]), [['abcdefghijk', 'Flat entry', null]])
   } finally {
     await app.close()
   }

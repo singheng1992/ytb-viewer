@@ -23,6 +23,7 @@
     tabLibrary: document.getElementById('tab-library'),
     tabSearch: document.getElementById('tab-search'),
     libraryCount: document.getElementById('library-count'),
+    downloadCount: document.getElementById('download-count'),
     themeToggle: document.getElementById('theme-toggle'),
     languageToggle: document.getElementById('language-toggle'),
     brandTitle: document.getElementById('brand-title'),
@@ -184,6 +185,7 @@
     error: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5"/><circle cx="12" cy="16.4" r="0.8" fill="currentColor" stroke="none"/></svg>',
     search: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>',
     chevron: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6"/></svg>',
+    summary: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 6h14M5 12h14M5 18h8"/></svg>',
   }
 
   function escapeHtml(value) {
@@ -229,6 +231,8 @@
   }
 
   function formatDateTime(value) {
+    // `new Date(null)` is the Unix epoch, so a missing date must not reach it.
+    if (value === null || value === undefined || value === '') return ''
     const date = new Date(value)
     if (Number.isNaN(date.getTime())) return String(value)
     try {
@@ -520,6 +524,17 @@
       element.tabIndex = selected ? 0 : -1
     }
 
+    const downloading = activeJobCount()
+    if (downloading > 0) {
+      els.downloadCount.hidden = false
+      els.downloadCount.textContent = String(downloading)
+      els.downloadCount.title = t('download.activeCount', { count: downloading })
+    } else {
+      els.downloadCount.hidden = true
+      els.downloadCount.textContent = ''
+      els.downloadCount.title = ''
+    }
+
     const showCount = state.videosStatus === 'ready' || state.videos.length > 0
     if (showCount) {
       els.libraryCount.hidden = false
@@ -528,6 +543,10 @@
       els.libraryCount.hidden = true
       els.libraryCount.textContent = ''
     }
+  }
+
+  function activeJobCount() {
+    return state.jobs.filter(job => job.status === 'queued' || job.status === 'running').length
   }
 
   function renderChrome() {
@@ -607,11 +626,9 @@
     state.channelMigrationProgress = { done: 0, total: legacy.records.length }
     renderBackground()
     let failed = 0
-    let cloudFailed = 0
     for (const record of legacy.records) {
       try {
-        const result = await api('/channels', postJson(record))
-        if (result.cloud?.status === 'failed') cloudFailed += 1
+        await api('/channels', postJson(record))
       } catch {
         failed += 1
       }
@@ -636,8 +653,6 @@
     }
     if (legacy.records.length === 0) {
       state.channelStatusMessage = null
-    } else if (cloudFailed > 0) {
-      setChannelStatus('error', 'channels.migrationCloudFailed', { count: cloudFailed })
     } else {
       setChannelStatus('success', 'channels.migrationComplete', { count: legacy.records.length })
     }
@@ -672,23 +687,11 @@
   }
 
   function applyChannelAddNotice(name, cloud) {
-    if (cloud?.status === 'failed') {
-      applyNotice('error', message('channels.addCloudFailed', { name }))
-    } else if (cloud?.status === 'synced' || cloud?.status === 'existing') {
-      applyNotice('success', message('channels.addedSynced', { name }))
-    } else {
-      applyNotice('info', message('channels.addedLocal', { name }))
-    }
+    applyNotice('info', message(cloud?.status === 'manual' ? 'channels.addedManual' : 'channels.addedLocal', { name }))
   }
 
   function applyChannelRemoveNotice(name, cloud) {
-    if (cloud?.status === 'failed') {
-      applyNotice('error', message('channels.removeCloudFailed', { name }))
-    } else if (cloud?.status === 'synced') {
-      applyNotice('success', message('channels.removedSynced', { name }))
-    } else {
-      applyNotice('info', message('channels.removedLocal', { name }))
-    }
+    applyNotice('info', message(cloud?.status === 'manual' ? 'channels.removedManual' : 'channels.removedLocal', { name }))
   }
 
   function channelDomId(key) {
@@ -700,6 +703,8 @@
   }
 
   function formatDate(value) {
+    // `new Date(null)` is the Unix epoch, which would show as 1970年1月1日.
+    if (value === null || value === undefined || value === '') return ''
     const date = new Date(value)
     if (Number.isNaN(date.getTime())) return ''
     try {
@@ -1916,6 +1921,7 @@
       <article class="video-card${selected ? ' is-selected' : ''}">
         <div class="cover-wrap">
           ${renderCover(video, t('media.play', { title: mediaTitle(video) }))}
+          ${renderRecognitionBadge(video)}
           <input
             type="checkbox"
             class="card-check"
@@ -1947,6 +1953,17 @@
         </div>
       </article>
     `
+  }
+
+  // Only audio can run content recognition; the badge marks items that are done or in progress.
+  function renderRecognitionBadge(video) {
+    if (video.hasSummary === true) {
+      return `<span class="cover-badge cover-badge-recognized">${ICONS.summary}${escapeHtml(t('media.recognized'))}</span>`
+    }
+    if (state.summary?.id === video.id && summaryBusy()) {
+      return `<span class="cover-badge">${escapeHtml(t('media.recognizing'))}</span>`
+    }
+    return ''
   }
 
   function renderCover(video, label) {
@@ -2048,11 +2065,11 @@
         state.url = ''
         state.submitting = false
         state.tab = 'library'
-        saveTabPreferences()
         state.playingId = null
         state.videoError = false
         state.confirmDelete = false
         state.restoreScroll = 0
+        saveTabPreferences()
         applyNotice('info', message('notice.alreadyInLibrary', { title: mediaTitle(data.existing) }))
         render({ key: 'tab-library' })
         void loadVideos(false)
@@ -2254,7 +2271,10 @@
     const ids = selectedLibraryIds()
     if (state.libraryType !== 'audio' || summaryBusy() || state.uploadProgress || state.deleting
       || state.confirmDelete || ids.length !== 1) return
-    const id = ids[0]
+    await startSummary(ids[0])
+  }
+
+  async function startSummary(id) {
     const video = state.videos.find(candidate => candidate.id === id)
     if (!video) return
     summaryController?.abort()

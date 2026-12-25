@@ -226,6 +226,11 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /download\.supported/)
     assert.match(source, /download\.submitVideo/)
     assert.match(source, /download\.submitAudio/)
+    // The download page only downloads; recognition runs from the audio library.
+    assert.doesNotMatch(source, /audio-summary/)
+    assert.doesNotMatch(source, /submitAudioSummary/)
+    assert.doesNotMatch(source, /pendingRecognition|recognitionQueue|pumpRecognition/)
+    assert.match(source, /function startSummary\(/)
     assert.match(source, /Date\.parse\(left\.createdAt\) - Date\.parse\(right\.createdAt\)/)
     assert.match(source, /summary\.summaryTitle/)
     assert.match(source, /library\.recognition/)
@@ -259,6 +264,17 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /function updatePlayerTranslations\(\)/)
     assert.match(source, /<div class="channel-card-head">[\s\S]*?<div class="channel-cloud">[\s\S]*?data-action="sync-channels"/)
     new Function(source)
+
+    // A video without an upload date must show no date at all: `new Date(null)`
+    // is the Unix epoch, which would otherwise render as 1970年1月1日.
+    const formatDate = new Function('I18n', `${/function formatDate\(value\) \{[\s\S]*?\n  \}/.exec(source)[0]}; return formatDate`)({
+      getLanguage: () => 'zh-CN',
+    })
+    assert.equal(formatDate(null), '')
+    assert.equal(formatDate(undefined), '')
+    assert.equal(formatDate(''), '')
+    assert.equal(formatDate('not a date'), '')
+    assert.equal(formatDate('2026-12-24T15:00:12.000Z'), '2026年12月24日')
 
     const styles = await fetch(`${app.url}/styles.css`)
     assert.equal(styles.status, 200)
