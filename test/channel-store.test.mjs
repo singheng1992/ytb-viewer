@@ -122,6 +122,37 @@ test('channel store validates, deduplicates, persists across restarts, and uses 
   }
 })
 
+test('cloud channel receiver uses Bearer independently of global Basic Auth', async t => {
+  const dataDir = path.join(workspace(t), 'data')
+  const app = await launch({
+    dataDir,
+    basicAuthUser: 'alice',
+    basicAuthPassword: 'page-secret',
+    uploadToken: 'cloud-secret',
+  })
+  const record = channel('云端接收', 'Receiver', Date.now())
+  const bearer = { authorization: 'Bearer cloud-secret' }
+  const basic = { authorization: `Basic ${Buffer.from('alice:page-secret').toString('base64')}` }
+  try {
+    const denied = await request(app, 'POST', '/api/channel-import', record, { authorization: 'Bearer wrong' })
+    assert.equal(denied.status, 401)
+    const added = await request(app, 'POST', '/api/channel-import', record, bearer)
+    assert.equal(added.status, 201)
+    assert.equal(added.body.key, record.key)
+    assert.equal(added.body.existing, false)
+    assert.equal(JSON.stringify(added.body).includes('cloud-secret'), false)
+
+    const listed = await request(app, 'GET', '/api/channels', undefined, basic)
+    assert.deepEqual(listed.body.channels, [record])
+    const removed = await request(app, 'DELETE', '/api/channel-import', { key: record.key }, bearer)
+    assert.equal(removed.status, 200)
+    assert.deepEqual(removed.body, { key: record.key, deleted: true })
+    assert.deepEqual((await request(app, 'GET', '/api/channels', undefined, basic)).body.channels, [])
+  } finally {
+    await app.close()
+  }
+})
+
 test('concurrent channel writes are atomic and retain every distinct addition', async t => {
   const dataDir = path.join(workspace(t), 'data')
   const app = await launch({ dataDir })

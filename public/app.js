@@ -711,8 +711,19 @@
     }
     const form = `
       <div class="card">
-        <h2 class="section-title">${escapeHtml(t('channels.formTitle'))}</h2>
-        <p class="muted channel-intro">${escapeHtml(t('channels.intro'))}</p>
+        <div class="channel-card-head">
+          <h2 class="section-title">${escapeHtml(t('channels.formTitle'))}</h2>
+          <div class="channel-cloud">
+            <button
+              type="button"
+              class="btn btn-secondary btn-small"
+              data-action="sync-channels"
+              data-focus="sync-channels"
+              ${busy || !state.channelCloudConfigured || state.favoriteChannels.length === 0 ? 'disabled' : ''}
+            >${escapeHtml(t(state.channelSyncing ? 'channels.syncing' : 'channels.sync'))}</button>
+            <p class="${cloudStatusError ? 'inline-error' : 'muted'} channel-cloud-status" role="${cloudStatusError ? 'alert' : 'status'}">${escapeHtml(cloudStatus)}</p>
+          </div>
+        </div>
         ${statusHtml}
         ${loadError}
         <form class="form" id="channel-form" novalidate>
@@ -756,16 +767,6 @@
             : ''}
           <p id="channel-hint" class="hint">${escapeHtml(t('channels.hint'))}</p>
         </form>
-        <div class="channel-cloud">
-          <button
-            type="button"
-            class="btn btn-secondary btn-small"
-            data-action="sync-channels"
-            data-focus="sync-channels"
-            ${busy || !state.channelCloudConfigured || state.favoriteChannels.length === 0 ? 'disabled' : ''}
-          >${escapeHtml(t(state.channelSyncing ? 'channels.syncing' : 'channels.sync'))}</button>
-          <p class="${cloudStatusError ? 'inline-error' : 'muted'} channel-cloud-status" role="${cloudStatusError ? 'alert' : 'status'}">${escapeHtml(cloudStatus)}</p>
-        </div>
       </div>
     `
     if (state.favoriteChannels.length === 0) {

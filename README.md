@@ -8,6 +8,7 @@
 
 ## 功能
 
+- **常看频道**：在最左侧「常看」页收藏 YouTube 或 B 站作者频道，可随时打开原频道或取消收藏；收藏保存在本机服务的 `channels.json`，配置云端后可同步。
 - **下载**：粘贴 YouTube 或 Bilibili 视频链接，选择「下载视频」或「下载音频」。音频需使用 ffmpeg 转为 MP3，同一链接的视频和音频可分别保存、播放和删除。按回车默认下载视频。
 - **库存**：分为「视频」和「音频」两个页签，分别按创建时间倒序展示封面、标题、时长、文件大小和创建时间；点击封面或标题即可在页面内播放。
 - **视频转音频**：在视频页签选中一个视频，点击「转为音频」即可提取 MP3 并复用视频封面；已有音频不会重复转换。
@@ -17,8 +18,9 @@
 - **多选删除**：支持单条勾选、全选、取消全选；删除前确认，确认后同时移除视频文件、封面和库存记录。
 - **独立部署**：Node.js 服务 + 静态 Web 页面，一条 `docker compose` 命令启动；`yt-dlp`、`ffmpeg` 和可选择代理都在容器内配置。
 - **可选访问保护**：默认仅绑定本机 `127.0.0.1`；开启 `BASIC_AUTH_PASSWORD` 后启用 HTTP Basic Auth。
-- **本地数据**：宿主机的 `./data` 挂载到容器的 `/data`，保存视频、封面和 `library.json`。
-- **响应式界面**：自动适配浅色/深色主题和窄屏设备。
+- **本地数据**：宿主机的 `./data` 挂载到容器的 `/data`，保存视频、封面、`library.json` 和 `channels.json`。
+- **主题与语言**：右上角可切换浅色/深色主题和中英文；未手动设置主题时，白天使用亮色、夜间使用暗色。语言、主题和上次选中的页签会保留在浏览器中。
+- **响应式界面**：适配桌面和窄屏设备，顶部四个页签在小屏下可横向滚动。
 
 ## 界面截图与操作说明
 
@@ -74,6 +76,24 @@
 
 字幕和内容总结来自已完成的「内容识别」，尚未识别的音频只能按标题搜到。
 
+### 9. 常看频道收藏
+
+进入顶部最左侧的「常看」，输入作者或频道名称及频道链接即可收藏。支持常见 YouTube 频道链接和 `space.bilibili.com/UID`；点击链接会在新标签页打开原频道，也可以随时取消收藏。收藏保存在本机服务的 `data/channels.json`，右上角显示云端配置和同步状态。
+
+![常看频道收藏](docs/screenshots/09-channels.png)
+
+### 10. 英文与深色模式
+
+右上角的语言按钮可在中文和英文之间即时切换，主题按钮可手动切换亮色和暗色；两项选择都会保存，刷新后仍然生效。
+
+![英文深色模式](docs/screenshots/10-english-dark.png)
+
+需要更新配图时，在本机安装 Chrome 和 ffmpeg 后运行以下命令。脚本使用隔离的演示数据重新生成全部 10 张截图，不会修改正式库存，也不会访问真实云服务；可通过 `CHROME_PATH` 和 `FFMPEG_PATH` 指定程序位置。
+
+```bash
+node docs/capture-screenshots.mjs
+```
+
 ## 快速开始
 
 要求：Docker 与 Docker Compose v2。
@@ -99,6 +119,8 @@ docker compose down                 # 停止服务，保留 ./data 目录
 
 在发送端库存中勾选一项或多项，点击「上传」。保持页面打开，文件按顺序发送，包含封面和标题。已存在的同一媒体 ID 会跳过，不覆盖、不删除本地文件。刷新接收端库存即可播放。未设置令牌时接收接口关闭。
 
+「常看」页的频道收藏也会使用同一云端配置。新增或取消收藏时会在本地保存后尝试同步；点击「同步云端」可把本地收藏补传到云端，已有频道会跳过，补传不会删除云端额外项目。云端失败不影响本地收藏，可稍后重试。
+
 公网部署务必启用 HTTPS 和访问认证。`POST /api/import` 使用独立 Bearer 令牌，反向代理必须转发 Authorization，不能再对该路径要求 Basic Auth。按需调整代理请求体限制和超时，应用单文件上限 20 GiB、最长 1 小时；大文件建议关闭代理请求缓冲。不要将令牌写进镜像或前端。
 
 ## 配置
@@ -111,7 +133,7 @@ cp .env.example .env
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`summaries/`、`tmp/` 和 `library.json` |
+| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`summaries/`、`tmp/`、`library.json` 和 `channels.json` |
 | `HOST` | `0.0.0.0` | 容器内监听地址 |
 | `PORT` | `3000` | 容器内监听端口 |
 | `MAX_CONCURRENT` | `2` | 同时进行的下载任务数，范围 1–4 |
@@ -220,9 +242,13 @@ npm test
 ├── public/
 │   ├── index.html         # 页面壳、Tab、持久 live region
 │   ├── app.js             # 页面逻辑（原生 JavaScript）
+│   ├── channels.js        # 频道链接解析、规范化与防重
+│   ├── i18n.js            # 中英文消息与语言偏好
+│   ├── theme.js           # 主题初始化与时间配色
 │   ├── styles.css         # 响应式浅色/深色样式
 │   └── favicon.svg
 ├── docs/
+│   ├── capture-screenshots.mjs # 使用隔离数据重新生成文档截图
 │   └── screenshots/       # 界面截图与操作说明配图
 ├── test/
 │   └── server.test.mjs    # 使用假的 yt-dlp 验证完整 HTTP 流程
@@ -247,6 +273,11 @@ npm test
 - `POST /api/videos/:id/audio`（将库存视频转换为 MP3，返回音频库存记录）
 - `GET /api/videos/:id/summary`（读取已保存的字幕、内容总结、模型名称和保存时间）
 - `POST /api/videos/:id/summary`（NDJSON 流式返回字幕分段、总结增量、状态和错误）
+- `GET /api/channels`（读取本机频道收藏和云端配置状态）
+- `POST /api/channels`（新增频道收藏，已有规范化频道键会跳过）
+- `DELETE /api/channels/:key`（取消本机收藏并尝试同步删除云端收藏）
+- `POST /api/channels/sync`（把本机收藏补传到云端，不删除云端额外项目）
+- `POST /api/channel-import`、`DELETE /api/channel-import`（云端接收端，使用独立 Bearer `UPLOAD_TOKEN`）
 
 搜索接口忽略大小写，`q` 中用空格分隔的多个关键词需全部命中，最多 100 个字符、8 个关键词，一次最多返回 50 条；每条结果带有各字段的命中次数、高亮区间，以及字幕片段所属的时间点。关键词为空或超出限制时返回 `invalid_query`，`type` 不合法时返回 `invalid_type`。
 

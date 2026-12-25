@@ -253,6 +253,7 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /action === 'toggle-language'/)
     assert.match(source, /function toggleLanguage\(\)/)
     assert.match(source, /function updatePlayerTranslations\(\)/)
+    assert.match(source, /<div class="channel-card-head">[\s\S]*?<div class="channel-cloud">[\s\S]*?data-action="sync-channels"/)
     new Function(source)
 
     const styles = await fetch(`${app.url}/styles.css`)
@@ -266,6 +267,7 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(css, /\.channel-item/)
     assert.match(css, /\.channel-fields/)
     assert.match(css, /\.channel-cloud/)
+    assert.match(css, /\.channel-card-head/)
 
     const health = await (await fetch(`${app.url}/api/health`)).json()
     assert.equal(health.ok, true)

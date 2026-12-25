@@ -401,8 +401,12 @@ button {
   overflow-wrap: anywhere;
 }
 
-.channel-intro {
-  margin-top: 6px;
+.channel-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px 16px;
 }
 
 .channel-fields {
@@ -525,17 +529,17 @@ button {
 
 .channel-cloud {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 16px;
-  padding-top: 14px;
-  border-top: 1px solid var(--border);
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
 }
 
 .channel-cloud-status {
   margin: 0;
   font-size: 12px;
   line-height: 18px;
+  text-align: right;
 }
 
 .btn {
@@ -1663,7 +1667,10 @@ button {
 
   .channel-cloud {
     align-items: flex-start;
-    flex-direction: column;
+  }
+
+  .channel-cloud-status {
+    text-align: left;
   }
 
   .content {
