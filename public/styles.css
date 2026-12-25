@@ -523,6 +523,21 @@ button {
   min-height: 240px;
 }
 
+.channel-cloud {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.channel-cloud-status {
+  margin: 0;
+  font-size: 12px;
+  line-height: 18px;
+}
+
 .btn {
   appearance: none;
   display: inline-flex;
@@ -1644,6 +1659,11 @@ button {
   .channel-remove {
     grid-column: 2;
     justify-self: start;
+  }
+
+  .channel-cloud {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .content {

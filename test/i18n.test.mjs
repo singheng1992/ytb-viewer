@@ -153,6 +153,7 @@ function bootApp(savedLanguage = null, {
   blockTabStorage = false,
   savedChannels = null,
   blockChannelStorage = false,
+  channelServer = {},
 } = {}) {
   const ids = [
     'content', 'main-scroll', 'notice-area', 'live-status', 'live-alert',
@@ -168,6 +169,29 @@ function bootApp(savedLanguage = null, {
   }
   const listeners = {}
   const writes = []
+  const removals = []
+  const channelApi = {
+    channels: (channelServer.channels || []).map(record => ({ ...record })),
+    cloudConfigured: channelServer.cloudConfigured === true,
+    getFailures: channelServer.getFailures || 0,
+    postFailures: channelServer.postFailures || 0,
+    syncFailures: channelServer.syncFailures || 0,
+    failKeys: new Set(channelServer.failKeys || []),
+    cloudFailKeys: new Set(channelServer.cloudFailKeys || []),
+    syncResults: [...(channelServer.syncResults || [])],
+    requests: [],
+  }
+  const respond = (body, status = 200) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    async json() { return body },
+  })
+  const apiError = (code, status = 500) => respond({ error: { code, detail: null } }, status)
+  const cloudResult = (key, existing) => {
+    if (!channelApi.cloudConfigured) return { configured: false, status: 'not_configured' }
+    if (channelApi.cloudFailKeys.has(key)) return { configured: true, status: 'failed', error: 'upload_failed' }
+    return { configured: true, status: existing ? 'existing' : 'synced' }
+  }
   const description = { content: '' }
   const document = {
     documentElement: { lang: '', dataset: { theme: 'light' } },
@@ -205,8 +229,57 @@ function bootApp(savedLanguage = null, {
         if (key === 'ytb-viewer-favorite-channels' && blockChannelStorage) throw new Error('channel storage write blocked')
         writes.push([key, value])
       },
+      removeItem(key) {
+        if (key === 'ytb-viewer-favorite-channels' && blockChannelStorage) throw new Error('channel storage removal blocked')
+        removals.push(key)
+      },
     },
-    fetch(url) {
+    fetch(url, options = {}) {
+      const method = options.method || 'GET'
+      const body = typeof options.body === 'string' ? JSON.parse(options.body) : null
+      if (url === '/api/channels' && method === 'GET') {
+        channelApi.requests.push({ method, url })
+        if (channelApi.getFailures > 0) {
+          channelApi.getFailures -= 1
+          return apiError('network')
+        }
+        return respond({ channels: channelApi.channels, cloudConfigured: channelApi.cloudConfigured })
+      }
+      if (url === '/api/channels' && method === 'POST') {
+        channelApi.requests.push({ method, url, body })
+        if (channelApi.postFailures > 0 || channelApi.failKeys.has(body.key)) {
+          channelApi.postFailures = Math.max(0, channelApi.postFailures - 1)
+          return apiError('network')
+        }
+        const existing = channelApi.channels.find(record => record.key === body.key)
+        if (existing) return respond({ channel: existing, existing: true, cloud: cloudResult(body.key, true) })
+        channelApi.channels.push({ ...body })
+        channelApi.channels.sort((left, right) => right.createdAt - left.createdAt)
+        return respond({ channel: body, existing: false, cloud: cloudResult(body.key, false) }, 201)
+      }
+      if (url.startsWith('/api/channels/') && method === 'DELETE') {
+        const key = decodeURIComponent(url.slice('/api/channels/'.length))
+        channelApi.requests.push({ method, url, key })
+        const existing = channelApi.channels.find(record => record.key === key)
+        if (!existing) return apiError('not_found', 404)
+        channelApi.channels = channelApi.channels.filter(record => record.key !== key)
+        return respond({ deleted: true, channel: existing, cloud: cloudResult(key, false) })
+      }
+      if (url === '/api/channels/sync' && method === 'POST') {
+        channelApi.requests.push({ method, url })
+        if (channelApi.syncFailures > 0) {
+          channelApi.syncFailures -= 1
+          return apiError('network')
+        }
+        const result = channelApi.syncResults.shift() || {
+          configured: channelApi.cloudConfigured,
+          uploaded: 0,
+          skipped: 0,
+          failed: 0,
+          total: channelApi.channels.length,
+        }
+        return respond(result)
+      }
       if (url === '/api/download') {
         return Promise.resolve({
           ok: existingDownload !== null,
@@ -230,7 +303,12 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes }
+  return { context, elements, listeners, writes, removals, channelApi }
+}
+
+async function settle() {
+  await new Promise(resolve => setImmediate(resolve))
+  await new Promise(resolve => setImmediate(resolve))
 }
 
 function clickLanguage(booted) {
@@ -250,12 +328,6 @@ function clickDataAction(booted, dataset) {
 function lastSavedTabs(booted) {
   const writes = booted.writes.filter(([key]) => key === 'ytb-viewer-tabs')
   assert.ok(writes.length > 0, 'expected a tab preference write')
-  return JSON.parse(writes.at(-1)[1])
-}
-
-function lastSavedChannels(booted) {
-  const writes = booted.writes.filter(([key]) => key === 'ytb-viewer-favorite-channels')
-  assert.ok(writes.length > 0, 'expected a favorite channel write')
   return JSON.parse(writes.at(-1)[1])
 }
 
@@ -380,12 +452,14 @@ test('malformed or blocked tab storage falls back safely without blocking naviga
   assert.deepEqual(blocked.writes, [])
 })
 
-test('favorite channel form validates, adds, deduplicates, sorts, removes, and translates', () => {
+test('favorite channel form validates and asynchronously adds, deduplicates, and removes via the server', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs })
-  const { elements, writes } = booted
+  const { elements, channelApi } = booted
+  await settle()
   assert.match(elements.get('content').innerHTML, /收藏频道/)
   assert.match(elements.get('content').innerHTML, /还没有收藏频道/)
+  assert.match(elements.get('content').innerHTML, /未配置云端/)
 
   submitChannel(booted)
   assert.match(elements.get('content').innerHTML, /请输入频道名称/)
@@ -402,6 +476,7 @@ test('favorite channel form validates, adds, deduplicates, sorts, removes, and t
   const originalUrl = 'https://www.youtube.com/@DeepSeek'
   setChannelInput(booted, 'url', originalUrl)
   submitChannel(booted)
+  await settle()
   let html = elements.get('content').innerHTML
   assert.match(html, /作者 &lt;Original&gt; \{name\}/)
   assert.match(html, /href="https:\/\/www\.youtube\.com\/@DeepSeek"/)
@@ -409,18 +484,19 @@ test('favorite channel form validates, adds, deduplicates, sorts, removes, and t
   assert.match(html, /rel="noopener noreferrer"/)
   assert.match(html, />YouTube<\/span>/)
   assert.match(html, /id="channel-name"[\s\S]*?value=""/)
-  let saved = lastSavedChannels(booted)
-  assert.equal(saved.length, 1)
-  assert.equal(saved[0].name, '作者 <Original> {name}')
-  assert.equal(saved[0].url, originalUrl)
-  assert.equal(saved[0].key, 'youtube:handle:deepseek')
+  assert.equal(channelApi.channels.length, 1)
+  assert.equal(channelApi.channels[0].name, '作者 <Original> {name}')
+  assert.equal(channelApi.channels[0].url, originalUrl)
+  assert.equal(channelApi.channels[0].key, 'youtube:handle:deepseek')
+  assert.match(elements.get('notice-area').innerHTML, /已保存到本地数据库/)
+  assert.equal(booted.writes.some(([key]) => key === 'ytb-viewer-favorite-channels'), false)
 
   setChannelInput(booted, 'name', '重复频道')
   setChannelInput(booted, 'url', 'https://youtube.com/@deepseek/?utm_source=duplicate')
-  const writeCount = writes.filter(([key]) => key === 'ytb-viewer-favorite-channels').length
+  const requestCount = channelApi.requests.filter(request => request.method === 'POST' && request.url === '/api/channels').length
   submitChannel(booted)
   assert.match(elements.get('content').innerHTML, /该频道已在收藏中/)
-  assert.equal(writes.filter(([key]) => key === 'ytb-viewer-favorite-channels').length, writeCount)
+  assert.equal(channelApi.requests.filter(request => request.method === 'POST' && request.url === '/api/channels').length, requestCount)
   clickLanguage(booted)
   assert.match(elements.get('content').innerHTML, /Follow a channel/)
   assert.match(elements.get('content').innerHTML, /This channel is already in your favorites/)
@@ -430,56 +506,171 @@ test('favorite channel form validates, adds, deduplicates, sorts, removes, and t
   setChannelInput(booted, 'name', 'B 站作者')
   setChannelInput(booted, 'url', 'https://space.bilibili.com/123456')
   submitChannel(booted)
+  await settle()
   html = elements.get('content').innerHTML
-  assert.ok(html.indexOf('B 站作者') < html.indexOf('作者 &lt;Original&gt;'))
-  saved = lastSavedChannels(booted)
-  assert.equal(saved.length, 2)
-  assert.equal(saved[0].platform, 'bilibili')
+  assert.equal(channelApi.channels.length, 2)
+  assert.equal(channelApi.channels[0].createdAt >= channelApi.channels[1].createdAt, true)
+  assert.match(html, /B 站作者/)
 
   clickDataAction(booted, { action: 'remove-channel', channelKey: 'youtube:handle:deepseek' })
+  await settle()
   assert.doesNotMatch(elements.get('content').innerHTML, /作者 &lt;Original&gt;/)
   assert.match(elements.get('content').innerHTML, /B 站作者/)
-  assert.equal(lastSavedChannels(booted).length, 1)
+  assert.equal(channelApi.channels.length, 1)
   clickDataAction(booted, { action: 'remove-channel', channelKey: 'bilibili:123456' })
+  await settle()
   assert.match(elements.get('content').innerHTML, /还没有收藏频道/)
-  assert.deepEqual(lastSavedChannels(booted), [])
+  assert.deepEqual(channelApi.channels, [])
 })
 
-test('favorite channels restore in newest-first order and damaged storage falls back safely', () => {
+test('server channels load asynchronously in newest-first order without using localStorage as a data source', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const channels = [
+    { key: 'youtube:handle:deepseek', name: '旧频道', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 100 },
+    { key: 'bilibili:123456', name: '新频道', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 200 },
+  ]
+  const restored = bootApp(null, { savedTabs, channelServer: { channels } })
+  await settle()
+  const html = restored.elements.get('content').innerHTML
+  assert.ok(html.indexOf('新频道') < html.indexOf('旧频道'))
+  assert.match(html, /2 个频道/)
+  assert.deepEqual(restored.writes, [])
+  assert.deepEqual(restored.removals, [])
+})
+
+test('cloud add and remove failures preserve the successful local result and show warnings', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const key = 'youtube:handle:deepseek'
+  const booted = bootApp(null, {
+    savedTabs,
+    channelServer: { cloudConfigured: true, cloudFailKeys: [key] },
+  })
+  await settle()
+  setChannelInput(booted, 'name', '本地成功')
+  setChannelInput(booted, 'url', 'https://www.youtube.com/@DeepSeek')
+  submitChannel(booted)
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /本地成功/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /已保存到本地数据库，但云端同步失败/)
+  assert.equal(booted.channelApi.channels.length, 1)
+
+  clickDataAction(booted, { action: 'remove-channel', channelKey: key })
+  await settle()
+  assert.equal(booted.channelApi.channels.length, 0)
+  assert.match(booted.elements.get('notice-area').innerHTML, /已从本地数据库取消收藏，但云端删除失败/)
+})
+
+test('cloud backfill shows busy, partial success, and retry feedback', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const channels = [
+    { key: 'youtube:handle:deepseek', name: '频道一', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 200 },
+    { key: 'bilibili:123456', name: '频道二', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 100 },
+  ]
+  const syncResults = [
+    { configured: true, uploaded: 1, skipped: 1, failed: 1, total: 3 },
+    { configured: true, uploaded: 1, skipped: 0, failed: 0, total: 1 },
+  ]
+  const booted = bootApp(null, { savedTabs, channelServer: { channels, cloudConfigured: true, syncResults } })
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, />同步云端<\/button>/)
+  clickDataAction(booted, { action: 'sync-channels' })
+  assert.match(booted.elements.get('content').innerHTML, /正在补传…/)
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /上次补传：上传 1 项，跳过已有 1 项，失败 1 项/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /补传部分完成/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /云端额外收藏未删除/)
+
+  clickDataAction(booted, { action: 'sync-channels' })
+  await settle()
+  assert.match(booted.elements.get('notice-area').innerHTML, /补传完成：上传 1 项，跳过已有 0 项/)
+  assert.match(booted.elements.get('content').innerHTML, /上次补传：上传 1 项，跳过已有 0 项，失败 0 项/)
+})
+
+test('legacy migration clears browser data only after every item succeeds', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
   const savedChannels = JSON.stringify([
     { key: 'youtube:handle:deepseek', name: '旧频道', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 100 },
     { key: 'bilibili:123456', name: '新频道', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 200 },
-    { key: 'wrong', name: '非法记录', url: 'https://example.com', platform: 'youtube', createdAt: 300 },
   ])
-  const restored = bootApp(null, { savedTabs, savedChannels })
-  const html = restored.elements.get('content').innerHTML
-  assert.ok(html.indexOf('新频道') < html.indexOf('旧频道'))
-  assert.doesNotMatch(html, /非法记录/)
-  assert.match(html, /2 个频道/)
-  assert.deepEqual(restored.writes, [])
-
-  for (const damaged of ['{not json', '{}', '[{"name":"missing fields"}]']) {
-    const fallback = bootApp(null, { savedTabs, savedChannels: damaged })
-    assert.match(fallback.elements.get('content').innerHTML, /还没有收藏频道/)
-  }
+  const booted = bootApp(null, { savedTabs, savedChannels })
+  await settle()
+  assert.equal(booted.channelApi.channels.length, 2)
+  assert.equal(booted.channelApi.channels[0].name, '新频道')
+  assert.deepEqual(booted.removals, ['ytb-viewer-favorite-channels'])
+  assert.equal(booted.writes.some(([key]) => key === 'ytb-viewer-favorite-channels'), false)
+  assert.match(booted.elements.get('content').innerHTML, /已将 2 个旧收藏迁移到本地数据库/)
 })
 
-test('blocked favorite storage still allows session add and remove', () => {
+test('failed migration retains legacy data and a later retry completes it', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
-  const booted = bootApp(null, { savedTabs, blockChannelStorage: true })
-  setChannelInput(booted, 'name', '临时频道')
-  setChannelInput(booted, 'url', 'https://space.bilibili.com/123456')
-  assert.doesNotThrow(() => submitChannel(booted))
-  assert.match(booted.elements.get('content').innerHTML, /临时频道/)
-  assert.doesNotThrow(() => clickDataAction(booted, { action: 'remove-channel', channelKey: 'bilibili:123456' }))
-  assert.match(booted.elements.get('content').innerHTML, /还没有收藏频道/)
-  assert.deepEqual(booted.writes, [])
+  const savedChannels = JSON.stringify([
+    { key: 'youtube:handle:deepseek', name: '重试频道', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 200 },
+    { key: 'bilibili:123456', name: '已迁频道', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 100 },
+  ])
+  const booted = bootApp(null, {
+    savedTabs,
+    savedChannels,
+    channelServer: { failKeys: ['youtube:handle:deepseek'] },
+  })
+  await settle()
+  assert.deepEqual(booted.removals, [])
+  assert.equal(booted.channelApi.channels.length, 1)
+  assert.match(booted.elements.get('content').innerHTML, /原浏览器数据已保留/)
+
+  booted.channelApi.failKeys.clear()
+  clickDataAction(booted, { action: 'retry-channels' })
+  await settle()
+  assert.equal(booted.channelApi.channels.length, 2)
+  assert.deepEqual(booted.removals, ['ytb-viewer-favorite-channels'])
+  assert.match(booted.elements.get('content').innerHTML, /已将 2 个旧收藏迁移到本地数据库/)
 })
 
-test('channels is the first keyboard tab and participates in tab persistence', () => {
+test('channel loading errors keep legacy data until loading and migration succeed', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const savedChannels = JSON.stringify([
+    { key: 'youtube:handle:deepseek', name: '等待迁移', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 100 },
+  ])
+  const booted = bootApp(null, { savedTabs, savedChannels, channelServer: { getFailures: 1 } })
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /无法加载收藏频道/)
+  assert.deepEqual(booted.removals, [])
+  assert.equal(booted.channelApi.requests.some(request => request.method === 'POST'), false)
+
+  clickDataAction(booted, { action: 'retry-channels' })
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /等待迁移/)
+  assert.deepEqual(booted.removals, ['ytb-viewer-favorite-channels'])
+})
+
+test('migration reports cloud failure after local success and invalid or blocked storage is safe', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const savedChannels = JSON.stringify([
+    { key: 'youtube:handle:deepseek', name: '本地迁移成功', url: 'https://www.youtube.com/@DeepSeek', platform: 'youtube', createdAt: 100 },
+  ])
+  const cloudFailure = bootApp(null, {
+    savedTabs,
+    savedChannels,
+    channelServer: { cloudConfigured: true, cloudFailKeys: ['youtube:handle:deepseek'] },
+  })
+  await settle()
+  assert.deepEqual(cloudFailure.removals, ['ytb-viewer-favorite-channels'])
+  assert.match(cloudFailure.elements.get('content').innerHTML, /云端同步失败/)
+
+  const invalid = bootApp(null, { savedTabs, savedChannels: '{not json' })
+  await settle()
+  assert.deepEqual(invalid.removals, [])
+  assert.match(invalid.elements.get('content').innerHTML, /旧收藏记录无效/)
+
+  const blocked = bootApp(null, { savedTabs, savedChannels, blockChannelStorage: true })
+  await settle()
+  assert.deepEqual(blocked.removals, [])
+  assert.match(blocked.elements.get('content').innerHTML, /无法读取浏览器旧收藏/)
+})
+
+test('channels is the first keyboard tab and participates in tab persistence', async () => {
   const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'audio', searchType: 'video' })
   const booted = bootApp('en', { savedTabs })
+  await settle()
   assert.match(booted.elements.get('content').innerHTML, /Follow a channel/)
   assert.equal(booted.elements.get('tab-channels').attributes['aria-selected'], 'true')
   clickMainTab(booted, 'download')

@@ -5,6 +5,12 @@
  *
  * - static web UI in `public/`
  * - `GET    /api/health`
+ * - `GET    /api/channels` (local favorite channels)
+ * - `POST   /api/channels` (validate and add locally, then attempt cloud sync)
+ * - `DELETE /api/channels/:key` (delete locally, then attempt cloud delete)
+ * - `POST   /api/channels/sync` (additive cloud backfill)
+ * - `POST   /api/channel-import` (Bearer-authenticated cloud channel receiver)
+ * - `DELETE /api/channel-import` (Bearer-authenticated cloud channel deletion)
  * - `GET    /api/videos`
  * - `GET    /api/search` (title, subtitle, and summary matches)
  * - `POST   /api/download`
@@ -1553,6 +1559,8 @@ export function createApp(overrides = {}) {
     let result
     try { result = await response.json() } catch { throw new AppError('upload_failed') }
     if (!result || result.key !== channel.key) throw new AppError('upload_failed')
+    if (method === 'POST' && typeof result.existing !== 'boolean') throw new AppError('upload_failed')
+    if (method === 'DELETE' && result.deleted !== true) throw new AppError('upload_failed')
     return result
   }
 
