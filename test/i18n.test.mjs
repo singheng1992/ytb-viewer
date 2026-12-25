@@ -144,6 +144,8 @@ class FakeElement {
 }
 
 class FakeInputElement extends FakeElement {}
+class FakeTextAreaElement extends FakeElement {}
+class FakeSelectElement extends FakeElement {}
 class FakeFormElement extends FakeElement {}
 class FakeMediaElement extends FakeElement {}
 
@@ -157,18 +159,19 @@ function bootApp(savedLanguage = null, {
   jobs = null,
   videos = null,
   dubEvents = null,
+  settingsServer = {},
 } = {}) {
   const ids = [
     'content', 'main-scroll', 'notice-area', 'live-status', 'live-alert',
-    'tab-channels', 'tab-download', 'tab-library', 'tab-search', 'library-count', 'download-count', 'theme-toggle',
+    'tab-channels', 'tab-download', 'tab-library', 'tab-search', 'tab-settings', 'library-count', 'download-count', 'theme-toggle',
     'language-toggle', 'brand-title', 'brand-tagline', 'main-tabs',
-    'tab-channels-label', 'tab-download-label', 'tab-library-label', 'tab-search-label', 'initial-loading',
+    'tab-channels-label', 'tab-download-label', 'tab-library-label', 'tab-search-label', 'tab-settings-label', 'initial-loading',
     'channel-url', 'channel-submit', 'sync-channels',
   ]
   const elements = new Map(ids.map(id => [id, new FakeElement(id)]))
   const languageToggle = elements.get('language-toggle')
   languageToggle.dataset = { action: 'toggle-language', focus: 'language-toggle' }
-  for (const tab of ['channels', 'download', 'library', 'search']) {
+  for (const tab of ['channels', 'download', 'library', 'search', 'settings']) {
     elements.get(`tab-${tab}`).dataset = { action: 'tab', tab, focus: `tab-${tab}` }
   }
   const listeners = {}
@@ -184,6 +187,30 @@ function bootApp(savedLanguage = null, {
     syncResults: [...(channelServer.syncResults || [])],
     metadataRequests: [],
     requests: [],
+  }
+  const settingsApi = {
+    requests: [],
+    getFailures: settingsServer.getFailures || 0,
+    snapshot: settingsServer.snapshot || {
+      models: {
+        asr: {
+          values: { baseUrl: 'https://asr.example/v1', apiKey: '', model: 'whisper-1', responseFormat: '', prompt: '' },
+          apiKeySet: true, apiKeyStored: false, overridden: [],
+        },
+        chat: {
+          values: { baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini', systemPrompt: '总结字幕', userPrompt: '{{title}}\n{{transcript}}' },
+          apiKeySet: false, apiKeyStored: false, overridden: [],
+        },
+        translate: {
+          values: { baseUrl: '', apiKey: '', model: '', systemPrompt: '保留编号并逐行翻译。' },
+          apiKeySet: false, apiKeyStored: false, overridden: [],
+        },
+        tts: {
+          values: { provider: 'openai', baseUrl: '', apiKey: '', model: '', voice: 'alloy', stylePrompt: '自然、清晰、稳定地朗读。' },
+          apiKeySet: false, apiKeyStored: false, overridden: [],
+        },
+      },
+    },
   }
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
@@ -250,6 +277,29 @@ function bootApp(savedLanguage = null, {
     fetch(url, options = {}) {
       const method = options.method || 'GET'
       const body = typeof options.body === 'string' ? JSON.parse(options.body) : null
+      if (url === '/api/settings' && method === 'GET') {
+        settingsApi.requests.push({ method, url })
+        if (settingsApi.getFailures > 0) {
+          settingsApi.getFailures -= 1
+          return apiError('network', 503)
+        }
+        return respond(settingsApi.snapshot)
+      }
+      if (url === '/api/settings' && method === 'PUT') {
+        settingsApi.requests.push({ method, url, body })
+        if (settingsServer.saveError) return apiError(settingsServer.saveError, 400)
+        return respond(settingsServer.saveResponse || settingsApi.snapshot)
+      }
+      if (url === '/api/settings' && method === 'DELETE') {
+        settingsApi.requests.push({ method, url })
+        if (settingsServer.resetError) return apiError(settingsServer.resetError, 500)
+        return respond(settingsServer.resetResponse || settingsApi.snapshot)
+      }
+      if (url === '/api/settings/test' && method === 'POST') {
+        settingsApi.requests.push({ method, url, body })
+        if (settingsServer.testError) return apiError(settingsServer.testError, 502)
+        return respond({ ok: true })
+      }
       if (url === '/api/channels' && method === 'GET') {
         channelApi.requests.push({ method, url })
         if (channelApi.getFailures > 0) {
@@ -343,6 +393,8 @@ function bootApp(savedLanguage = null, {
     Element: FakeElement,
     HTMLElement: FakeElement,
     HTMLInputElement: FakeInputElement,
+    HTMLTextAreaElement: FakeTextAreaElement,
+    HTMLSelectElement: FakeSelectElement,
     HTMLFormElement: FakeFormElement,
     HTMLMediaElement: FakeMediaElement,
     HTMLImageElement: class extends FakeElement {},
@@ -353,7 +405,7 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi }
 }
 
 async function settle() {
@@ -389,6 +441,32 @@ function setChannelInput(booted, field, value) {
 
 function submitChannel(booted) {
   const form = new FakeFormElement('channel-form')
+  booted.listeners.submit({ target: form, preventDefault() {} })
+}
+
+function setSettingsInput(booted, model, field, value, textarea = false) {
+  const input = textarea ? new FakeTextAreaElement(`settings-${model}-${field}`) : new FakeInputElement(`settings-${model}-${field}`)
+  input.dataset = { settingModel: model, settingField: field }
+  input.value = value
+  booted.listeners.input({ target: input, isComposing: false })
+}
+
+function selectTtsProvider(booted, value) {
+  const select = new FakeSelectElement('settings-tts-provider')
+  select.dataset = { settingModel: 'tts', settingField: 'provider' }
+  select.value = value
+  booted.listeners.change({ target: select })
+}
+
+function selectTtsVoice(booted, value) {
+  const select = new FakeSelectElement('settings-tts-voice')
+  select.dataset = { settingModel: 'tts', settingField: 'voice' }
+  select.value = value
+  booted.listeners.change({ target: select })
+}
+
+function submitSettings(booted) {
+  const form = new FakeFormElement('settings-form')
   booted.listeners.submit({ target: form, preventDefault() {} })
 }
 
@@ -756,6 +834,189 @@ test('channels is the first keyboard tab and participates in tab persistence', a
   booted.listeners.keydown({ target: booted.elements.get('tab-search'), key: 'Home', preventDefault() {} })
   assert.deepEqual(lastSavedTabs(booted), { tab: 'channels', libraryType: 'audio', searchType: 'video' })
   assert.equal(booted.elements.get('tab-channels').attributes['aria-selected'], 'true')
+})
+
+test('model settings load safely and save only changed fields without retaining secrets', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /模型设置/)
+  assert.match(elements.get('content').innerHTML, /语音识别/)
+  assert.match(elements.get('content').innerHTML, /内容总结/)
+  assert.match(elements.get('content').innerHTML, /字幕翻译/)
+  assert.match(elements.get('content').innerHTML, /语音合成/)
+  assert.match(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
+  assert.match(elements.get('content').innerHTML, /id="settings-translate-systemPrompt"/)
+  assert.match(elements.get('content').innerHTML, /type="password"/)
+  assert.equal(elements.get('tab-settings').attributes['aria-selected'], 'true')
+
+  setSettingsInput(booted, 'chat', 'model', 'summary-v2')
+  setSettingsInput(booted, 'asr', 'prompt', 'GPU、专有名词 <原文>', true)
+  setSettingsInput(booted, 'asr', 'apiKey', 'new-secret')
+  setSettingsInput(booted, 'translate', 'systemPrompt', '保留编号，按指定风格翻译。', true)
+  submitSettings(booted)
+  await settle()
+  const save = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.ok(save)
+  assert.deepEqual(JSON.parse(JSON.stringify(save.body)), {
+    models: {
+      asr: { apiKey: 'new-secret', prompt: 'GPU、专有名词 <原文>' },
+      chat: { model: 'summary-v2' },
+      translate: { systemPrompt: '保留编号，按指定风格翻译。' },
+    },
+  })
+  assert.doesNotMatch(elements.get('content').innerHTML, /new-secret/)
+  assert.match(elements.get('notice-area').innerHTML, /模型设置已保存/)
+  assert.equal(settingsApi.requests.some(request => request.url === '/api/settings/test'), false)
+
+  clickLanguage(booted)
+  assert.match(elements.get('content').innerHTML, /Model settings/)
+  assert.match(elements.get('content').innerHTML, /Speech recognition/)
+  assert.equal(elements.get('tab-settings-label').textContent, 'Settings')
+})
+
+test('model settings validate URLs and test the current unsaved provider values', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  setSettingsInput(booted, 'tts', 'baseUrl', 'ftp://invalid.example/v1')
+  clickDataAction(booted, { action: 'test-settings', model: 'tts' })
+  assert.match(elements.get('content').innerHTML, /请输入有效的 HTTP 或 HTTPS 服务地址/)
+  assert.equal(settingsApi.requests.some(request => request.url === '/api/settings/test'), false)
+
+  setSettingsInput(booted, 'tts', 'baseUrl', 'http://localhost:9000/v1')
+  setSettingsInput(booted, 'tts', 'model', 'tts-local')
+  setSettingsInput(booted, 'tts', 'voice', 'zh-CN')
+  setSettingsInput(booted, 'tts', 'apiKey', 'test-key')
+  clickDataAction(booted, { action: 'test-settings', model: 'tts' })
+  await settle()
+  const tested = settingsApi.requests.find(request => request.url === '/api/settings/test')
+  assert.ok(tested)
+  assert.equal(tested.body.model, 'tts')
+  assert.equal(tested.body.values.baseUrl, 'http://localhost:9000/v1')
+  assert.equal(tested.body.values.model, 'tts-local')
+  assert.equal(tested.body.values.voice, 'zh-CN')
+  assert.equal(tested.body.values.apiKey, 'test-key')
+  assert.match(elements.get('content').innerHTML, /连接测试成功/)
+
+  setSettingsInput(booted, 'chat', 'userPrompt', '缺少占位符', true)
+  submitSettings(booted)
+  assert.match(elements.get('content').innerHTML, /必须包含 \{\{transcript\}\}/)
+  assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
+})
+
+test('TTS provider select lists MIMO first, applies presets, and tests the selected format', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  const initial = elements.get('content').innerHTML
+  assert.ok(initial.indexOf('value="mimo"') < initial.indexOf('value="openai"'))
+  assert.match(initial, /value="openai" selected>OpenAI 兼容/)
+  assert.doesNotMatch(initial, /id="settings-tts-stylePrompt"/)
+
+  selectTtsProvider(booted, 'mimo')
+  const mimo = elements.get('content').innerHTML
+  assert.match(mimo, /value="mimo" selected>小米 MIMO/)
+  assert.match(mimo, /id="settings-tts-baseUrl"[^>]*value="https:\/\/api\.xiaomimimo\.com\/v1"/)
+  assert.match(mimo, /id="settings-tts-model"[^>]*value="mimo-v2\.5-tts"/)
+  assert.match(mimo, /id="settings-tts-voice"[\s\S]*?value="Chloe" selected>Chloe/)
+  assert.match(mimo, /id="settings-tts-stylePrompt"/)
+  const voiceSelect = mimo.match(/<select id="settings-tts-voice"[\s\S]*?<\/select>/)[0]
+  assert.deepEqual(
+    [...voiceSelect.matchAll(/<option value="([^"]*)"/g)].map(match => match[1]),
+    ['mimo_default', '冰糖', '茉莉', '苏打', '白桦', 'Mia', 'Chloe', 'Milo', 'Dean'],
+  )
+
+  clickDataAction(booted, { action: 'test-settings', model: 'tts' })
+  await settle()
+  const tested = settingsApi.requests.find(request => request.url === '/api/settings/test')
+  assert.equal(tested.body.values.provider, 'mimo')
+  assert.equal(tested.body.values.baseUrl, 'https://api.xiaomimimo.com/v1')
+  assert.equal(tested.body.values.model, 'mimo-v2.5-tts')
+
+  selectTtsProvider(booted, 'openai')
+  assert.match(elements.get('content').innerHTML, /id="settings-tts-baseUrl"[^>]*value=""/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="settings-tts-stylePrompt"/)
+  selectTtsProvider(booted, 'mimo')
+  selectTtsVoice(booted, 'mimo_default')
+  submitSettings(booted)
+  await settle()
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body.models.tts)), {
+    provider: 'mimo',
+    baseUrl: 'https://api.xiaomimimo.com/v1',
+    model: 'mimo-v2.5-tts',
+    voice: 'mimo_default',
+  })
+})
+
+test('model settings retry loading and require confirmation before resetting overrides', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, settingsServer: { getFailures: 1 } })
+  const { elements, settingsApi, listeners } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /无法加载模型设置/)
+  clickDataAction(booted, { action: 'retry-settings' })
+  await settle()
+  assert.match(elements.get('content').innerHTML, /模型设置/)
+
+  clickDataAction(booted, { action: 'request-reset-settings' })
+  assert.match(elements.get('content').innerHTML, /恢复环境变量配置？/)
+  listeners.keydown({ target: elements.get('tab-settings'), key: 'Escape', preventDefault() {}, stopPropagation() {} })
+  assert.doesNotMatch(elements.get('content').innerHTML, /恢复环境变量配置？/)
+  assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), false)
+
+  clickDataAction(booted, { action: 'request-reset-settings' })
+  clickDataAction(booted, { action: 'confirm-reset-settings' })
+  await settle()
+  assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), true)
+  assert.match(elements.get('notice-area').innerHTML, /已恢复环境变量配置/)
+})
+
+test('translation tests include unsaved chat fallbacks and chat edits invalidate their result', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  setSettingsInput(booted, 'chat', 'model', 'unsaved-chat-model')
+  setSettingsInput(booted, 'chat', 'apiKey', 'unsaved-chat-key')
+  clickDataAction(booted, { action: 'test-settings', model: 'translate' })
+  await settle()
+  const tested = settingsApi.requests.find(request => request.url === '/api/settings/test')
+  assert.equal(tested.body.model, 'translate')
+  assert.equal(tested.body.values.model, '')
+  assert.equal(tested.body.chatValues.model, 'unsaved-chat-model')
+  assert.equal(tested.body.chatValues.apiKey, 'unsaved-chat-key')
+  assert.match(elements.get('content').innerHTML, /连接测试成功/)
+
+  setSettingsInput(booted, 'chat', 'model', 'another-chat-model')
+  clickLanguage(booted)
+  assert.doesNotMatch(elements.get('content').innerHTML, /Connection test succeeded/)
+  assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
+})
+
+test('saving a changed model is not blocked by invalid unchanged provider defaults', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const snapshot = {
+    models: {
+      chat: { values: { userPrompt: 'invalid unchanged prompt' } },
+      tts: { values: { baseUrl: 'ftp://invalid-unchanged-provider' } },
+    },
+  }
+  const booted = bootApp(null, { savedTabs, settingsServer: { snapshot } })
+  const { elements, settingsApi } = booted
+  await settle()
+  setSettingsInput(booted, 'asr', 'model', 'new-asr-model')
+  submitSettings(booted)
+  await settle()
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.ok(saved)
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), { models: { asr: { model: 'new-asr-model' } } })
+  assert.match(elements.get('notice-area').innerHTML, /模型设置已保存/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="inline-error settings-form-error"/)
 })
 
 test('download tab badge counts only queued and running jobs', async () => {

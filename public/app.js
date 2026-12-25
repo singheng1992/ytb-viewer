@@ -5,9 +5,26 @@
   const I18n = globalThis.YtbI18n
   const Channels = globalThis.YtbChannels
   const t = (key, params) => I18n.t(key, params)
-  const TAB_ORDER = ['channels', 'download', 'library', 'search']
+  const TAB_ORDER = ['channels', 'download', 'library', 'search', 'settings']
   const LIBRARY_TYPES = ['video', 'audio']
   const SEARCH_TYPES = [['all', 'search.typeAll'], ['video', 'search.typeVideo'], ['audio', 'search.typeAudio']]
+  const SETTINGS_FIELDS = Object.freeze({
+    asr: ['baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
+    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
+    translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
+    tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
+  })
+  const SETTINGS_MODEL_ORDER = Object.freeze(Object.keys(SETTINGS_FIELDS))
+  const SETTINGS_FIELD_LIMITS = Object.freeze({
+    provider: 32, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
+    prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
+    stylePrompt: 8192,
+  })
+  const TTS_PROVIDER_PRESETS = Object.freeze({
+    mimo: Object.freeze({ baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-tts', voice: 'Chloe' }),
+    openai: Object.freeze({ baseUrl: 'https://api.openai.com/v1', model: 'tts-1', voice: 'alloy' }),
+  })
+  const MIMO_VOICES = Object.freeze(['mimo_default', '冰糖', '茉莉', '苏打', '白桦', 'Mia', 'Chloe', 'Milo', 'Dean'])
   const TAB_STORAGE_KEY = 'ytb-viewer-tabs'
   const LEGACY_CHANNELS_STORAGE_KEY = 'ytb-viewer-favorite-channels'
   const THEME_STORAGE_KEY = 'ytb-viewer-theme'
@@ -22,6 +39,7 @@
     tabDownload: document.getElementById('tab-download'),
     tabLibrary: document.getElementById('tab-library'),
     tabSearch: document.getElementById('tab-search'),
+    tabSettings: document.getElementById('tab-settings'),
     libraryCount: document.getElementById('library-count'),
     downloadCount: document.getElementById('download-count'),
     themeToggle: document.getElementById('theme-toggle'),
@@ -33,6 +51,7 @@
     tabDownloadLabel: document.getElementById('tab-download-label'),
     tabLibraryLabel: document.getElementById('tab-library-label'),
     tabSearchLabel: document.getElementById('tab-search-label'),
+    tabSettingsLabel: document.getElementById('tab-settings-label'),
     initialLoading: document.getElementById('initial-loading'),
   }
 
@@ -151,6 +170,19 @@
       total: 0,
       truncated: false,
       run: 0,
+    },
+    settings: {
+      status: 'idle',
+      error: null,
+      models: null,
+      drafts: null,
+      saving: false,
+      testing: null,
+      resetting: false,
+      confirmReset: false,
+      formError: null,
+      tests: {},
+      ttsProviderDrafts: new Map(),
     },
   }
 
@@ -322,6 +354,7 @@
     els.tabDownloadLabel.textContent = t('nav.download')
     els.tabLibraryLabel.textContent = t('nav.library')
     els.tabSearchLabel.textContent = t('nav.search')
+    els.tabSettingsLabel.textContent = t('nav.settings')
     if (els.initialLoading) els.initialLoading.textContent = t('common.loading')
     updateLanguageToggle()
     updateThemeToggle()
@@ -421,8 +454,9 @@
     const key = active.dataset ? active.dataset.focus : null
     if (!key) return null
     const info = { key }
-    if (active instanceof HTMLInputElement
-      && (active.type === 'text' || active.type === 'url' || active.type === 'search')) {
+    if ((active instanceof HTMLInputElement
+      && (active.type === 'text' || active.type === 'url' || active.type === 'search' || active.type === 'password'))
+      || active instanceof HTMLTextAreaElement) {
       try {
         info.start = active.selectionStart
         info.end = active.selectionEnd
@@ -449,7 +483,7 @@
     const target = focusByKey(info.key)
     if (!target) return
     if (info.selection === 'end' && typeof target.setSelectionRange === 'function'
-      && target instanceof HTMLInputElement) {
+      && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
       try {
         const end = target.value.length
         target.setSelectionRange(end, end)
@@ -460,7 +494,7 @@
     }
     if (typeof info.start === 'number' && typeof info.end === 'number'
       && typeof target.setSelectionRange === 'function'
-      && target instanceof HTMLInputElement) {
+      && (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)) {
       try {
         target.setSelectionRange(info.start, info.end)
       } catch {
@@ -524,7 +558,7 @@
   function updateHeader() {
     updateThemeToggle()
     updateLanguageToggle()
-    const tabs = { channels: els.tabChannels, download: els.tabDownload, library: els.tabLibrary, search: els.tabSearch }
+    const tabs = { channels: els.tabChannels, download: els.tabDownload, library: els.tabLibrary, search: els.tabSearch, settings: els.tabSettings }
     for (const [name, element] of Object.entries(tabs)) {
       const selected = state.tab === name
       element.setAttribute('aria-selected', selected ? 'true' : 'false')
@@ -575,7 +609,9 @@
       ? renderChannelsTab()
       : state.tab === 'download'
         ? renderDownloadTab()
-        : renderMediaTab()
+        : state.tab === 'settings'
+          ? renderSettingsTab()
+          : renderMediaTab()
     const selectAll = document.getElementById('select-all')
     if (selectAll instanceof HTMLInputElement) selectAll.indeterminate = someSelected()
     if (focusInfo) restoreFocus(focusInfo)
@@ -1169,6 +1205,415 @@
     } finally {
       state.channelSyncing = false
       render({ key: 'sync-channels' })
+    }
+  }
+
+  function settingsBusy() {
+    return state.settings.saving || state.settings.testing !== null || state.settings.resetting
+  }
+
+  function normalizeSettingsSnapshot(data) {
+    const models = {}
+    for (const [model, fields] of Object.entries(SETTINGS_FIELDS)) {
+      const source = data && data.models && data.models[model]
+      const values = {}
+      for (const field of fields) {
+        const value = source && source.values && source.values[field]
+        values[field] = typeof value === 'string'
+          ? value
+          : model === 'tts' && field === 'provider' ? 'openai' : ''
+        if (model === 'tts' && field === 'voice' && values[field] === '') {
+          values[field] = values.provider === 'mimo' ? 'Chloe' : 'alloy'
+        }
+      }
+      models[model] = {
+        values,
+        apiKeySet: source?.apiKeySet === true,
+        apiKeyStored: source?.apiKeyStored === true,
+        overridden: Array.isArray(source?.overridden)
+          ? source.overridden.filter(field => fields.includes(field))
+          : [],
+      }
+    }
+    return models
+  }
+
+  function installSettingsSnapshot(data) {
+    const models = normalizeSettingsSnapshot(data)
+    state.settings.models = models
+    state.settings.drafts = Object.fromEntries(SETTINGS_MODEL_ORDER.map(model => [
+      model,
+      { ...models[model].values },
+    ]))
+    state.settings.ttsProviderDrafts = new Map()
+  }
+
+  function settingsPatch() {
+    if (!state.settings.models || !state.settings.drafts) return {}
+    const patch = {}
+    for (const [model, fields] of Object.entries(SETTINGS_FIELDS)) {
+      const values = {}
+      const draft = state.settings.drafts[model]
+      const saved = state.settings.models[model].values
+      for (const field of fields) {
+        const value = draft[field]
+        if (field === 'apiKey') {
+          if (value.trim() !== '') values.apiKey = value
+        } else if (value !== saved[field]) {
+          values[field] = value
+        }
+      }
+      if (Object.keys(values).length > 0) patch[model] = values
+    }
+    return patch
+  }
+
+  function settingsDirty() {
+    return Object.keys(settingsPatch()).length > 0
+  }
+
+  function settingsHasOverrides() {
+    return state.settings.models !== null
+      && SETTINGS_MODEL_ORDER.some(model => state.settings.models[model].overridden.length > 0)
+  }
+
+  function updateSettingsSaveButtons() {
+    const disabled = settingsBusy() || !settingsDirty()
+    for (const button of document.querySelectorAll('.settings-save')) button.disabled = disabled
+    const unsaved = document.getElementById('settings-unsaved')
+    if (unsaved) unsaved.hidden = !settingsDirty()
+    const reset = document.getElementById('settings-reset')
+    if (reset) reset.disabled = settingsBusy() || (!settingsDirty() && !settingsHasOverrides())
+  }
+
+  function invalidateSettingsTests(model) {
+    const invalidatedTests = model === 'chat' ? ['chat', 'translate'] : [model]
+    for (const invalidated of invalidatedTests) {
+      delete state.settings.tests[invalidated]
+      const testStatus = document.getElementById(`settings-test-status-${invalidated}`)
+      if (testStatus) testStatus.innerHTML = ''
+    }
+  }
+
+  function changeTtsProvider(provider) {
+    if (!TTS_PROVIDER_PRESETS[provider] || !state.settings.drafts || settingsBusy()) return
+    const current = state.settings.drafts.tts.provider
+    if (current === provider) return
+    state.settings.ttsProviderDrafts.set(current, { ...state.settings.drafts.tts })
+    const cached = state.settings.ttsProviderDrafts.get(provider)
+    state.settings.drafts.tts = cached
+      ? { ...cached, provider }
+      : { ...state.settings.drafts.tts, ...TTS_PROVIDER_PRESETS[provider], provider, apiKey: '' }
+    state.settings.formError = null
+    invalidateSettingsTests('tts')
+    render({ key: 'settings-tts-provider' })
+  }
+
+  function visibleSettingsFields(model) {
+    if (model === 'tts' && state.settings.drafts.tts.provider !== 'mimo') {
+      return SETTINGS_FIELDS[model].filter(field => field !== 'stylePrompt')
+    }
+    return SETTINGS_FIELDS[model]
+  }
+
+  function settingsFieldHint(model, field) {
+    if (field === 'apiKey') {
+      const providerChanged = model === 'tts'
+        && state.settings.drafts.tts.provider !== state.settings.models.tts.values.provider
+      if (providerChanged) return t('settings.apiKeyHint')
+      if (state.settings.models[model].apiKeyStored) return t('settings.apiKeyStoredHint')
+      if (state.settings.models[model].apiKeySet) return t('settings.apiKeyEnvironmentHint')
+      return t('settings.apiKeyHint')
+    }
+    if (field === 'responseFormat') return t('settings.responseFormatHint')
+    if (field === 'prompt') return t('settings.promptHint')
+    if (field === 'systemPrompt') return t('settings.systemPromptHint')
+    if (field === 'userPrompt') return t('settings.userPromptHint')
+    if (field === 'provider') return t('settings.providerHint')
+    if (field === 'stylePrompt') return t('settings.stylePromptHint')
+    if (model === 'translate' && field !== 'apiKey') return t('settings.translateFallbackHint')
+    return ''
+  }
+
+  function renderSettingsField(model, field) {
+    const id = `settings-${model}-${field}`
+    const value = state.settings.drafts[model][field]
+    const hint = settingsFieldHint(model, field)
+    const hintId = hint ? `${id}-hint` : ''
+    const secret = field === 'apiKey'
+    const multiline = field === 'prompt' || field === 'systemPrompt' || field === 'userPrompt' || field === 'stylePrompt'
+    const examples = { asr: 'whisper-1', chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
+    const ttsProvider = model === 'tts' ? state.settings.drafts.tts.provider : null
+    let placeholder = ''
+    if (field === 'baseUrl') placeholder = ttsProvider === 'mimo' ? TTS_PROVIDER_PRESETS.mimo.baseUrl : 'https://api.openai.com/v1'
+    if (field === 'model') placeholder = ttsProvider === 'mimo' ? TTS_PROVIDER_PRESETS.mimo.model : examples[model]
+    if (field === 'voice') placeholder = ttsProvider === 'mimo' ? 'Chloe' : 'alloy'
+    if (field === 'responseFormat') placeholder = 'verbose_json / json'
+    const providerChanged = model === 'tts'
+      && state.settings.drafts.tts.provider !== state.settings.models.tts.values.provider
+    if (secret) placeholder = t(!providerChanged && state.settings.models[model].apiKeySet ? 'settings.apiKeyReplace' : 'settings.apiKeyPlaceholder')
+    if (model === 'tts' && field === 'voice' && ttsProvider === 'mimo') {
+      const voices = MIMO_VOICES.includes(value) || !value ? MIMO_VOICES : [...MIMO_VOICES, value]
+      return `
+        <div class="settings-field settings-field-voice">
+          <label class="field-label" for="${id}">${escapeHtml(t('settings.voice'))}</label>
+          <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}">
+            ${voices.map(voice => `<option value="${escapeHtml(voice)}"${value === voice ? ' selected' : ''}>${escapeHtml(voice)}</option>`).join('')}
+          </select>
+        </div>
+      `
+    }
+    if (field === 'provider') {
+      return `
+        <div class="settings-field settings-field-provider">
+          <label class="field-label" for="${id}">${escapeHtml(t('settings.provider'))}</label>
+          <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}" aria-describedby="${hintId}">
+            ${['mimo', 'openai'].map(option => `<option value="${option}"${value === option ? ' selected' : ''}>${escapeHtml(t(option === 'mimo' ? 'settings.providerMimo' : 'settings.providerOpenAI'))}</option>`).join('')}
+          </select>
+          <p class="hint" id="${hintId}">${escapeHtml(hint)}</p>
+        </div>
+      `
+    }
+    const shared = `id="${id}" class="settings-input${multiline ? ' settings-textarea' : ''}" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}" maxlength="${SETTINGS_FIELD_LIMITS[field]}" spellcheck="false"${hintId ? ` aria-describedby="${hintId}"` : ''}${placeholder ? ` placeholder="${escapeHtml(placeholder)}"` : ''}`
+    const control = multiline
+      ? `<textarea ${shared} rows="${field === 'prompt' ? 3 : 4}">${escapeHtml(value)}</textarea>`
+      : `<input ${shared} type="${secret ? 'password' : field === 'baseUrl' ? 'url' : 'text'}"${field === 'baseUrl' ? ' inputmode="url"' : ''} autocomplete="${secret ? 'new-password' : 'off'}" autocapitalize="none" value="${escapeHtml(value)}">`
+    return `
+      <div class="settings-field settings-field-${field}">
+        <label class="field-label" for="${id}">${escapeHtml(t(`settings.${field}`))}</label>
+        ${control}
+        ${hint ? `<p class="hint" id="${hintId}">${escapeHtml(hint)}</p>` : ''}
+      </div>
+    `
+  }
+
+  function renderSettingsTestStatus(model) {
+    if (state.settings.testing === model) {
+      return `<p class="settings-test-running" role="status"><span class="spinner settings-spinner" aria-hidden="true"></span>${escapeHtml(t('settings.testing'))}</p>`
+    }
+    const result = state.settings.tests[model]
+    if (!result) return ''
+    if (result.status === 'success') {
+      return `<p class="settings-test-success" role="status">${escapeHtml(t('settings.testSuccess'))}</p>`
+    }
+    return `<p class="inline-error" role="alert">${escapeHtml(errorText(result.error))}</p>`
+  }
+
+  function renderSettingsCard(model) {
+    const busy = settingsBusy()
+    const customized = state.settings.models[model].overridden.length > 0
+    return `
+      <section class="card settings-card" aria-labelledby="settings-${model}-title">
+        <div class="settings-card-head">
+          <div>
+            <div class="settings-title-row">
+              <h2 class="section-title" id="settings-${model}-title">${escapeHtml(t(`settings.${model}.title`))}</h2>
+              <span class="settings-source${customized ? ' is-customized' : ''}">${escapeHtml(t(customized ? 'settings.sourceCustomized' : 'settings.sourceEnvironment'))}</span>
+            </div>
+            <p class="muted">${escapeHtml(t(`settings.${model}.description`))}</p>
+          </div>
+        </div>
+        <fieldset class="settings-fields"${busy ? ' disabled' : ''}>
+          <div class="settings-grid">
+            ${visibleSettingsFields(model).map(field => renderSettingsField(model, field)).join('')}
+          </div>
+          <div class="settings-card-footer">
+            <p class="hint">${escapeHtml(t('settings.testHint'))}</p>
+            <button type="button" class="btn btn-secondary" data-action="test-settings" data-model="${model}" data-focus="settings-test-${model}"${busy ? ' disabled' : ''}>
+              ${escapeHtml(state.settings.testing === model ? t('settings.testing') : t('settings.test'))}
+            </button>
+          </div>
+          <div class="settings-test-status" id="settings-test-status-${model}">${renderSettingsTestStatus(model)}</div>
+        </fieldset>
+      </section>
+    `
+  }
+
+  function renderSettingsTab() {
+    if (state.settings.status === 'idle' || state.settings.status === 'loading') {
+      return `
+        <div class="state" role="status">
+          <span class="spinner" aria-hidden="true"></span>
+          <p>${escapeHtml(t('settings.loading'))}</p>
+        </div>
+      `
+    }
+    if (state.settings.status === 'error' || !state.settings.drafts) {
+      return `
+        <div class="state" role="alert">
+          <span class="state-icon">${ICONS.summary}</span>
+          <h2>${escapeHtml(t('settings.loadFailed'))}</h2>
+          <p>${escapeHtml(errorText(state.settings.error))}</p>
+          <button type="button" class="btn btn-secondary" data-action="retry-settings">${escapeHtml(t('common.retry'))}</button>
+        </div>
+      `
+    }
+    const busy = settingsBusy()
+    const dirty = settingsDirty()
+    return `
+      <form id="settings-form" class="settings-form" novalidate>
+        <section class="card settings-overview">
+          <div class="settings-overview-copy">
+            <div class="settings-title-row">
+              <h2 class="section-title">${escapeHtml(t('settings.title'))}</h2>
+              <span class="settings-unsaved" id="settings-unsaved"${dirty ? '' : ' hidden'}>${escapeHtml(t('settings.unsaved'))}</span>
+            </div>
+          </div>
+          <div class="settings-overview-actions">
+            <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
+            <button type="button" class="btn btn-ghost" id="settings-reset" data-action="request-reset-settings" data-focus="settings-reset"${busy || (!dirty && !settingsHasOverrides()) ? ' disabled' : ''}>${escapeHtml(t('settings.reset'))}</button>
+          </div>
+        </section>
+        <div class="settings-intro">
+          <p class="muted">${escapeHtml(t('settings.description'))}</p>
+          <p class="hint">${escapeHtml(t('settings.storage'))}</p>
+        </div>
+        ${state.settings.formError ? `<p class="inline-error settings-form-error" role="alert">${escapeHtml(messageText(state.settings.formError))}</p>` : ''}
+        ${state.settings.confirmReset ? `
+          <div class="settings-reset-confirm" role="alert">
+            <strong>${escapeHtml(t('settings.resetTitle'))}</strong>
+            <p>${escapeHtml(t('settings.resetBody'))}</p>
+            <div class="settings-reset-actions">
+              <button type="button" class="btn btn-danger-filled" data-action="confirm-reset-settings" data-focus="settings-reset-confirm">${escapeHtml(t('settings.resetConfirm'))}</button>
+              <button type="button" class="btn btn-secondary" data-action="cancel-reset-settings" data-focus="settings-reset-cancel">${escapeHtml(t('common.cancel'))}</button>
+            </div>
+          </div>
+        ` : ''}
+        ${SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
+        <div class="settings-bottom-actions">
+          <p class="hint">${escapeHtml(t('settings.saveHint'))}</p>
+          <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save-bottom"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
+        </div>
+      </form>
+    `
+  }
+
+  async function loadSettings() {
+    if (state.settings.status === 'loading' || state.settings.status === 'ready') return
+    state.settings.status = 'loading'
+    state.settings.error = null
+    if (state.tab === 'settings') render()
+    try {
+      const data = await api('/settings')
+      installSettingsSnapshot(data)
+      state.settings.status = 'ready'
+    } catch (error) {
+      state.settings.status = 'error'
+      state.settings.error = error
+    }
+    if (state.tab === 'settings') render()
+  }
+
+  function validateSettings(models) {
+    for (const [model, changed] of Object.entries(models)) {
+      const values = state.settings.drafts[model]
+      const baseUrl = values.baseUrl.trim()
+      if (Object.hasOwn(changed, 'baseUrl') && baseUrl) {
+        let parsed
+        try { parsed = new URL(baseUrl) } catch { parsed = null }
+        if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+          return { error: message('settings.invalidUrl'), focus: `settings-${model}-baseUrl` }
+        }
+      }
+      if (model === 'chat' && Object.hasOwn(changed, 'userPrompt')
+        && values.userPrompt.trim() && !values.userPrompt.includes('{{transcript}}')) {
+        return { error: message('settings.userPromptRequired'), focus: 'settings-chat-userPrompt' }
+      }
+    }
+    return null
+  }
+
+  async function saveSettings() {
+    if (settingsBusy() || !settingsDirty()) return
+    const patch = settingsPatch()
+    const invalid = validateSettings(patch)
+    if (invalid) {
+      state.settings.formError = invalid.error
+      render({ key: invalid.focus, selection: 'end' })
+      return
+    }
+    state.settings.saving = true
+    state.settings.confirmReset = false
+    state.settings.formError = null
+    clearNotice()
+    render({ key: 'settings-save' })
+    try {
+      const data = await api('/settings', putJson({ models: patch }))
+      installSettingsSnapshot(data)
+      state.settings.tests = {}
+      applyNotice('success', message('settings.saved'))
+    } catch (error) {
+      state.settings.formError = errorMessage(error)
+    } finally {
+      state.settings.saving = false
+      if (state.tab === 'settings') render({ key: 'settings-save' })
+      else renderChrome()
+    }
+  }
+
+  async function testSettingsModel(model) {
+    if (!SETTINGS_MODEL_ORDER.includes(model) || settingsBusy()) return
+    const values = { ...state.settings.drafts[model] }
+    const invalid = validateSettings({ [model]: values })
+    if (invalid) {
+      state.settings.formError = invalid.error
+      render({ key: invalid.focus, selection: 'end' })
+      return
+    }
+    state.settings.testing = model
+    state.settings.confirmReset = false
+    state.settings.formError = null
+    delete state.settings.tests[model]
+    clearNotice()
+    render({ key: `settings-test-${model}` })
+    try {
+      await api('/settings/test', postJson({
+        model,
+        values,
+        ...(model === 'translate' ? { chatValues: { ...state.settings.drafts.chat } } : {}),
+      }))
+      state.settings.tests[model] = { status: 'success' }
+      if (state.tab !== 'settings') applyNotice('success', message('settings.testSuccess'))
+    } catch (error) {
+      state.settings.tests[model] = { status: 'error', error }
+      if (state.tab !== 'settings') applyNotice('error', errorMessage(error))
+    } finally {
+      state.settings.testing = null
+      if (state.tab === 'settings') render({ key: `settings-test-${model}` })
+      else renderChrome()
+    }
+  }
+
+  function requestSettingsReset() {
+    if (settingsBusy()) return
+    state.settings.confirmReset = true
+    state.settings.formError = null
+    render({ key: 'settings-reset-confirm' })
+  }
+
+  function cancelSettingsReset() {
+    state.settings.confirmReset = false
+    render({ key: 'settings-reset' })
+  }
+
+  async function resetSettings() {
+    if (settingsBusy()) return
+    state.settings.resetting = true
+    state.settings.confirmReset = false
+    state.settings.formError = null
+    clearNotice()
+    render({ key: 'settings-reset' })
+    try {
+      const data = await api('/settings', { method: 'DELETE' })
+      installSettingsSnapshot(data)
+      state.settings.tests = {}
+      applyNotice('success', message('settings.resetDone'))
+    } catch (error) {
+      state.settings.formError = errorMessage(error)
+    } finally {
+      state.settings.resetting = false
+      if (state.tab === 'settings') render({ key: 'settings-reset' })
+      else renderChrome()
     }
   }
 
@@ -2120,6 +2565,14 @@
     }
   }
 
+  function putJson(body) {
+    return {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }
+  }
+
   async function loadVideos(initial) {
     if (initial) {
       state.videosStatus = 'loading'
@@ -2779,8 +3232,10 @@
     state.formError = null
     state.channelFormError = null
     state.channelFormErrorField = null
+    state.settings.confirmReset = false
     state.restoreScroll = 0
     render({ key: `tab-${next}` })
+    if (next === 'settings') void loadSettings()
   }
 
   function dismissNotice() {
@@ -2906,6 +3361,26 @@
       switchTab(target.dataset.tab)
       return
     }
+    if (action === 'retry-settings') {
+      void loadSettings()
+      return
+    }
+    if (action === 'test-settings') {
+      void testSettingsModel(target.dataset.model)
+      return
+    }
+    if (action === 'request-reset-settings') {
+      requestSettingsReset()
+      return
+    }
+    if (action === 'cancel-reset-settings') {
+      cancelSettingsReset()
+      return
+    }
+    if (action === 'confirm-reset-settings') {
+      void resetSettings()
+      return
+    }
     if (action === 'library-type') {
       switchLibraryType(target.dataset.libraryType)
       return
@@ -3006,6 +3481,11 @@
       void runSearch()
       return
     }
+    if (form.id === 'settings-form') {
+      event.preventDefault()
+      void saveSettings()
+      return
+    }
     if (form.id !== 'download-form') return
     event.preventDefault()
     void submitDownload(event.submitter?.value || 'video')
@@ -3013,7 +3493,16 @@
 
   function handleInput(event) {
     const target = event.target
-    if (!(target instanceof HTMLInputElement)) return
+    if (!(target instanceof HTMLInputElement) && !(target instanceof HTMLTextAreaElement)) return
+    if (target.dataset.settingModel && target.dataset.settingField) {
+      const model = target.dataset.settingModel
+      const field = target.dataset.settingField
+      if (!state.settings.drafts || !SETTINGS_FIELDS[model]?.includes(field) || settingsBusy()) return
+      state.settings.drafts[model][field] = target.value
+      invalidateSettingsTests(model)
+      updateSettingsSaveButtons()
+      return
+    }
     if (target.id === 'video-url') {
       state.url = target.value
       return
@@ -3056,6 +3545,19 @@
 
   function handleChange(event) {
     const target = event.target
+    if (target instanceof HTMLSelectElement) {
+      if (target.dataset.settingModel === 'tts' && target.dataset.settingField === 'provider') {
+        changeTtsProvider(target.value)
+      } else if (target.dataset.settingModel && target.dataset.settingField) {
+        const model = target.dataset.settingModel
+        const field = target.dataset.settingField
+        if (!state.settings.drafts || !SETTINGS_FIELDS[model]?.includes(field) || settingsBusy()) return
+        state.settings.drafts[model][field] = target.value
+        invalidateSettingsTests(model)
+        updateSettingsSaveButtons()
+      }
+      return
+    }
     if (!(target instanceof HTMLInputElement)) return
     if (target.id === 'select-all') {
       toggleAll(target.checked)
@@ -3095,6 +3597,12 @@
       event.preventDefault()
       event.stopPropagation()
       cancelDelete()
+      return
+    }
+    if (event.key === 'Escape' && state.settings.confirmReset && !state.settings.resetting) {
+      event.preventDefault()
+      event.stopPropagation()
+      cancelSettingsReset()
     }
   }
 
@@ -3142,4 +3650,5 @@
   void loadVideos(true)
   void pollJobs()
   void loadChannels()
+  if (state.tab === 'settings') void loadSettings()
 })()

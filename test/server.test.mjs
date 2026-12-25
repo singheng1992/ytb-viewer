@@ -160,9 +160,11 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(html, /src="\/app\.js"/)
     assert.match(html, /id="tab-channels"/)
     assert.match(html, /data-tab="channels"/)
-    assert.match(html, /id="tab-channels"[\s\S]*id="tab-download"[\s\S]*id="tab-library"[\s\S]*id="tab-search"/)
+    assert.match(html, /id="tab-channels"[\s\S]*id="tab-download"[\s\S]*id="tab-library"[\s\S]*id="tab-search"[\s\S]*id="tab-settings"/)
     assert.match(html, /id="tab-search"/)
     assert.match(html, /data-tab="search"/)
+    assert.match(html, /id="tab-settings"/)
+    assert.match(html, /data-tab="settings"/)
     assert.match(html, /id="theme-toggle"/)
     assert.match(html, /data-action="toggle-theme"/)
     assert.match(html, /src="\/theme\.js"/)
@@ -222,7 +224,15 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(source, /function migrateLegacyChannels\(/)
     assert.match(source, /localStorage\.removeItem\(LEGACY_CHANNELS_STORAGE_KEY\)/)
     assert.match(source, /\/channels\/sync/)
-    assert.match(source, /\['channels', 'download', 'library', 'search'\]/)
+    assert.match(source, /\['channels', 'download', 'library', 'search', 'settings'\]/)
+    assert.match(source, /id="settings-form"/)
+    assert.match(source, /function saveSettings\(/)
+    assert.match(source, /function testSettingsModel\(/)
+    assert.match(source, /function resetSettings\(/)
+    assert.match(source, /data-action="test-settings"/)
+    assert.match(source, /data-action="confirm-reset-settings"/)
+    assert.match(source, /api\('\/settings', putJson/)
+    assert.match(source, /api\('\/settings\/test', postJson/)
     assert.match(source, /download\.supported/)
     assert.match(source, /download\.submitVideo/)
     assert.match(source, /download\.submitAudio/)
@@ -288,6 +298,9 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.doesNotMatch(css, /\.channel-fields/)
     assert.match(css, /\.channel-cloud/)
     assert.match(css, /\.channel-card-head/)
+    assert.match(css, /\.settings-card/)
+    assert.match(css, /\.settings-textarea/)
+    assert.match(css, /\.settings-overview\s*\{[\s\S]*?position:\s*sticky[\s\S]*?top:\s*0[\s\S]*?\}/)
 
     const health = await (await fetch(`${app.url}/api/health`)).json()
     assert.equal(health.ok, true)
@@ -812,6 +825,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     app.app.options.translateBaseUrl = baseUrl
     app.app.options.translateApiKey = 'tr-key'
     app.app.options.translateModel = 'translator'
+    app.app.options.translateSystemPrompt = '自定义翻译提示词：保留编号。'
     const savedEvents = await readEvents(await fetch(`${app.url}/api/videos/audio-b/dub`, { method: 'POST' }))
     assert.equal(savedEvents.at(-1).type, 'done')
     assert.equal(savedEvents.at(-1).audio.id, 'dub-audio-b')
@@ -820,6 +834,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(dedicated.url, '/v1/chat/completions')
     assert.equal(dedicated.headers.authorization, 'Bearer tr-key')
     assert.equal(JSON.parse(dedicated.body.toString('utf8')).model, 'translator')
+    assert.equal(JSON.parse(dedicated.body.toString('utf8')).messages[0].content, '自定义翻译提示词：保留编号。')
     // A line the model dropped falls back to its original text.
     assert.deepEqual(savedEvents.filter(event => event.type === 'translation'), [
       { type: 'translation', index: 0, text: '保存的第一句。' },

@@ -23,6 +23,10 @@
  * - `GET    /api/videos/:id/stream` (HTTP Range supported)
  * - `POST   /api/videos/:id/audio` (convert a library video to MP3)
  * - `POST   /api/videos/:id/summary` (NDJSON transcript and summary stream)
+ * - `GET    /api/settings` (effective model settings for the web form)
+ * - `PUT    /api/settings` (save model overrides to data/settings.json)
+ * - `DELETE /api/settings` (drop overrides and fall back to environment variables)
+ * - `POST   /api/settings/test` (test a model provider with unsaved form values)
  *
  * yt-dlp and ffmpeg are installed in the container image instead of being
  * downloaded at runtime. The server has no npm dependencies; Node's built-in
@@ -54,6 +58,10 @@ const PUBLIC_DIR = path.join(HERE, 'public')
 const API_PREFIX = '/api/'
 const DEFAULT_YTDLP_ARGS = ['--js-runtimes', 'node']
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
+const DEFAULT_MIMO_BASE_URL = 'https://api.xiaomimimo.com/v1'
+const DEFAULT_MIMO_MODEL = 'mimo-v2.5-tts'
+const DEFAULT_MIMO_STYLE_PROMPT = '自然、清晰、稳定地朗读。'
+const TTS_PROVIDERS = new Set(['mimo', 'openai'])
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
@@ -61,14 +69,16 @@ const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户
 const MODEL_SETTING_FIELDS = Object.freeze({
   asr: ['baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
   chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
-  translate: ['baseUrl', 'apiKey', 'model'],
-  tts: ['baseUrl', 'apiKey', 'model', 'voice'],
+  translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
+  tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
 })
 const MODEL_SETTING_LIMITS = {
-  baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
+  provider: 32, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
   prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
+  stylePrompt: 8192,
 }
 const MODEL_TEST_TIMEOUT_MS = 30_000
+const SETTINGS_BODY_LIMIT = 256 * 1024
 // Long transcripts are translated in batches and synthesized in limited parallel requests.
 const TRANSLATE_BATCH_SEGMENTS = 40
 const TRANSLATE_BATCH_CHARS = 3000
@@ -301,6 +311,7 @@ function resolveOptions(overrides = {}) {
   const port = Number.isInteger(Number(rawPort)) && Number(rawPort) >= 0 && Number(rawPort) <= 65535
     ? Number(rawPort)
     : 3000
+  const ttsProvider = overrides.ttsProvider ?? env.TTS_PROVIDER ?? 'openai'
   return {
     dataDir: path.resolve(overrides.dataDir ?? env.DATA_DIR ?? './data'),
     host: overrides.host ?? env.HOST ?? '0.0.0.0',
@@ -332,10 +343,13 @@ function resolveOptions(overrides = {}) {
     translateBaseUrl: overrides.translateBaseUrl ?? env.TRANSLATE_BASE_URL ?? '',
     translateApiKey: overrides.translateApiKey ?? env.TRANSLATE_API_KEY ?? '',
     translateModel: overrides.translateModel ?? env.TRANSLATE_MODEL ?? '',
+    translateSystemPrompt: overrides.translateSystemPrompt ?? env.TRANSLATE_SYSTEM_PROMPT ?? DEFAULT_TRANSLATE_SYSTEM_PROMPT,
+    ttsProvider,
     ttsBaseUrl: overrides.ttsBaseUrl ?? env.TTS_BASE_URL ?? '',
     ttsApiKey: overrides.ttsApiKey ?? env.TTS_API_KEY ?? '',
     ttsModel: overrides.ttsModel ?? env.TTS_MODEL ?? '',
-    ttsVoice: overrides.ttsVoice ?? env.TTS_VOICE ?? 'alloy',
+    ttsVoice: overrides.ttsVoice ?? env.TTS_VOICE ?? '',
+    ttsStylePrompt: overrides.ttsStylePrompt ?? env.TTS_STYLE_PROMPT ?? DEFAULT_MIMO_STYLE_PROMPT,
     logger: overrides.logger ?? console,
   }
 }
@@ -407,6 +421,150 @@ function silentWavBuffer(seconds = 0.3) {
   buffer.write('data', 36)
   buffer.writeUInt32LE(dataSize, 40)
   return buffer
+}
+
+function asrResponseFormat(model, configured) {
+  const format = typeof configured === 'string' ? configured.trim() : ''
+  return format || (model.startsWith('gpt-4o') ? 'json' : 'verbose_json')
+}
+
+function modelOptionKey(model, field) {
+  return `${model}${field[0].toUpperCase()}${field.slice(1)}`
+}
+
+function normalizeStoredSettings(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new AppError('settings_corrupt', null, 500)
+  }
+  const models = parsed.models
+  if (!models || typeof models !== 'object' || Array.isArray(models)) {
+    throw new AppError('settings_corrupt', null, 500)
+  }
+  const stored = {}
+  for (const [model, fields] of Object.entries(MODEL_SETTING_FIELDS)) {
+    const source = models[model]
+    if (!source || typeof source !== 'object' || Array.isArray(source)) continue
+    const values = {}
+    for (const field of fields) {
+      if (typeof source[field] === 'string') values[field] = source[field]
+    }
+    if (Object.keys(values).length > 0) stored[model] = values
+  }
+  return stored
+}
+
+function validateBaseUrl(value, label) {
+  let parsed = null
+  try {
+    parsed = new URL(value)
+  } catch {
+    parsed = null
+  }
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+    throw new AppError('bad_request', `${label} 必须是 http 或 https 地址`)
+  }
+}
+
+// Merges a settings patch into the stored overrides. Blank keys keep the saved
+// secret; blank URLs, models, voices, and formats fall back to the environment.
+function mergeStoredSettings(current, modelsInput, environmentTtsProvider) {
+  if (!modelsInput || typeof modelsInput !== 'object' || Array.isArray(modelsInput)) {
+    throw new AppError('bad_request', 'settings.models must be an object')
+  }
+  for (const model of Object.keys(modelsInput)) {
+    if (!Object.hasOwn(MODEL_SETTING_FIELDS, model)) throw new AppError('bad_request', `unknown model ${model}`)
+  }
+  const next = {}
+  for (const [model, fields] of Object.entries(MODEL_SETTING_FIELDS)) {
+    const merged = { ...(current[model] || {}) }
+    const input = modelsInput[model]
+    if (input !== undefined) {
+      if (!input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new AppError('bad_request', `settings.models.${model} must be an object`)
+      }
+      for (const field of fields) {
+        if (!Object.hasOwn(input, field)) continue
+        const raw = input[field]
+        if (typeof raw !== 'string') {
+          throw new AppError('bad_request', `settings.models.${model}.${field} must be a string`)
+        }
+        const value = raw.trim()
+        if (value.length > MODEL_SETTING_LIMITS[field]) {
+          throw new AppError('bad_request', `settings.models.${model}.${field} is too long`)
+        }
+        const label = `settings.models.${model}.${field}`
+        if (field === 'apiKey') {
+          if (value !== '') merged.apiKey = value
+          continue
+        }
+        if (field === 'baseUrl') {
+          if (value === '') delete merged.baseUrl
+          else {
+            validateBaseUrl(value, label)
+            merged.baseUrl = value
+          }
+          continue
+        }
+        if (field === 'userPrompt') {
+          if (value === '') delete merged.userPrompt
+          else if (!value.includes('{{transcript}}')) {
+            throw new AppError('bad_request', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
+          } else {
+            merged.userPrompt = value
+          }
+          continue
+        }
+        if (field === 'provider' && value !== '' && !TTS_PROVIDERS.has(value)) {
+          throw new AppError('bad_request', `${label} 必须是 mimo 或 openai`)
+        }
+        if (field === 'systemPrompt' || field === 'prompt') {
+          merged[field] = value
+          continue
+        }
+        if (value === '') delete merged[field]
+        else merged[field] = value
+      }
+      if (model === 'tts' && Object.hasOwn(input, 'provider')) {
+        const previousProvider = current.tts?.provider ?? environmentTtsProvider
+        const nextProvider = input.provider.trim() || environmentTtsProvider
+        const replacesKey = typeof input.apiKey === 'string' && input.apiKey.trim() !== ''
+        // Never carry an old service's key into a newly selected service.
+        if (nextProvider !== previousProvider && !replacesKey) delete merged.apiKey
+      }
+    }
+    if (Object.keys(merged).length > 0) next[model] = merged
+  }
+  return next
+}
+
+// Applies unsaved form values for a connectivity test without storing them.
+function applyModelOverrides(config, model, values) {
+  if (values === undefined) return
+  if (!values || typeof values !== 'object' || Array.isArray(values)) {
+    throw new AppError('bad_request', 'settings values must be an object')
+  }
+  for (const field of MODEL_SETTING_FIELDS[model]) {
+    if (!Object.hasOwn(values, field)) continue
+    const raw = values[field]
+    if (typeof raw !== 'string') throw new AppError('bad_request', `settings values.${field} must be a string`)
+    const value = raw.trim()
+    if (value.length > MODEL_SETTING_LIMITS[field]) {
+      throw new AppError('bad_request', `settings values.${field} is too long`)
+    }
+    if (field === 'apiKey') {
+      if (value !== '') config[modelOptionKey(model, field)] = value
+      continue
+    }
+    if (value === '' && field !== 'systemPrompt' && field !== 'prompt') continue
+    if (field === 'baseUrl') validateBaseUrl(value, `settings values.${field}`)
+    if (field === 'provider' && !TTS_PROVIDERS.has(value)) {
+      throw new AppError('bad_request', 'settings values.provider must be mimo or openai')
+    }
+    if (field === 'userPrompt' && !value.includes('{{transcript}}')) {
+      throw new AppError('bad_request', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
+    }
+    config[modelOptionKey(model, field)] = value
+  }
 }
 
 function normalizeSearchText(value) {
@@ -603,6 +761,7 @@ export function createApp(overrides = {}) {
   const channelDirectCooldown = new Map()
   const channelAvatarAttempts = new Map()
   let channelAvatarBackfill = null
+  let settingsCache = null
   const queue = []
   let activeCount = 0
   let jobSequence = 0
@@ -723,6 +882,82 @@ export function createApp(overrides = {}) {
     }
   }
 
+  function settingsPath() {
+    return path.join(dirsOf().root, 'settings.json')
+  }
+
+  function readStoredSettings() {
+    if (settingsCache !== null) return settingsCache
+    const file = settingsPath()
+    let raw
+    try {
+      raw = readFileSync(file, 'utf8')
+    } catch (error) {
+      if (error && error.code === 'ENOENT') {
+        settingsCache = {}
+        return settingsCache
+      }
+      throw error
+    }
+    let parsed
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new AppError('settings_corrupt', null, 500)
+    }
+    settingsCache = normalizeStoredSettings(parsed)
+    return settingsCache
+  }
+
+  function writeStoredSettings(models) {
+    const file = settingsPath()
+    const temporary = `${file}.${process.pid}.tmp`
+    try {
+      writeFileSync(temporary, JSON.stringify({ version: 1, models }, null, 2), { encoding: 'utf8', mode: 0o600 })
+      renameSync(temporary, file)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+    settingsCache = models
+  }
+
+  // Stored settings override environment variables field by field.
+  function effectiveOptions() {
+    const config = { ...options }
+    const stored = readStoredSettings()
+    for (const [model, values] of Object.entries(stored)) {
+      applyModelOverrides(config, model, values)
+    }
+    if (stored.tts?.provider && stored.tts.provider !== options.ttsProvider && !stored.tts.apiKey) {
+      config.ttsApiKey = ''
+    }
+    return config
+  }
+
+  function settingsSnapshot() {
+    const config = effectiveOptions()
+    const stored = readStoredSettings()
+    const models = {}
+    for (const [model, fields] of Object.entries(MODEL_SETTING_FIELDS)) {
+      const values = {}
+      for (const field of fields) {
+        const raw = config[modelOptionKey(model, field)]
+        values[field] = field === 'apiKey' ? '' : (typeof raw === 'string' ? raw : '')
+        if (model === 'tts' && field === 'voice' && values[field] === '') {
+          values[field] = config.ttsProvider === 'mimo' ? 'Chloe' : 'alloy'
+        }
+      }
+      const key = config[modelOptionKey(model, 'apiKey')]
+      models[model] = {
+        values,
+        apiKeySet: typeof key === 'string' && key.trim() !== '',
+        apiKeyStored: Boolean(stored[model]?.apiKey),
+        overridden: Object.keys(stored[model] || {}),
+      }
+    }
+    return { models }
+  }
+
   function addChannelLocal(input) {
     const channel = validateChannelRecord(input)
     const channels = readChannels()
@@ -784,7 +1019,7 @@ export function createApp(overrides = {}) {
     }
   }
 
-  function saveRecognitionResult(id, transcript, summary) {
+  function saveRecognitionResult(id, transcript, summary, config = effectiveOptions()) {
     const file = summaryPath(id)
     const temporary = `${file}.${process.pid}.tmp`
     const saved = {
@@ -795,8 +1030,8 @@ export function createApp(overrides = {}) {
         : [{ start: null, end: null, text: transcript.text }],
       summary,
       updatedAt: new Date().toISOString(),
-      asrModel: options.asrModel,
-      chatModel: options.chatModel,
+      asrModel: config.asrModel,
+      chatModel: config.chatModel,
     }
     writeFileSync(temporary, JSON.stringify(saved, null, 2), 'utf8')
     renameSync(temporary, file)
@@ -1475,13 +1710,13 @@ export function createApp(overrides = {}) {
     return { job: publicJob(job) }
   }
 
-  async function readJsonBody(req) {
+  async function readJsonBody(req, limit = 64 * 1024) {
     const chunks = []
     let total = 0
     for await (const chunk of req) {
       const bytes = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
       total += bytes.length
-      if (total > 64 * 1024) throw new AppError('body_too_large', null, 413)
+      if (total > limit) throw new AppError('body_too_large', null, 413)
       chunks.push(bytes)
     }
     const raw = Buffer.concat(chunks).toString('utf8')
@@ -2272,24 +2507,21 @@ export function createApp(overrides = {}) {
     return target
   }
 
-  async function transcribeAudio(audioFile, endpoint, signal) {
-    if (typeof options.asrModel !== 'string' || options.asrModel.trim() === '') {
-      throw new AppError('asr_config')
-    }
+  async function transcribeAudio(audioFile, endpoint, signal, config = effectiveOptions()) {
+    const model = typeof config.asrModel === 'string' ? config.asrModel.trim() : ''
+    if (model === '') throw new AppError('asr_config')
     const form = new FormData()
-    const model = options.asrModel.trim()
-    const configuredFormat = typeof options.asrResponseFormat === 'string' ? options.asrResponseFormat.trim() : ''
-    const responseFormat = configuredFormat || (model.startsWith('gpt-4o') ? 'json' : 'verbose_json')
+    const responseFormat = asrResponseFormat(model, config.asrResponseFormat)
     form.append('file', await openAsBlob(audioFile, { type: 'audio/mpeg' }), 'audio.mp3')
     form.append('model', model)
     form.append('response_format', responseFormat)
-    const prompt = decodePrompt(options.asrPrompt).trim()
+    const prompt = decodePrompt(config.asrPrompt).trim()
     if (prompt) form.append('prompt', prompt)
     let response
     try {
       response = await fetch(endpoint, {
         method: 'POST',
-        headers: options.asrApiKey ? { authorization: `Bearer ${options.asrApiKey}` } : {},
+        headers: config.asrApiKey ? { authorization: `Bearer ${config.asrApiKey}` } : {},
         body: form,
         signal,
       })
@@ -2327,15 +2559,14 @@ export function createApp(overrides = {}) {
     return typeof content === 'string' ? content : ''
   }
 
-  async function streamChatSummary(record, transcript, endpoint, signal, onDelta) {
-    if (typeof options.chatModel !== 'string' || options.chatModel.trim() === '') {
-      throw new AppError('chat_config')
-    }
-    if (typeof options.chatUserPrompt !== 'string' || !options.chatUserPrompt.includes('{{transcript}}')) {
+  async function streamChatSummary(record, transcript, endpoint, signal, onDelta, config = effectiveOptions()) {
+    const model = typeof config.chatModel === 'string' ? config.chatModel.trim() : ''
+    if (model === '') throw new AppError('chat_config')
+    if (typeof config.chatUserPrompt !== 'string' || !config.chatUserPrompt.includes('{{transcript}}')) {
       throw new AppError('chat_config', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
     }
-    const systemPrompt = decodePrompt(options.chatSystemPrompt).trim()
-    const userPrompt = renderUserPrompt(options.chatUserPrompt, { title: record.title, transcript }).trim()
+    const systemPrompt = decodePrompt(config.chatSystemPrompt).trim()
+    const userPrompt = renderUserPrompt(config.chatUserPrompt, { title: record.title, transcript }).trim()
     const messages = [
       ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
       { role: 'user', content: userPrompt },
@@ -2347,10 +2578,10 @@ export function createApp(overrides = {}) {
         headers: {
           'content-type': 'application/json',
           accept: 'text/event-stream',
-          ...(options.chatApiKey ? { authorization: `Bearer ${options.chatApiKey}` } : {}),
+          ...(config.chatApiKey ? { authorization: `Bearer ${config.chatApiKey}` } : {}),
         },
         body: JSON.stringify({
-          model: options.chatModel.trim(),
+          model,
           stream: true,
           temperature: 0.2,
           messages,
@@ -2421,8 +2652,9 @@ export function createApp(overrides = {}) {
     const record = findVideo(id)
     if (!record) throw new AppError('not_found', null, 404)
     if (activeSummaryControllers.has(id)) throw new AppError('summary_active', null, 409)
-    const asrEndpoint = openAIEndpoint(options.asrBaseUrl, '/audio/transcriptions', 'asr_config')
-    const chatEndpoint = openAIEndpoint(options.chatBaseUrl, '/chat/completions', 'chat_config')
+    const config = effectiveOptions()
+    const asrEndpoint = openAIEndpoint(config.asrBaseUrl, '/audio/transcriptions', 'asr_config')
+    const chatEndpoint = openAIEndpoint(config.chatBaseUrl, '/chat/completions', 'chat_config')
     const dirs = dirsOf()
     const tmpDir = mkdtempSync(path.join(dirs.tmp, 'summary-'))
     const controller = new AbortController()
@@ -2446,7 +2678,7 @@ export function createApp(overrides = {}) {
     try {
       writeSummaryEvent(res, { type: 'status', phase: 'transcribing' })
       const audioFile = await prepareSummaryAudio(record, tmpDir, controller.signal)
-      const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal)
+      const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal, config)
       if (transcript.segments.length > 0) {
         for (const segment of transcript.segments) {
           writeSummaryEvent(res, { type: 'subtitle', ...segment })
@@ -2459,8 +2691,8 @@ export function createApp(overrides = {}) {
       await streamChatSummary(record, transcript.text, chatEndpoint, controller.signal, delta => {
         summary += delta
         writeSummaryEvent(res, { type: 'summary_delta', delta })
-      })
-      const saved = saveRecognitionResult(id, transcript, summary)
+      }, config)
+      const saved = saveRecognitionResult(id, transcript, summary, config)
       writeSummaryEvent(res, { type: 'done', updatedAt: saved.updatedAt })
     } catch (error) {
       if (timedOut) {
@@ -2479,27 +2711,165 @@ export function createApp(overrides = {}) {
     }
   }
 
-  // The translation model is optional: every empty field falls back to the chat model.
-  function translationTarget() {
+  // Translation connection fields fall back to chat; its system prompt is independent.
+  function translationTarget(config = effectiveOptions()) {
     const pick = (specific, fallback) => (typeof specific === 'string' && specific.trim() ? specific.trim() : fallback)
-    const apiKey = pick(options.translateApiKey, options.chatApiKey)
+    const apiKey = pick(config.translateApiKey, config.chatApiKey)
     return {
-      endpoint: openAIEndpoint(pick(options.translateBaseUrl, options.chatBaseUrl), '/chat/completions', 'translate_config'),
+      endpoint: openAIEndpoint(pick(config.translateBaseUrl, config.chatBaseUrl), '/chat/completions', 'translate_config'),
       apiKey: typeof apiKey === 'string' ? apiKey : '',
-      model: pick(options.translateModel, pick(options.chatModel, '')),
+      model: pick(config.translateModel, pick(config.chatModel, '')),
+      systemPrompt: decodePrompt(config.translateSystemPrompt).trim(),
     }
   }
 
-  function ttsTarget() {
-    const baseUrl = typeof options.ttsBaseUrl === 'string' ? options.ttsBaseUrl.trim() : ''
-    const model = typeof options.ttsModel === 'string' ? options.ttsModel.trim() : ''
+  function ttsTarget(config = effectiveOptions()) {
+    const provider = typeof config.ttsProvider === 'string' && config.ttsProvider.trim()
+      ? config.ttsProvider.trim()
+      : 'openai'
+    if (!TTS_PROVIDERS.has(provider)) throw new AppError('tts_config', 'TTS_PROVIDER 必须是 mimo 或 openai')
+    const mimo = provider === 'mimo'
+    const configuredBaseUrl = typeof config.ttsBaseUrl === 'string' ? config.ttsBaseUrl.trim() : ''
+    const configuredModel = typeof config.ttsModel === 'string' ? config.ttsModel.trim() : ''
+    const baseUrl = configuredBaseUrl || (mimo ? DEFAULT_MIMO_BASE_URL : '')
+    const model = configuredModel || (mimo ? DEFAULT_MIMO_MODEL : '')
     if (!baseUrl || !model) throw new AppError('tts_config', '请配置 TTS_BASE_URL 与 TTS_MODEL')
     return {
-      endpoint: openAIEndpoint(baseUrl, '/audio/speech', 'tts_config'),
-      apiKey: typeof options.ttsApiKey === 'string' ? options.ttsApiKey.trim() : '',
+      provider,
+      endpoint: openAIEndpoint(baseUrl, mimo ? '/chat/completions' : '/audio/speech', 'tts_config'),
+      apiKey: typeof config.ttsApiKey === 'string' ? config.ttsApiKey.trim() : '',
       model,
-      voice: (typeof options.ttsVoice === 'string' && options.ttsVoice.trim()) || 'alloy',
+      voice: (typeof config.ttsVoice === 'string' && config.ttsVoice.trim()) || (mimo ? 'Chloe' : 'alloy'),
+      stylePrompt: (typeof config.ttsStylePrompt === 'string' && config.ttsStylePrompt.trim()) || DEFAULT_MIMO_STYLE_PROMPT,
+      format: mimo ? 'wav' : 'mp3',
     }
+  }
+
+  function applyTestValues(config, model, values) {
+    // The form sends every visible field. A cleared ordinary field means
+    // "fall back to the environment", just as it does when saved; an empty
+    // API key keeps the effective secret, and empty prompts remain explicit.
+    if (values && typeof values === 'object' && !Array.isArray(values)) {
+      if (model === 'tts' && typeof values.provider === 'string') {
+        const nextProvider = values.provider.trim() || options.ttsProvider
+        const keepsKey = typeof values.apiKey === 'string' && values.apiKey.trim() !== ''
+        if (nextProvider !== config.ttsProvider && !keepsKey) {
+          config.ttsApiKey = nextProvider === options.ttsProvider ? options.ttsApiKey : ''
+        }
+      }
+      for (const field of MODEL_SETTING_FIELDS[model]) {
+        if (!Object.hasOwn(values, field) || typeof values[field] !== 'string') continue
+        if (values[field].trim() === '' && !['apiKey', 'systemPrompt', 'prompt'].includes(field)) {
+          config[modelOptionKey(model, field)] = options[modelOptionKey(model, field)] ?? ''
+        }
+      }
+    }
+    applyModelOverrides(config, model, values)
+  }
+
+  // Checks one provider with the saved settings plus any unsaved form values.
+  async function testModel(model, values, chatValues) {
+    const config = effectiveOptions()
+    // Empty translation fields fall back to the chat card's current draft,
+    // not just the last saved chat configuration.
+    if (model === 'translate' && chatValues !== undefined) applyTestValues(config, 'chat', chatValues)
+    applyTestValues(config, model, values)
+    const signal = AbortSignal.timeout(MODEL_TEST_TIMEOUT_MS)
+    if (model === 'asr') {
+      const name = typeof config.asrModel === 'string' ? config.asrModel.trim() : ''
+      if (name === '') throw new AppError('asr_config')
+      const endpoint = openAIEndpoint(config.asrBaseUrl, '/audio/transcriptions', 'asr_config')
+      const form = new FormData()
+      form.append('file', new Blob([silentWavBuffer()], { type: 'audio/wav' }), 'silence.wav')
+      form.append('model', name)
+      form.append('response_format', asrResponseFormat(name, config.asrResponseFormat))
+      const prompt = decodePrompt(config.asrPrompt).trim()
+      if (prompt) form.append('prompt', prompt)
+      let response
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: config.asrApiKey ? { authorization: `Bearer ${config.asrApiKey}` } : {},
+          body: form,
+          signal,
+        })
+      } catch (error) {
+        if (signal.aborted) throw new AppError('model_test_timeout', null, 504)
+        throw new AppError('asr_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+      }
+      if (!response.ok) throw await providerError(response, 'asr_failed')
+      return { ok: true }
+    }
+    if (model === 'chat') {
+      const name = typeof config.chatModel === 'string' ? config.chatModel.trim() : ''
+      if (name === '') throw new AppError('chat_config')
+      const endpoint = openAIEndpoint(config.chatBaseUrl, '/chat/completions', 'chat_config')
+      let response
+      try {
+        response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(config.chatApiKey ? { authorization: `Bearer ${config.chatApiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: name,
+            stream: false,
+            temperature: 0,
+            messages: [{ role: 'user', content: '请回复：OK' }],
+          }),
+          signal,
+        })
+      } catch (error) {
+        if (signal.aborted) throw new AppError('model_test_timeout', null, 504)
+        throw new AppError('chat_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+      }
+      if (!response.ok) throw await providerError(response, 'chat_failed')
+      let content = ''
+      await readChatCompletion(response, 'chat_failed', delta => { content += delta })
+      if (!content.trim()) throw new AppError('chat_empty')
+      return { ok: true }
+    }
+    if (model === 'translate') {
+      const target = translationTarget(config)
+      if (!target.model) throw new AppError('translate_config')
+      let response
+      try {
+        response = await fetch(target.endpoint, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: target.model,
+            stream: false,
+            temperature: 0.2,
+            messages: [
+              ...(target.systemPrompt ? [{ role: 'system', content: target.systemPrompt }] : []),
+              { role: 'user', content: '[1] Hello world.' },
+            ],
+          }),
+          signal,
+        })
+      } catch (error) {
+        if (signal.aborted) throw new AppError('model_test_timeout', null, 504)
+        throw new AppError('translate_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+      }
+      if (!response.ok) throw await providerError(response, 'translate_failed')
+      let content = ''
+      await readChatCompletion(response, 'translate_failed', delta => { content += delta })
+      if (!content.trim()) throw new AppError('translate_failed', 'translation returned no content', 502)
+      return { ok: true }
+    }
+    const target = ttsTarget(config)
+    try {
+      await synthesizeSpeech('你好', target, signal)
+    } catch (error) {
+      if (signal.aborted) throw new AppError('model_test_timeout', null, 504)
+      throw error
+    }
+    return { ok: true }
   }
 
   function translationBatches(segments) {
@@ -2532,8 +2902,8 @@ export function createApp(overrides = {}) {
     return lines
   }
 
-  async function translateSegments(segments, signal, onTranslated) {
-    const target = translationTarget()
+  async function translateSegments(segments, signal, onTranslated, config = effectiveOptions()) {
+    const target = translationTarget(config)
     if (!target.model) throw new AppError('translate_config')
     const translated = segments.map(segment => segment.text)
     for (const batch of translationBatches(segments)) {
@@ -2551,7 +2921,7 @@ export function createApp(overrides = {}) {
             stream: false,
             temperature: 0.2,
             messages: [
-              { role: 'system', content: DEFAULT_TRANSLATE_SYSTEM_PROMPT },
+              ...(target.systemPrompt ? [{ role: 'system', content: target.systemPrompt }] : []),
               { role: 'user', content: userContent },
             ],
           }),
@@ -2609,16 +2979,41 @@ export function createApp(overrides = {}) {
     return sized.length > 0 ? sized : null
   }
 
+  function decodeMimoAudio(payload) {
+    const encoded = payload?.choices?.[0]?.message?.audio?.data
+    if (typeof encoded !== 'string' || encoded.trim() === '') {
+      throw new AppError('tts_failed', 'MiMO returned no audio.data', 502)
+    }
+    let base64 = encoded.trim().replace(/^data:[^,]*;base64,/i, '').replace(/\s/g, '')
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(base64) || base64.length % 4 === 1) {
+      throw new AppError('tts_failed', 'MiMO audio.data is not valid base64', 502)
+    }
+    base64 = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')
+    const audio = Buffer.from(base64, 'base64')
+    if (audio.length === 0) throw new AppError('tts_failed', 'MiMO returned an empty audio file', 502)
+    return audio
+  }
+
   async function synthesizeSpeech(text, target, signal) {
+    const mimo = target.provider === 'mimo'
     let response
     try {
       response = await fetch(target.endpoint, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+          ...(target.apiKey
+            ? mimo ? { 'api-key': target.apiKey } : { authorization: `Bearer ${target.apiKey}` }
+            : {}),
         },
-        body: JSON.stringify({
+        body: JSON.stringify(mimo ? {
+          model: target.model,
+          messages: [
+            { role: 'user', content: target.stylePrompt },
+            { role: 'assistant', content: text },
+          ],
+          audio: { format: 'wav', voice: target.voice },
+        } : {
           model: target.model,
           input: text,
           voice: target.voice,
@@ -2631,6 +3026,15 @@ export function createApp(overrides = {}) {
       throw new AppError('tts_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
     }
     if (!response.ok) throw await providerError(response, 'tts_failed')
+    if (mimo) {
+      let payload
+      try {
+        payload = await response.json()
+      } catch {
+        throw new AppError('tts_failed', 'MiMO returned invalid JSON', 502)
+      }
+      return decodeMimoAudio(payload)
+    }
     // Compatible services sometimes report failures with HTTP 200 and a JSON body.
     if ((response.headers.get('content-type') ?? '').includes('application/json')) {
       const payload = await response.json().catch(() => null)
@@ -2642,7 +3046,7 @@ export function createApp(overrides = {}) {
   }
 
   // Normalizes every clip to the same PCM format, then joins them with short pauses.
-  async function assembleSpeech(tmpDir, count, signal) {
+  async function assembleSpeech(tmpDir, count, signal, format = 'mp3') {
     const ffmpeg = findFfmpeg()
     if (!ffmpeg) throw new AppError('ffmpeg_required', '中文配音需要 ffmpeg 拼接音频')
     const processOptions = {
@@ -2660,10 +3064,10 @@ export function createApp(overrides = {}) {
     const entries = []
     for (let index = 0; index < count; index += 1) {
       const stem = `speech-${String(index).padStart(5, '0')}`
-      const wav = path.join(tmpDir, `${stem}.wav`)
+      const wav = path.join(tmpDir, `${stem}-normalized.wav`)
       await runProcess(ffmpeg, [
         '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
-        '-i', path.join(tmpDir, `${stem}.mp3`), '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav,
+        '-i', path.join(tmpDir, `${stem}.${format}`), '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav,
       ], processOptions)
       if (index > 0) entries.push(`file '${gap}'`)
       entries.push(`file '${wav}'`)
@@ -2693,9 +3097,10 @@ export function createApp(overrides = {}) {
       return
     }
     // Validate every provider before streaming so configuration problems surface as JSON errors.
-    const tts = ttsTarget()
-    translationTarget()
-    const asrEndpoint = openAIEndpoint(options.asrBaseUrl, '/audio/transcriptions', 'asr_config')
+    const config = effectiveOptions()
+    const tts = ttsTarget(config)
+    translationTarget(config)
+    const asrEndpoint = openAIEndpoint(config.asrBaseUrl, '/audio/transcriptions', 'asr_config')
     const dirs = dirsOf()
     const tmpDir = mkdtempSync(path.join(dirs.tmp, 'dub-'))
     const controller = new AbortController()
@@ -2730,7 +3135,7 @@ export function createApp(overrides = {}) {
       }
       if (!segments) {
         const audioFile = await prepareSummaryAudio(record, tmpDir, controller.signal)
-        const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal)
+        const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal, config)
         segments = transcript.segments.length > 0
           ? transcript.segments
           : [{ start: null, end: null, text: transcript.text }]
@@ -2740,7 +3145,7 @@ export function createApp(overrides = {}) {
       writeSummaryEvent(res, { type: 'status', phase: 'translating' })
       const translated = await translateSegments(segments, controller.signal, (index, text) => {
         writeSummaryEvent(res, { type: 'translation', index, text })
-      })
+      }, config)
       const units = speechUnits(translated)
       if (!units) throw new AppError('translate_failed', 'nothing to synthesize', 502)
 
@@ -2748,13 +3153,13 @@ export function createApp(overrides = {}) {
       let done = 0
       await mapWithConcurrency(units, SPEECH_CONCURRENCY, async (text, index) => {
         const audio = await synthesizeSpeech(text, tts, controller.signal)
-        writeFileSync(path.join(tmpDir, `speech-${String(index).padStart(5, '0')}.mp3`), audio)
+        writeFileSync(path.join(tmpDir, `speech-${String(index).padStart(5, '0')}.${tts.format}`), audio)
         done += 1
         writeSummaryEvent(res, { type: 'speech', done, total: units.length })
       })
 
       writeSummaryEvent(res, { type: 'status', phase: 'assembling' })
-      const output = await assembleSpeech(tmpDir, units.length, controller.signal)
+      const output = await assembleSpeech(tmpDir, units.length, controller.signal, tts.format)
       if (controller.signal.aborted) throw new AppError('summary_aborted')
       const filename = `videos/${dubId}.mp3`
       const target = resolveInside(dirs.root, filename)
@@ -2804,6 +3209,36 @@ export function createApp(overrides = {}) {
 
   async function handleApi(req, res, url) {
     const segments = url.pathname.slice(API_PREFIX.length).split('/').filter(Boolean)
+
+    if (req.method === 'GET' && url.pathname === '/api/settings') {
+      sendJson(res, 200, settingsSnapshot())
+      return
+    }
+
+    if (req.method === 'PUT' && url.pathname === '/api/settings') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const body = await readJsonBody(req, SETTINGS_BODY_LIMIT)
+      const models = mergeStoredSettings(readStoredSettings(), body.models, options.ttsProvider)
+      writeStoredSettings(models)
+      sendJson(res, 200, settingsSnapshot())
+      return
+    }
+
+    if (req.method === 'DELETE' && url.pathname === '/api/settings') {
+      writeStoredSettings({})
+      sendJson(res, 200, settingsSnapshot())
+      return
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/settings/test') {
+      if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
+      const body = await readJsonBody(req, SETTINGS_BODY_LIMIT)
+      if (typeof body.model !== 'string' || !Object.hasOwn(MODEL_SETTING_FIELDS, body.model)) {
+        throw new AppError('bad_request', 'settings.model is invalid')
+      }
+      sendJson(res, 200, await testModel(body.model, body.values, body.chatValues))
+      return
+    }
 
     if (req.method === 'GET' && url.pathname === '/api/channels') {
       const channels = readChannels()

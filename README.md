@@ -17,12 +17,13 @@
 - **播放页识别结果**：音频播放页会展示已保存的内容总结，并根据播放或拖动进度自动滚动字幕，将当前字幕行高亮加粗。
 - **中文配音**：在库存选中一个视频或音频，点击「中文配音」即可复用 ASR 字幕、翻译成中文，再用语音合成模型朗读译文并拼接成中文配音 MP3，自动加入音频库存；翻译模型留空时沿用对话模型。
 - **搜索**：在「搜索」页按关键词查找视频和音频，范围覆盖标题、已识别的字幕和内容总结；多个关键词用空格分隔，可按全部、视频、音频筛选。结果会高亮命中的片段，点击字幕片段可从对应时间点开始播放。
+- **模型配置**：在「模型」页集中管理语音识别、内容总结、字幕翻译和语音合成服务，可保存修改、逐项测试连接或恢复环境变量配置；语音合成支持小米 MIMO 与 OpenAI 兼容接口，API Key 不会回显。
 - **多选删除**：支持单条勾选、全选、取消全选；删除前确认，确认后同时移除视频文件、封面和库存记录。
 - **独立部署**：Node.js 服务 + 静态 Web 页面，一条 `docker compose` 命令启动；`yt-dlp`、`ffmpeg` 和可选择代理都在容器内配置。
 - **可选访问保护**：默认仅绑定本机 `127.0.0.1`；开启 `BASIC_AUTH_PASSWORD` 后启用 HTTP Basic Auth。
-- **本地数据**：宿主机的 `./data` 挂载到容器的 `/data`，保存视频、封面、`library.json` 和 `channels.json`。
+- **本地数据**：宿主机的 `./data` 挂载到容器的 `/data`，保存视频、封面、`library.json`、`channels.json` 和页面模型配置 `settings.json`。
 - **主题与语言**：右上角可切换浅色/深色主题和中英文；未手动设置主题时，白天使用亮色、夜间使用暗色。语言、主题和上次选中的页签会保留在浏览器中。
-- **响应式界面**：适配桌面和窄屏设备，顶部四个页签在小屏下可横向滚动。
+- **响应式界面**：适配桌面和窄屏设备，顶部五个页签在小屏下可横向滚动。
 
 ## 界面截图与操作说明
 
@@ -143,7 +144,9 @@ docker compose down                 # 停止服务，保留 ./data 目录
 
 ## 配置
 
-先复制样例文件，再按需修改 `.env`。Docker Compose 会自动读取该文件；`.env` 已被 Git 忽略，不要提交真实密钥。
+可直接在顶部「模型」页修改模型服务，保存后立即生效，无需重启。页面配置写入 `data/settings.json` 并逐字段覆盖下表的环境变量；密钥不会回显，留空表示保留已有关键。点击「测试连接」可用当前表单内容发起一次真实的最小请求，不会保存表单；点击「恢复默认」可删除页面覆盖项和页面保存的密钥。
+
+也可以先复制样例文件，再按需修改 `.env` 作为默认配置。Docker Compose 会自动读取该文件；`.env` 已被 Git 忽略，不要提交真实密钥。
 
 ```bash
 cp .env.example .env
@@ -151,7 +154,7 @@ cp .env.example .env
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`summaries/`、`tmp/`、`library.json` 和 `channels.json` |
+| `DATA_DIR` | `/data` | 数据目录，保存 `videos/`、`thumbnails/`、`summaries/`、`tmp/`、`library.json`、`channels.json` 和 `settings.json` |
 | `HOST` | `0.0.0.0` | 容器内监听地址 |
 | `PORT` | `3000` | 容器内监听端口 |
 | `MAX_CONCURRENT` | `2` | 同时进行的下载任务数，范围 1–4 |
@@ -175,10 +178,13 @@ cp .env.example .env
 | `TRANSLATE_BASE_URL` | 空 | OpenAI 兼容翻译服务的基础地址，需包含 `/v1`；留空时使用 `CHAT_BASE_URL` |
 | `TRANSLATE_API_KEY` | 空 | 翻译模型 API 密钥；留空时使用 `CHAT_API_KEY` |
 | `TRANSLATE_MODEL` | 空 | 用于 `POST /v1/chat/completions` 的翻译模型；留空时使用 `CHAT_MODEL` |
-| `TTS_BASE_URL` | 空 | OpenAI 兼容语音合成服务的基础地址，需包含 `/v1`；中文配音必填 |
+| `TRANSLATE_SYSTEM_PROMPT` | 见 `.env.example` | 翻译系统提示词，默认要求保留编号并逐行译为简体中文；留空时不发送 system 消息 |
+| `TTS_PROVIDER` | `openai` | 语音合成接口类型：`openai` 或 `mimo`；页面下拉顺序为小米 MIMO、OpenAI 兼容 |
+| `TTS_BASE_URL` | 空 | 语音合成服务基础地址；OpenAI 兼容模式必填，MIMO 默认 `https://api.xiaomimimo.com/v1` |
 | `TTS_API_KEY` | 空 | 语音合成 API 密钥；本地服务不要求认证时可留空 |
-| `TTS_MODEL` | 空 | 用于 `POST /v1/audio/speech` 的语音合成模型；中文配音必填 |
-| `TTS_VOICE` | `alloy` | 语音合成音色，可选值由 TTS 服务决定 |
+| `TTS_MODEL` | 空 | OpenAI 兼容模式使用 `POST /v1/audio/speech`，模型必填；MIMO 使用 `POST /v1/chat/completions`，默认 `mimo-v2.5-tts` |
+| `TTS_VOICE` | 自动 | 语音合成音色；OpenAI 兼容模式默认 `alloy`，MIMO 默认 `Chloe`，内置音色为 `mimo_default`、冰糖、茉莉、苏打、白桦、`Mia`、`Chloe`、`Milo`、`Dean` |
+| `TTS_STYLE_PROMPT` | `自然、清晰、稳定地朗读。` | MIMO 的朗读风格，作为 user 消息；待朗读文本作为 assistant 消息，返回的 `audio.data` Base64 会解码为 WAV |
 
 示例：启用认证、调整并发数、使用宿主机代理：
 
