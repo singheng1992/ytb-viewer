@@ -2498,8 +2498,11 @@
     `
   }
 
-  // Only audio can run content recognition; the badge marks items that are done or in progress.
+  // Dubbing takes precedence because dubbed audio also has saved Chinese subtitles.
   function renderRecognitionBadge(video) {
+    if (video.dubbed === true) {
+      return `<span class="cover-badge cover-badge-dubbed">${escapeHtml(t('media.dubbed'))}</span>`
+    }
     if (video.hasSummary === true) {
       return `<span class="cover-badge cover-badge-recognized">${ICONS.summary}${escapeHtml(t('media.recognized'))}</span>`
     }

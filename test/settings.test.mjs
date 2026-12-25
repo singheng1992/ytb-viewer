@@ -382,6 +382,14 @@ writeFileSync(args[args.length - 1], 'FAKE-DUB-MP3')
     assert.ok(conversion, 'the original MIMO WAV is sent to ffmpeg')
     assert.ok(conversion.at(-1).endsWith('speech-00000-normalized.wav'))
     assert.notEqual(conversion[conversion.indexOf('-i') + 1], conversion.at(-1), 'ffmpeg never overwrites its input')
+    const chinese = JSON.parse(readFileSync(path.join(dataDir, 'summaries', `dub-${id}.json`), 'utf8'))
+    assert.deepEqual(chinese.subtitles, [{ start: 0, end: 1, text: '你好，世界。' }])
+    assert.equal(readFileSync(path.join(dataDir, 'subtitles', `dub-${id}.zh-CN.srt`), 'utf8'), [
+      '1',
+      '00:00:00,000 --> 00:00:01,000',
+      '你好，世界。',
+      '',
+    ].join('\n'))
   } finally {
     await app.close()
     await new Promise(resolve => provider.close(resolve))

@@ -1047,14 +1047,16 @@ test('library cards badge only recognized audio, or the one being recognized', a
     video('v1', 'video', false),
     video('a1', 'audio', true),
     video('a2', 'audio', false),
+    { ...video('dub-a1', 'audio', true), dubbed: true },
   ]
   const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
   const booted = bootApp(null, { savedTabs, videos })
   await settle()
   const audioHtml = booted.elements.get('content').innerHTML
   assert.match(audioHtml, /id="library-tab-audio"[^]*?aria-selected="true"/)
-  assert.equal(audioHtml.match(/class="cover-badge/g)?.length, 1, 'only the recognized audio gets a badge')
+  assert.equal(audioHtml.match(/class="cover-badge/g)?.length, 2, 'recognized and dubbed audio use different badges')
   assert.match(audioHtml, /cover-badge cover-badge-recognized">[^]*?已识别/)
+  assert.match(audioHtml, /cover-badge cover-badge-dubbed">已配音/)
   assert.doesNotMatch(audioHtml, /未识别/)
 
   clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
@@ -1066,13 +1068,14 @@ test('library cards badge only recognized audio, or the one being recognized', a
   booted.listeners.click({ target: booted.elements.get('language-toggle') })
   const englishHtml = booted.elements.get('content').innerHTML
   assert.match(englishHtml, /cover-badge cover-badge-recognized">[^]*?Recognized/)
+  assert.match(englishHtml, /cover-badge cover-badge-dubbed">Dubbed/)
 })
 
 test('library dubbing button streams dubbing progress and then lists the dubbed audio', async () => {
   const videos = [{
     id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: false,
   }]
-  const dubbed = { id: 'dub-a1', type: 'audio', title: 'Audio one（中文配音）', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: false }
+  const dubbed = { id: 'dub-a1', type: 'audio', title: 'Audio one（中文配音）', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: true, dubbed: true }
   const dubEvents = [
     { type: 'status', phase: 'transcribing' },
     { type: 'subtitle', start: 0, end: 1, text: 'Hello.' },
@@ -1116,5 +1119,6 @@ test('library dubbing button streams dubbing progress and then lists the dubbed 
   }
   assert.doesNotMatch(doneHtml, /dub-panel/)
   assert.match(doneHtml, /Audio one（中文配音）/)
+  assert.match(doneHtml, /cover-badge cover-badge-dubbed">已配音/)
   assert.match(booted.elements.get('notice-area').innerHTML, /已生成中文配音：MP3 · Audio one（中文配音）/)
 })

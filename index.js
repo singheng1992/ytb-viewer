@@ -784,6 +784,7 @@ export function createApp(overrides = {}) {
       videos: path.join(root, 'videos'),
       thumbnails: path.join(root, 'thumbnails'),
       summaries: path.join(root, 'summaries'),
+      subtitles: path.join(root, 'subtitles'),
       tmp: path.join(root, 'tmp'),
     }
     for (const dir of Object.values(dirs)) mkdirSync(dir, { recursive: true })
@@ -984,6 +985,60 @@ export function createApp(overrides = {}) {
     return resolveInside(dirsOf().root, `summaries/${id}.json`)
   }
 
+  function chineseSubtitlePath(id) {
+    return resolveInside(dirsOf().root, `subtitles/${id}.zh-CN.srt`)
+  }
+
+  function srtTimestamp(seconds) {
+    const total = Math.max(0, Math.round(seconds * 1000))
+    const hours = Math.floor(total / 3600000)
+    const minutes = Math.floor((total % 3600000) / 60000)
+    const secs = Math.floor((total % 60000) / 1000)
+    const milliseconds = total % 1000
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(milliseconds).padStart(3, '0')}`
+  }
+
+  function saveChineseDubSubtitles(id, sourceId, segments, translated, config, createdFiles) {
+    const subtitles = segments.map((segment, index) => ({
+      start: Number.isFinite(segment?.start) ? Math.max(0, segment.start) : null,
+      end: Number.isFinite(segment?.end) ? Math.max(0, segment.end) : null,
+      text: typeof translated[index] === 'string' ? translated[index].trim() : '',
+    })).filter(segment => segment.text)
+    const saved = {
+      version: 1,
+      id,
+      sourceId,
+      language: 'zh-CN',
+      subtitles,
+      summary: '',
+      updatedAt: new Date().toISOString(),
+      asrModel: config.asrModel,
+      chatModel: config.chatModel,
+      translateModel: config.translateModel || config.chatModel,
+    }
+    let previousEnd = 0
+    const blocks = subtitles.map((segment, index) => {
+      const start = segment.start ?? previousEnd
+      const end = segment.end !== null && segment.end > start ? segment.end : start + 2
+      previousEnd = end
+      return `${index + 1}\n${srtTimestamp(start)} --> ${srtTimestamp(end)}\n${segment.text}\n`
+    })
+    const files = [
+      [summaryPath(id), `${JSON.stringify(saved, null, 2)}\n`],
+      [chineseSubtitlePath(id), `${blocks.join('\n')}`],
+    ]
+    for (const [file, content] of files) {
+      const temporary = `${file}.${process.pid}.tmp`
+      try {
+        writeFileSync(temporary, content, 'utf8')
+        renameSync(temporary, file)
+        createdFiles.push(file)
+      } finally {
+        rmSync(temporary, { force: true })
+      }
+    }
+  }
+
   function readSavedSummary(id) {
     const file = summaryPath(id)
     let raw
@@ -1051,6 +1106,7 @@ export function createApp(overrides = {}) {
       createdAt: record.createdAt,
       hasThumbnail: typeof record.thumbnail === 'string' && record.thumbnail.length > 0,
       hasSummary: existsSync(summaryPath(record.id)),
+      dubbed: (record.type ?? 'video') === 'audio' && record.id.startsWith('dub-'),
     }
   }
 
@@ -1159,7 +1215,12 @@ export function createApp(overrides = {}) {
   }
 
   function removeRecordFiles(dirs, record) {
-    for (const relative of [record.filename, record.thumbnail, `summaries/${record.id}.json`]) {
+    for (const relative of [
+      record.filename,
+      record.thumbnail,
+      `summaries/${record.id}.json`,
+      `subtitles/${record.id}.zh-CN.srt`,
+    ]) {
       if (typeof relative !== 'string' || relative.length === 0) continue
       try {
         rmSync(resolveInside(dirs.root, relative), { force: true })
@@ -3168,6 +3229,7 @@ export function createApp(overrides = {}) {
       createdFiles.push(target)
       const thumbnail = await copyThumbnail(record, dubId, createdFiles)
       if (controller.signal.aborted) throw new AppError('summary_aborted')
+      saveChineseDubSubtitles(dubId, id, segments, translated, config, createdFiles)
       const dubRecord = {
         id: dubId,
         type: 'audio',

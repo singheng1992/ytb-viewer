@@ -782,7 +782,8 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(done.audio.id, 'dub-audio-a')
     assert.equal(done.audio.type, 'audio')
     assert.equal(done.audio.title, 'Clip audio-a（中文配音）')
-    assert.equal(done.audio.hasSummary, false)
+    assert.equal(done.audio.hasSummary, true)
+    assert.equal(done.audio.dubbed, true)
     assert.equal(requests[0].url, '/v1/audio/transcriptions')
     assert.equal(requests[0].headers.authorization, 'Bearer asr-secret')
     // Without TRANSLATE_* settings the chat model, key, and endpoint are reused.
@@ -804,6 +805,29 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.deepEqual(speechRequests().map(request => JSON.parse(request.body.toString('utf8')).input).sort(), ['你好，世界。', '这是一个测试。'].sort())
     const dubbedFile = path.join(dataDir, 'videos', 'dub-audio-a.mp3')
     assert.equal(readFileSync(dubbedFile, 'utf8'), 'FAKE-EXTRACTED-MP3')
+    const chineseSummaryFile = path.join(dataDir, 'summaries', 'dub-audio-a.json')
+    const chineseSrtFile = path.join(dataDir, 'subtitles', 'dub-audio-a.zh-CN.srt')
+    const chineseSummary = JSON.parse(readFileSync(chineseSummaryFile, 'utf8'))
+    assert.equal(chineseSummary.id, 'dub-audio-a')
+    assert.equal(chineseSummary.sourceId, 'audio-a')
+    assert.equal(chineseSummary.language, 'zh-CN')
+    assert.equal(chineseSummary.summary, '')
+    assert.deepEqual(chineseSummary.subtitles, [
+      { start: 0, end: 1.5, text: '你好，世界。' },
+      { start: 1.5, end: 3, text: '这是一个测试。' },
+    ])
+    assert.equal(readFileSync(chineseSrtFile, 'utf8'), [
+      '1',
+      '00:00:00,000 --> 00:00:01,500',
+      '你好，世界。',
+      '',
+      '2',
+      '00:00:01,500 --> 00:00:03,000',
+      '这是一个测试。',
+      '',
+    ].join('\n'))
+    const savedChinese = await (await fetch(`${app.url}/api/videos/dub-audio-a/summary`)).json()
+    assert.deepEqual(savedChinese.subtitles, chineseSummary.subtitles)
     const listed = await (await fetch(`${app.url}/api/videos`)).json()
     assert.deepEqual(listed.videos.map(video => video.id), ['dub-audio-a', 'audio-a', 'audio-b', 'audio-c'])
     assert.equal(listed.videos[0].duration, null)
@@ -846,6 +870,12 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     const unconfigured = await fetch(`${app.url}/api/videos/audio-c/dub`, { method: 'POST' })
     assert.equal(unconfigured.status, 400)
     assert.equal((await unconfigured.json()).error.code, 'tts_config')
+    const deleted = await fetch(`${app.url}/api/delete`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: ['dub-audio-a'] }),
+    })
+    assert.equal(deleted.status, 200)
+    assert.equal(existsSync(chineseSummaryFile), false)
+    assert.equal(existsSync(chineseSrtFile), false)
   } finally {
     await app.close()
     await new Promise(resolve => {

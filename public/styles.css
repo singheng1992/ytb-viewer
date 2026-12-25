@@ -1712,6 +1712,11 @@ button {
   color: var(--on-accent);
 }
 
+.cover-badge-dubbed {
+  background: color-mix(in srgb, var(--success) 18%, var(--bg-elevated));
+  color: var(--success);
+}
+
 .card-check {
   appearance: none;
   -webkit-appearance: none;
