@@ -1169,6 +1169,42 @@ button {
   line-height: 20px;
 }
 
+.dub-panel .progress {
+  margin: 0;
+}
+
+.dub-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 8px;
+  line-height: 1.5;
+}
+
+.dub-line:last-child {
+  margin-bottom: 0;
+}
+
+.dub-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.dub-original {
+  color: var(--text-muted);
+}
+
+.dub-translation {
+  color: var(--text);
+}
+
+.dub-translation.is-pending {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 .summary-placeholder {
   margin: 0;
   color: var(--text-muted);

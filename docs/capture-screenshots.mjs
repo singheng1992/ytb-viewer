@@ -232,6 +232,19 @@ const demoJobs = [
   },
 ]
 
+const demoDubEvents = [
+  { type: 'status', phase: 'transcribing' },
+  { type: 'subtitle', start: 0, end: 1.2, text: 'DeepSeek can be combined with a local speech recognition service.' },
+  { type: 'subtitle', start: 1.2, end: 2.4, text: 'After the subtitles are transcribed, the chat model organizes the key points.' },
+  { type: 'subtitle', start: 2.4, end: 3.6, text: 'Once saved, the search page can also find this content.' },
+  { type: 'status', phase: 'translating' },
+  { type: 'translation', index: 0, text: 'DeepSeek 可以与本地语音识别服务组合使用。' },
+  { type: 'translation', index: 1, text: '字幕识别完成后，对话模型会整理重点。' },
+  { type: 'translation', index: 2, text: '保存结果后，搜索页也能检索这些内容。' },
+  { type: 'status', phase: 'synthesizing', total: 3 },
+  { type: 'speech', done: 1, total: 3 },
+]
+
 let app
 let socket
 let chromeProcess
@@ -253,17 +266,20 @@ try {
   const call = chrome.call
   console.log('headless Chrome connected')
   let activeDemoJobs = demoJobs
+  // The dubbing endpoint answers with a partial progress stream, so the panel stays mid-way for its screenshot.
+  const demoDubBody = demoDubEvents.map(event => `${JSON.stringify(event)}\n`).join('')
   socket.addEventListener('message', event => {
     const message = JSON.parse(event.data)
     if (message.method !== 'Fetch.requestPaused') return
+    const isDub = /\/api\/videos\/[^/]+\/dub$/.test(message.params.request.url)
     void call('Fetch.fulfillRequest', {
       requestId: message.params.requestId,
       responseCode: 200,
-      responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
-      body: Buffer.from(JSON.stringify({ jobs: activeDemoJobs })).toString('base64'),
+      responseHeaders: [{ name: 'Content-Type', value: isDub ? 'application/x-ndjson; charset=utf-8' : 'application/json' }],
+      body: Buffer.from(isDub ? demoDubBody : JSON.stringify({ jobs: activeDemoJobs })).toString('base64'),
     })
   })
-  await call('Fetch.enable', { patterns: [{ urlPattern: '*/api/jobs' }] })
+  await call('Fetch.enable', { patterns: [{ urlPattern: '*/api/jobs' }, { urlPattern: '*/api/videos/*/dub' }] })
   await call('Page.navigate', { url: app.url })
   await waitFor(call, 'document.readyState === "complete" && window.YtbI18n && document.getElementById("download-form")')
   await evaluate(call, `
@@ -295,6 +311,18 @@ try {
   await click(call, '[data-action="play"][data-video-id="audio-demo-1"]')
   await waitFor(call, 'document.getElementById("player-video") && document.getElementById("player-subtitle-output")?.textContent.includes("DeepSeek")')
   await capture(call, '06-audio-player.png')
+
+  await click(call, '#tab-library')
+  await waitFor(call, 'document.querySelectorAll(".video-card").length === 1')
+  // The item is still selected from the recognition step; only check it when it is not.
+  await evaluate(call, `document.querySelector('[data-action="close-summary"]')?.click()`)
+  await evaluate(call, `const box = document.querySelector('.card-check[data-video-id="audio-demo-1"]'); if (!box.checked) box.click()`)
+  await waitFor(call, '!document.querySelector("[data-action=dub-selected]")?.disabled')
+  await click(call, '[data-action="dub-selected"]')
+  await waitFor(call, 'document.getElementById("dub-progress")?.value === 33')
+  await sleep(200)
+  await capture(call, '11-chinese-dubbing.png')
+  await click(call, '[data-action="close-dub"]')
 
   await click(call, '#tab-library')
   await click(call, '[data-action="library-type"][data-library-type="video"]')

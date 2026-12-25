@@ -667,6 +667,180 @@ setInterval(() => {}, 1000)
   }
 })
 
+test('Chinese dubbing reuses ASR subtitles, translates with chat fallback, synthesizes speech, and adds an audio record', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-dub-'))
+  const dataDir = path.join(workspace, 'data')
+  mkdirSync(path.join(dataDir, 'videos'), { recursive: true })
+  mkdirSync(path.join(dataDir, 'summaries'), { recursive: true })
+  const record = id => ({
+    id, type: 'audio', title: `Clip ${id}`, channel: 'Demo', duration: 12, size: 12, mime: 'audio/mpeg',
+    url: `https://www.youtube.com/watch?v=${id}`, filename: `videos/${id}.mp3`, createdAt: '2026-12-20T10:00:00.000Z',
+  })
+  for (const id of ['audio-a', 'audio-b', 'audio-c']) writeFileSync(path.join(dataDir, 'videos', `${id}.mp3`), `FAKE-SOURCE-${id}`)
+  writeFileSync(path.join(dataDir, 'library.json'), JSON.stringify({
+    version: 1,
+    videos: [record('audio-a'), record('audio-b'), record('audio-c')],
+  }))
+  // A saved recognition result lets the second dubbing skip ASR entirely.
+  writeFileSync(path.join(dataDir, 'summaries', 'audio-b.json'), JSON.stringify({
+    version: 1,
+    id: 'audio-b',
+    subtitles: [{ start: 0, end: 1, text: 'Saved line one.' }, { start: 1, end: 2, text: 'Saved line two.' }],
+    summary: 'saved',
+  }))
+
+  const requests = []
+  const translations = ['[1] 你好，世界。\n[2] 这是一个测试。', '[1] 保存的第一句。']
+  const provider = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks)
+    requests.push({ url: req.url, headers: req.headers, body })
+    if (req.url === '/v1/audio/transcriptions') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        text: 'Hello world. This is a test.',
+        segments: [
+          { start: 0, end: 1.5, text: 'Hello world.' },
+          { start: 1.5, end: 3, text: 'This is a test.' },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: translations.shift() } }] }))
+      return
+    }
+    if (req.url === '/v1/audio/speech') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' })
+      res.end(Buffer.from('FAKE-SPEECH'))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`
+  const ffmpegLog = path.join(workspace, 'ffmpeg-args.log')
+  const concatListCopy = path.join(workspace, 'concat-list.txt')
+  const fakeFfmpeg = writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+appendFileSync(${JSON.stringify(ffmpegLog)}, JSON.stringify(args) + '\\n')
+if (args.includes('concat') && args.includes('-f')) writeFileSync(${JSON.stringify(concatListCopy)}, readFileSync(args[args.indexOf('-i') + 1]))
+writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
+`)
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+    asrBaseUrl: baseUrl,
+    asrApiKey: 'asr-secret',
+    asrModel: 'whisper-1',
+    chatBaseUrl: baseUrl,
+    chatApiKey: 'chat-secret',
+    chatModel: 'gpt-4o-mini',
+    ttsBaseUrl: baseUrl,
+    ttsApiKey: 'tts-secret',
+    ttsModel: 'tts-1',
+    ttsVoice: 'nova',
+  })
+  const readEvents = async response => (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+  const speechRequests = () => requests.filter(request => request.url === '/v1/audio/speech')
+  try {
+    const response = await fetch(`${app.url}/api/videos/audio-a/dub`, { method: 'POST' })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') || '', /application\/x-ndjson/)
+    const events = await readEvents(response)
+    assert.deepEqual(events.filter(event => event.type === 'status').map(event => event.phase), ['transcribing', 'translating', 'synthesizing', 'assembling'])
+    assert.deepEqual(events.filter(event => event.type === 'subtitle'), [
+      { type: 'subtitle', start: 0, end: 1.5, text: 'Hello world.' },
+      { type: 'subtitle', start: 1.5, end: 3, text: 'This is a test.' },
+    ])
+    assert.deepEqual(events.filter(event => event.type === 'translation'), [
+      { type: 'translation', index: 0, text: '你好，世界。' },
+      { type: 'translation', index: 1, text: '这是一个测试。' },
+    ])
+    assert.deepEqual(events.filter(event => event.type === 'speech').map(event => [event.done, event.total]), [[1, 2], [2, 2]])
+    const done = events.at(-1)
+    assert.equal(done.type, 'done')
+    assert.equal(done.existing, false)
+    assert.equal(done.audio.id, 'dub-audio-a')
+    assert.equal(done.audio.type, 'audio')
+    assert.equal(done.audio.title, 'Clip audio-a（中文配音）')
+    assert.equal(done.audio.hasSummary, false)
+    assert.equal(requests[0].url, '/v1/audio/transcriptions')
+    assert.equal(requests[0].headers.authorization, 'Bearer asr-secret')
+    // Without TRANSLATE_* settings the chat model, key, and endpoint are reused.
+    assert.equal(requests[1].url, '/v1/chat/completions')
+    assert.equal(requests[1].headers.authorization, 'Bearer chat-secret')
+    const translation = JSON.parse(requests[1].body.toString('utf8'))
+    assert.equal(translation.model, 'gpt-4o-mini')
+    assert.equal(translation.stream, false)
+    assert.match(translation.messages[0].content, /翻译成简体中文/)
+    assert.equal(translation.messages[1].content, '[1] Hello world.\n[2] This is a test.')
+    assert.equal(speechRequests().length, 2)
+    for (const request of speechRequests()) {
+      assert.equal(request.headers.authorization, 'Bearer tts-secret')
+      const speech = JSON.parse(request.body.toString('utf8'))
+      assert.equal(speech.model, 'tts-1')
+      assert.equal(speech.voice, 'nova')
+      assert.equal(speech.response_format, 'mp3')
+    }
+    assert.deepEqual(speechRequests().map(request => JSON.parse(request.body.toString('utf8')).input).sort(), ['你好，世界。', '这是一个测试。'].sort())
+    const dubbedFile = path.join(dataDir, 'videos', 'dub-audio-a.mp3')
+    assert.equal(readFileSync(dubbedFile, 'utf8'), 'FAKE-EXTRACTED-MP3')
+    const listed = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.deepEqual(listed.videos.map(video => video.id), ['dub-audio-a', 'audio-a', 'audio-b', 'audio-c'])
+    assert.equal(listed.videos[0].duration, null)
+    const ffmpegCalls = readFileSync(ffmpegLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    assert.ok(ffmpegCalls.some(args => args.includes('anullsrc=r=24000:cl=mono')), 'a silence gap is generated')
+    assert.equal(ffmpegCalls.filter(args => args[args.indexOf('-ar') + 1] === '24000').length, 2, 'each clip is normalized')
+    const concat = ffmpegCalls.find(args => args.includes('concat') && args.includes('-f'))
+    assert.ok(concat, 'clips are joined with the concat demuxer')
+    const concatList = readFileSync(concatListCopy, 'utf8')
+    assert.equal(concatList.trim().split('\n').length, 3, 'clip, gap, clip')
+    assert.deepEqual(readdirSync(path.join(dataDir, 'tmp')), [])
+
+    const again = await fetch(`${app.url}/api/videos/audio-a/dub`, { method: 'POST' })
+    assert.equal(again.status, 200)
+    assert.match(again.headers.get('content-type') || '', /application\/json/)
+    assert.equal((await again.json()).existing, true)
+    assert.equal(requests.length, 4)
+
+    app.app.options.translateBaseUrl = baseUrl
+    app.app.options.translateApiKey = 'tr-key'
+    app.app.options.translateModel = 'translator'
+    const savedEvents = await readEvents(await fetch(`${app.url}/api/videos/audio-b/dub`, { method: 'POST' }))
+    assert.equal(savedEvents.at(-1).type, 'done')
+    assert.equal(savedEvents.at(-1).audio.id, 'dub-audio-b')
+    assert.equal(requests.filter(request => request.url === '/v1/audio/transcriptions').length, 1, 'saved subtitles skip ASR')
+    const dedicated = requests[requests.length - 3]
+    assert.equal(dedicated.url, '/v1/chat/completions')
+    assert.equal(dedicated.headers.authorization, 'Bearer tr-key')
+    assert.equal(JSON.parse(dedicated.body.toString('utf8')).model, 'translator')
+    // A line the model dropped falls back to its original text.
+    assert.deepEqual(savedEvents.filter(event => event.type === 'translation'), [
+      { type: 'translation', index: 0, text: '保存的第一句。' },
+      { type: 'translation', index: 1, text: 'Saved line two.' },
+    ])
+    assert.deepEqual(speechRequests().slice(-2).map(request => JSON.parse(request.body.toString('utf8')).input).sort(), ['保存的第一句。', 'Saved line two.'].sort())
+
+    app.app.options.ttsModel = ''
+    const unconfigured = await fetch(`${app.url}/api/videos/audio-c/dub`, { method: 'POST' })
+    assert.equal(unconfigured.status, 400)
+    assert.equal((await unconfigured.json()).error.code, 'tts_config')
+  } finally {
+    await app.close()
+    await new Promise(resolve => {
+      provider.close(resolve)
+      provider.closeAllConnections?.()
+    })
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
 test('search matches titles, subtitles, and summaries of videos and audio', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-search-'))
   const dataDir = path.join(workspace, 'data')

@@ -133,6 +133,8 @@
     pollFailed: false,
     summary: null,
     summaryRun: 0,
+    dub: null,
+    dubRun: 0,
     playerSubtitles: [],
     playerSummaryText: '',
     playerSummaryStatus: 'idle',
@@ -157,6 +159,7 @@
   let pollInFlight = false
   let renderedNotice = null
   let summaryController = null
+  let dubController = null
   let searchController = null
   let searchTimer = null
   let composing = false
@@ -398,6 +401,10 @@
 
   function summaryBusy() {
     return ['loading', 'transcribing', 'summarizing'].includes(state.summary?.phase)
+  }
+
+  function dubBusy() {
+    return ['transcribing', 'translating', 'synthesizing', 'assembling'].includes(state.dub?.phase)
   }
 
   function pruneSelected() {
@@ -1358,6 +1365,7 @@
     const selectedCount = selectedLibraryIds().length
     const summarizing = state.libraryType === 'audio' && summaryBusy()
     const converting = state.libraryType === 'video' && state.convertingId !== null
+    const dubbing = dubBusy()
     const confirm = state.confirmDelete
       ? `
         <div
@@ -1403,7 +1411,7 @@
           </label>
           <span class="selected-count" aria-live="polite">${escapeHtml(t('library.selectedCount', { count: selectedCount }))}</span>
           <button type="button" class="btn btn-primary btn-small" data-action="upload-selected" data-focus="upload-selected"
-            ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || converting ? 'disabled' : ''}>
+            ${!selectedCount || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || converting || dubbing ? 'disabled' : ''}>
             <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m-5-7 5-5 5 5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
             ${escapeHtml(messageText(state.uploadProgress) || t('library.upload'))}
           </button>
@@ -1415,7 +1423,7 @@
               data-focus="convert-audio"
               title="${escapeHtml(t('library.convertTitle'))}"
               aria-busy="${converting ? 'true' : 'false'}"
-              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || converting ? 'disabled' : ''}
+              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || converting || dubbing ? 'disabled' : ''}
             >${converting ? escapeHtml(t('library.converting')) : escapeHtml(t('library.convert'))}</button>
           ` : ''}
           ${state.libraryType === 'audio' ? `
@@ -1426,15 +1434,24 @@
               data-focus="summarize-selected"
               title="${escapeHtml(t('library.recognitionTitle'))}"
               aria-busy="${summarizing ? 'true' : 'false'}"
-              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing ? 'disabled' : ''}
+              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || dubbing ? 'disabled' : ''}
             >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : escapeHtml(t('library.recognition'))}</button>
           ` : ''}
+          <button
+            type="button"
+            class="btn btn-secondary btn-small"
+            data-action="dub-selected"
+            data-focus="dub-selected"
+            title="${escapeHtml(t('library.dubTitle'))}"
+            aria-busy="${dubbing ? 'true' : 'false'}"
+            ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || converting || dubbing ? 'disabled' : ''}
+          >${dubbing ? escapeHtml(t('library.dubbingShort')) : escapeHtml(t('library.dub'))}</button>
           <button
             type="button"
             class="btn btn-danger btn-small"
             data-action="delete-selected"
             data-focus="delete-selected"
-            ${selectedCount === 0 || state.deleting || state.uploadProgress || summarizing || converting ? 'disabled' : ''}
+            ${selectedCount === 0 || state.deleting || state.uploadProgress || summarizing || converting || dubbing ? 'disabled' : ''}
           >${ICONS.trash}${escapeHtml(t('library.deleteSelected'))}</button>
         </div>
       </div>
@@ -1443,6 +1460,7 @@
         ${items.map(video => `
           ${renderVideoCard(video)}
           ${state.summary?.id === video.id ? renderSummaryPanel() : ''}
+          ${state.dub?.id === video.id ? renderDubPanel() : ''}
         `).join('')}
       </div>
     `
@@ -1711,6 +1729,86 @@
       output.textContent = summaryOutput(state.summary)
       output.classList.toggle('summary-placeholder', !state.summary.summary)
       output.scrollTop = output.scrollHeight
+    }
+  }
+
+  function dubStatusText(dub) {
+    switch (dub.phase) {
+      case 'transcribing':
+        return t('dub.statusTranscribing')
+      case 'translating':
+        return t('dub.statusTranslating')
+      case 'synthesizing':
+        return t('dub.statusSynthesizing', { done: dub.speechDone, total: dub.speechTotal })
+      case 'assembling':
+        return t('dub.statusAssembling')
+      case 'done':
+        return t('dub.statusDone')
+      default:
+        return t('dub.statusIncomplete')
+    }
+  }
+
+  function renderDubLines(dub) {
+    return dub.segments.map((segment, index) => {
+      const time = Number.isFinite(segment.start) ? subtitleTime(segment.start) : ''
+      const translation = dub.translations[index] || ''
+      return `
+        <p class="dub-line">
+          ${time ? `<span class="subtitle-time">${time}</span>` : ''}
+          <span class="dub-text">
+            <span class="dub-original">${escapeHtml(segment.text)}</span>
+            <span class="dub-translation${translation ? '' : ' is-pending'}">${escapeHtml(translation || t('dub.waitingTranslation'))}</span>
+          </span>
+        </p>
+      `
+    }).join('')
+  }
+
+  function renderDubPanel() {
+    const dub = state.dub
+    if (!dub) return ''
+    const busy = dubBusy()
+    const progress = dub.phase === 'synthesizing' && dub.speechTotal > 0
+      ? Math.round((dub.speechDone / dub.speechTotal) * 100)
+      : null
+    return `
+      <section class="summary-panel dub-panel" data-focus="dub-panel" tabindex="-1" aria-labelledby="dub-panel-title">
+        <div class="summary-head">
+          <div class="summary-heading">
+            <h2 class="section-title" id="dub-panel-title">${escapeHtml(t('dub.title'))}</h2>
+            <p class="muted" title="${escapeHtml(dub.title)}">${escapeHtml(dub.title)}</p>
+          </div>
+          <button type="button" class="btn btn-ghost btn-small" data-action="close-dub" data-focus="close-dub">${escapeHtml(t('common.close'))}</button>
+        </div>
+        <p class="summary-status" id="dub-status" role="status">
+          ${busy ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}
+          <span class="dub-status-text">${escapeHtml(dubStatusText(dub))}</span>
+        </p>
+        ${progress !== null ? `<progress class="progress" id="dub-progress" max="100" value="${progress}" aria-label="${escapeHtml(t('dub.statusSynthesizing', { done: dub.speechDone, total: dub.speechTotal }))}"></progress>` : ''}
+        ${dub.error ? `<p class="inline-error" role="alert">${escapeHtml(errorText(dub.error))}</p>` : ''}
+        <section class="summary-result" aria-labelledby="dub-lines-title">
+          <h3 id="dub-lines-title">${escapeHtml(t('dub.linesTitle'))}</h3>
+          <div class="subtitle-output" id="dub-lines">${renderDubLines(dub)}</div>
+        </section>
+      </section>
+    `
+  }
+
+  function updateDubStreamOutput() {
+    if (state.tab !== 'library' || state.playingId !== null || !state.dub) return
+    const lines = document.getElementById('dub-lines')
+    if (lines) {
+      lines.innerHTML = renderDubLines(state.dub)
+      lines.scrollTop = lines.scrollHeight
+    }
+    const label = document.querySelector('#dub-status .dub-status-text')
+    if (label) label.textContent = dubStatusText(state.dub)
+    const progress = document.getElementById('dub-progress')
+    const status = dubStatusText(state.dub)
+    if (progress && state.dub.speechTotal > 0) {
+      progress.value = Math.round((state.dub.speechDone / state.dub.speechTotal) * 100)
+      progress.setAttribute('aria-label', status)
     }
   }
 
@@ -2362,6 +2460,110 @@
     render({ key: selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}` })
   }
 
+  async function dubSelected() {
+    const ids = selectedLibraryIds()
+    if (dubBusy() || summaryBusy() || state.convertingId !== null || state.uploadProgress || state.deleting
+      || state.confirmDelete || ids.length !== 1) return
+    await startDub(ids[0])
+  }
+
+  async function startDub(id) {
+    const video = state.videos.find(candidate => candidate.id === id)
+    if (!video) return
+    dubController?.abort()
+    const controller = new AbortController()
+    dubController = controller
+    const run = state.dubRun + 1
+    state.dubRun = run
+    state.dub = {
+      run, id, title: mediaTitle(video), phase: 'transcribing', segments: [], translations: [], speechDone: 0, speechTotal: 0, error: null,
+    }
+    clearNotice()
+    render({ key: 'dub-panel' })
+    try {
+      let response
+      try {
+        response = await fetch(`${API}/videos/${encodeURIComponent(id)}/dub`, {
+          method: 'POST', signal: controller.signal,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        throw { code: 'network' }
+      }
+      if ((response.headers.get('content-type') || '').includes('application/json')) {
+        // The server answers with JSON when the dubbing already exists or a request fails before streaming.
+        const body = await response.json()
+        if (!response.ok) {
+          throw body?.error && typeof body.error === 'object' ? body.error : { code: 'unknown' }
+        }
+        finishDub(body.audio, body.existing === true, run)
+        return
+      }
+      await readSummaryStream(response, event => {
+        if (state.dub?.run !== run || !event || typeof event !== 'object') return
+        if (event.type === 'status' && ['transcribing', 'translating', 'synthesizing', 'assembling'].includes(event.phase)) {
+          state.dub.phase = event.phase
+          if (Number.isFinite(event.total)) state.dub.speechTotal = event.total
+          renderBackground()
+          return
+        }
+        if (event.type === 'subtitle' && typeof event.text === 'string' && event.text.trim()) {
+          state.dub.segments.push({
+            start: Number.isFinite(event.start) ? event.start : null,
+            end: Number.isFinite(event.end) ? event.end : null,
+            text: event.text,
+          })
+          updateDubStreamOutput()
+          return
+        }
+        if (event.type === 'translation' && Number.isInteger(event.index) && typeof event.text === 'string' && event.text) {
+          state.dub.translations[event.index] = event.text
+          updateDubStreamOutput()
+          return
+        }
+        if (event.type === 'speech') {
+          if (Number.isFinite(event.done)) state.dub.speechDone = event.done
+          if (Number.isFinite(event.total)) state.dub.speechTotal = event.total
+          updateDubStreamOutput()
+          return
+        }
+        if (event.type === 'error') {
+          state.dub.phase = 'error'
+          state.dub.error = event.error && typeof event.error === 'object' ? event.error : { code: 'unknown' }
+          renderBackground()
+          return
+        }
+        if (event.type === 'done') finishDub(event.audio, event.existing === true, run)
+      })
+    } catch (error) {
+      if (state.dub?.run === run && !controller.signal.aborted) {
+        state.dub.phase = 'error'
+        state.dub.error = error && typeof error === 'object' ? error : { code: 'unknown' }
+        renderBackground()
+      }
+    }
+  }
+
+  function finishDub(audio, existing, run) {
+    if (state.dub?.run !== run || !audio || typeof audio !== 'object' || typeof audio.id !== 'string') return
+    state.selected.delete(state.dub.id)
+    state.dub = null
+    dubController = null
+    state.videos = [audio, ...state.videos.filter(video => video.id !== audio.id)]
+      .sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))
+    applyNotice('success', message(existing ? 'notice.dubExisting' : 'notice.dubDone', { title: mediaTitle(audio) }))
+    render({ key: `library-type-${state.libraryType}` })
+    void loadVideos(false)
+  }
+
+  function closeDub() {
+    dubController?.abort()
+    dubController = null
+    state.dubRun += 1
+    state.dub = null
+    render({ key: selectedLibraryIds().length === 1 ? 'dub-selected' : `library-type-${state.libraryType}` })
+  }
+
   function searchTerms() {
     return state.search.query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   }
@@ -2758,6 +2960,14 @@
     }
     if (action === 'close-summary') {
       closeSummary()
+      return
+    }
+    if (action === 'dub-selected') {
+      void dubSelected()
+      return
+    }
+    if (action === 'close-dub') {
+      closeDub()
       return
     }
     if (action === 'delete-selected') {

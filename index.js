@@ -56,6 +56,25 @@ const DEFAULT_YTDLP_ARGS = ['--js-runtimes', 'node']
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
+const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
+// Model settings saved from the web page override environment variables field by field.
+const MODEL_SETTING_FIELDS = Object.freeze({
+  asr: ['baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
+  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
+  translate: ['baseUrl', 'apiKey', 'model'],
+  tts: ['baseUrl', 'apiKey', 'model', 'voice'],
+})
+const MODEL_SETTING_LIMITS = {
+  baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
+  prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
+}
+const MODEL_TEST_TIMEOUT_MS = 30_000
+// Long transcripts are translated in batches and synthesized in limited parallel requests.
+const TRANSLATE_BATCH_SEGMENTS = 40
+const TRANSLATE_BATCH_CHARS = 3000
+const SPEECH_CHUNK_CHARS = 900
+const SPEECH_CONCURRENCY = 3
+const SPEECH_GAP_SECONDS = 0.3
 const MEDIA_PROCESS_TIMEOUT_MS = 3600000
 const SEARCH_MAX_QUERY_LENGTH = 100
 const SEARCH_MAX_TERMS = 8
@@ -309,6 +328,14 @@ function resolveOptions(overrides = {}) {
     chatModel: overrides.chatModel ?? env.CHAT_MODEL ?? 'gpt-4o-mini',
     chatSystemPrompt: overrides.chatSystemPrompt ?? env.CHAT_SYSTEM_PROMPT ?? DEFAULT_CHAT_SYSTEM_PROMPT,
     chatUserPrompt: overrides.chatUserPrompt ?? env.CHAT_USER_PROMPT ?? DEFAULT_CHAT_USER_PROMPT,
+    // Translation falls back to the chat model per field; speech synthesis must be configured explicitly.
+    translateBaseUrl: overrides.translateBaseUrl ?? env.TRANSLATE_BASE_URL ?? '',
+    translateApiKey: overrides.translateApiKey ?? env.TRANSLATE_API_KEY ?? '',
+    translateModel: overrides.translateModel ?? env.TRANSLATE_MODEL ?? '',
+    ttsBaseUrl: overrides.ttsBaseUrl ?? env.TTS_BASE_URL ?? '',
+    ttsApiKey: overrides.ttsApiKey ?? env.TTS_API_KEY ?? '',
+    ttsModel: overrides.ttsModel ?? env.TTS_MODEL ?? '',
+    ttsVoice: overrides.ttsVoice ?? env.TTS_VOICE ?? 'alloy',
     logger: overrides.logger ?? console,
   }
 }
@@ -358,6 +385,28 @@ function decodePrompt(value) {
 
 function renderUserPrompt(template, values) {
   return decodePrompt(template).replace(/\{\{(title|transcript)\}\}/g, (match, key) => values[key])
+}
+
+// A short silent WAV used by the settings page to check the ASR provider without ffmpeg.
+function silentWavBuffer(seconds = 0.3) {
+  const sampleRate = 8000
+  const samples = Math.max(1, Math.round(sampleRate * seconds))
+  const dataSize = samples * 2
+  const buffer = Buffer.alloc(44 + dataSize)
+  buffer.write('RIFF', 0)
+  buffer.writeUInt32LE(36 + dataSize, 4)
+  buffer.write('WAVE', 8)
+  buffer.write('fmt ', 12)
+  buffer.writeUInt32LE(16, 16)
+  buffer.writeUInt16LE(1, 20)
+  buffer.writeUInt16LE(1, 22)
+  buffer.writeUInt32LE(sampleRate, 24)
+  buffer.writeUInt32LE(sampleRate * 2, 28)
+  buffer.writeUInt16LE(2, 32)
+  buffer.writeUInt16LE(16, 34)
+  buffer.write('data', 36)
+  buffer.writeUInt32LE(dataSize, 40)
+  return buffer
 }
 
 function normalizeSearchText(value) {
@@ -473,6 +522,18 @@ function toErrorPayload(error) {
   }
 }
 
+async function mapWithConcurrency(items, limit, worker) {
+  let next = 0
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next
+      next += 1
+      await worker(items[index], index)
+    }
+  })
+  await Promise.all(runners)
+}
+
 async function storeTemporaryFile(source, target) {
   try {
     renameSync(source, target)
@@ -533,6 +594,7 @@ export function createApp(overrides = {}) {
   const receiving = new Set()
   const activeSummaryControllers = new Map()
   const activeConversionControllers = new Map()
+  const activeDubControllers = new Map()
   const searchCache = new Map()
   let searchCacheChars = 0
   const channelFeedCache = new Map()
@@ -2128,19 +2190,7 @@ export function createApp(overrides = {}) {
       await storeTemporaryFile(output, target)
       createdFiles.push(target)
 
-      let thumbnail = null
-      if (typeof record.thumbnail === 'string' && record.thumbnail.length > 0) {
-        const sourceThumbnail = resolveInside(dirs.root, record.thumbnail)
-        const extension = path.extname(sourceThumbnail).toLowerCase()
-        if (existsSync(sourceThumbnail) && IMAGE_EXTENSIONS.has(extension)) {
-          thumbnail = `thumbnails/${audioId}${extension}`
-          const targetThumbnail = resolveInside(dirs.root, thumbnail)
-          if (!existsSync(targetThumbnail)) {
-            await copyFile(sourceThumbnail, targetThumbnail)
-            createdFiles.push(targetThumbnail)
-          }
-        }
-      }
+      const thumbnail = await copyThumbnail(record, audioId, createdFiles)
       if (controller.signal.aborted) throw new AppError('conversion_aborted')
       const audioRecord = {
         id: audioId,
@@ -2180,6 +2230,21 @@ export function createApp(overrides = {}) {
   function writeSummaryEvent(res, event) {
     if (res.destroyed || res.writableEnded) return
     res.write(`${JSON.stringify(event)}\n`)
+  }
+
+  // Derived items (converted audio, dubbed audio) reuse the source cover.
+  async function copyThumbnail(record, newId, createdFiles) {
+    if (typeof record.thumbnail !== 'string' || record.thumbnail.length === 0) return null
+    const source = resolveInside(dirsOf().root, record.thumbnail)
+    const extension = path.extname(source).toLowerCase()
+    if (!existsSync(source) || !IMAGE_EXTENSIONS.has(extension)) return null
+    const thumbnail = `thumbnails/${newId}${extension}`
+    const target = resolveInside(dirsOf().root, thumbnail)
+    if (!existsSync(target)) {
+      await copyFile(source, target)
+      createdFiles.push(target)
+    }
+    return thumbnail
   }
 
   async function prepareSummaryAudio(record, tmpDir, signal) {
@@ -2297,18 +2362,24 @@ export function createApp(overrides = {}) {
       throw new AppError('chat_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
     }
     if (!response.ok) throw await providerError(response, 'chat_failed')
-    if (!response.body) throw new AppError('chat_failed', 'empty response body', 502)
-
     let total = ''
-    const append = delta => {
-      if (!delta) return
+    await readChatCompletion(response, 'chat_failed', delta => {
       total += delta
       onDelta(delta)
+    })
+    if (!total.trim()) throw new AppError('chat_empty')
+  }
+
+  // Reads an OpenAI-compatible chat completion, whether the provider answered with JSON or an SSE stream.
+  async function readChatCompletion(response, code, onDelta) {
+    if (!response.body) throw new AppError(code, 'empty response body', 502)
+    const append = delta => {
+      if (delta) onDelta(delta)
     }
     const contentType = response.headers.get('content-type') ?? ''
     if (contentType.includes('application/json')) {
       const payload = await response.json()
-      if (payload?.error) throw new AppError('chat_failed', cleanDetail(payload.error.message), 502)
+      if (payload?.error) throw new AppError(code, cleanDetail(payload.error.message), 502)
       append(summaryDelta(payload))
     } else {
       const decoder = new TextDecoder()
@@ -2322,9 +2393,9 @@ export function createApp(overrides = {}) {
         try {
           payload = JSON.parse(data)
         } catch {
-          throw new AppError('chat_failed', 'invalid streaming response', 502)
+          throw new AppError(code, 'invalid streaming response', 502)
         }
-        if (payload?.error) throw new AppError('chat_failed', cleanDetail(payload.error.message), 502)
+        if (payload?.error) throw new AppError(code, cleanDetail(payload.error.message), 502)
         append(summaryDelta(payload))
       }
       const consumeLine = line => {
@@ -2344,7 +2415,6 @@ export function createApp(overrides = {}) {
       if (pending) consumeLine(pending)
       consumeEvent()
     }
-    if (!total.trim()) throw new AppError('chat_empty')
   }
 
   async function summarizeItem(req, res, id) {
@@ -2403,6 +2473,329 @@ export function createApp(overrides = {}) {
     } finally {
       clearTimeout(timeout)
       if (activeSummaryControllers.get(id) === controller) activeSummaryControllers.delete(id)
+      res.off('close', onClose)
+      rmSync(tmpDir, { recursive: true, force: true })
+      if (!res.destroyed && !res.writableEnded) res.end()
+    }
+  }
+
+  // The translation model is optional: every empty field falls back to the chat model.
+  function translationTarget() {
+    const pick = (specific, fallback) => (typeof specific === 'string' && specific.trim() ? specific.trim() : fallback)
+    const apiKey = pick(options.translateApiKey, options.chatApiKey)
+    return {
+      endpoint: openAIEndpoint(pick(options.translateBaseUrl, options.chatBaseUrl), '/chat/completions', 'translate_config'),
+      apiKey: typeof apiKey === 'string' ? apiKey : '',
+      model: pick(options.translateModel, pick(options.chatModel, '')),
+    }
+  }
+
+  function ttsTarget() {
+    const baseUrl = typeof options.ttsBaseUrl === 'string' ? options.ttsBaseUrl.trim() : ''
+    const model = typeof options.ttsModel === 'string' ? options.ttsModel.trim() : ''
+    if (!baseUrl || !model) throw new AppError('tts_config', '请配置 TTS_BASE_URL 与 TTS_MODEL')
+    return {
+      endpoint: openAIEndpoint(baseUrl, '/audio/speech', 'tts_config'),
+      apiKey: typeof options.ttsApiKey === 'string' ? options.ttsApiKey.trim() : '',
+      model,
+      voice: (typeof options.ttsVoice === 'string' && options.ttsVoice.trim()) || 'alloy',
+    }
+  }
+
+  function translationBatches(segments) {
+    const batches = []
+    let current = []
+    let chars = 0
+    segments.forEach((segment, index) => {
+      const length = segment.text.length
+      if (current.length > 0 && (current.length >= TRANSLATE_BATCH_SEGMENTS || chars + length > TRANSLATE_BATCH_CHARS)) {
+        batches.push(current)
+        current = []
+        chars = 0
+      }
+      current.push(index)
+      chars += length
+    })
+    if (current.length > 0) batches.push(current)
+    return batches
+  }
+
+  // Accepts "[1] 译文", "【1】译文", "1. 译文", "1、译文" and similar line prefixes.
+  function parseTranslatedLines(content) {
+    const lines = new Map()
+    const pattern = /^\s*(?:[-*]\s*)?(?:[\[【(（]\s*(\d{1,4})\s*[\]】)）]|(?:\d{1,4})\s*[:：.、-])\s*(.*?)\s*$/gm
+    for (const match of String(content ?? '').matchAll(pattern)) {
+      const index = Number(match[1])
+      const text = match[2].replace(/^["“”'「』]+|["“”'「』]+$/g, '').trim()
+      if (Number.isInteger(index) && index > 0 && text) lines.set(index, text)
+    }
+    return lines
+  }
+
+  async function translateSegments(segments, signal, onTranslated) {
+    const target = translationTarget()
+    if (!target.model) throw new AppError('translate_config')
+    const translated = segments.map(segment => segment.text)
+    for (const batch of translationBatches(segments)) {
+      const userContent = batch.map(index => `[${index + 1}] ${segments[index].text}`).join('\n')
+      let response
+      try {
+        response = await fetch(target.endpoint, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: target.model,
+            stream: false,
+            temperature: 0.2,
+            messages: [
+              { role: 'system', content: DEFAULT_TRANSLATE_SYSTEM_PROMPT },
+              { role: 'user', content: userContent },
+            ],
+          }),
+          signal,
+        })
+      } catch (error) {
+        if (signal.aborted) throw error
+        throw new AppError('translate_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+      }
+      if (!response.ok) throw await providerError(response, 'translate_failed')
+      let content = ''
+      await readChatCompletion(response, 'translate_failed', delta => {
+        content += delta
+      })
+      // Models sometimes wrap the lines in a Markdown code fence.
+      const unfenced = content.trim().replace(/^```[a-z]*\s*\n([\s\S]*?)\n```\s*$/i, '$1')
+      const lines = parseTranslatedLines(unfenced)
+      let recovered = 0
+      for (const index of batch) {
+        const text = lines.get(index + 1)
+        if (text) {
+          translated[index] = text
+          recovered += 1
+        }
+      }
+      if (recovered === 0) throw new AppError('translate_failed', 'translation did not keep the numbered lines', 502)
+      for (const index of batch) onTranslated(index, translated[index])
+    }
+    return translated
+  }
+
+  // Splits translated text into speech requests, keeping each request well under provider input limits.
+  function speechUnits(texts) {
+    const units = []
+    for (const text of texts) {
+      const trimmed = text.trim()
+      if (!trimmed) continue
+      if (trimmed.length <= SPEECH_CHUNK_CHARS) {
+        units.push(trimmed)
+        continue
+      }
+      const pieces = trimmed.match(/[^。！？!?.\n]+[。！？!?.\n]*\s*/g) || [trimmed]
+      let buffer = ''
+      for (const piece of pieces) {
+        if (buffer && buffer.length + piece.length > SPEECH_CHUNK_CHARS) {
+          units.push(buffer.trim())
+          buffer = ''
+        }
+        buffer += piece
+      }
+      if (buffer.trim()) units.push(buffer.trim())
+    }
+    const chunkPattern = new RegExp(`[\\s\\S]{1,${SPEECH_CHUNK_CHARS}}`, 'g')
+    const sized = units.flatMap(unit => (unit.length > SPEECH_CHUNK_CHARS ? unit.match(chunkPattern) : [unit]))
+    return sized.length > 0 ? sized : null
+  }
+
+  async function synthesizeSpeech(text, target, signal) {
+    let response
+    try {
+      response = await fetch(target.endpoint, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
+        },
+        body: JSON.stringify({
+          model: target.model,
+          input: text,
+          voice: target.voice,
+          response_format: 'mp3',
+        }),
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) throw error
+      throw new AppError('tts_failed', cleanDetail(error instanceof Error ? error.message : String(error)), 502)
+    }
+    if (!response.ok) throw await providerError(response, 'tts_failed')
+    // Compatible services sometimes report failures with HTTP 200 and a JSON body.
+    if ((response.headers.get('content-type') ?? '').includes('application/json')) {
+      const payload = await response.json().catch(() => null)
+      throw new AppError('tts_failed', cleanDetail(payload?.error?.message ?? payload?.message ?? 'TTS returned JSON instead of audio'), 502)
+    }
+    const audio = Buffer.from(await response.arrayBuffer())
+    if (audio.length === 0) throw new AppError('tts_failed', 'TTS returned an empty audio file', 502)
+    return audio
+  }
+
+  // Normalizes every clip to the same PCM format, then joins them with short pauses.
+  async function assembleSpeech(tmpDir, count, signal) {
+    const ffmpeg = findFfmpeg()
+    if (!ffmpeg) throw new AppError('ffmpeg_required', '中文配音需要 ffmpeg 拼接音频')
+    const processOptions = {
+      maxBuffer: 1024 * 1024,
+      errorCode: 'dub_assembly_failed',
+      timeoutMs: MEDIA_PROCESS_TIMEOUT_MS,
+      signal,
+    }
+    const gap = path.join(tmpDir, 'gap.wav')
+    await runProcess(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-f', 'lavfi', '-i', 'anullsrc=r=24000:cl=mono', '-t', String(SPEECH_GAP_SECONDS),
+      '-c:a', 'pcm_s16le', gap,
+    ], processOptions)
+    const entries = []
+    for (let index = 0; index < count; index += 1) {
+      const stem = `speech-${String(index).padStart(5, '0')}`
+      const wav = path.join(tmpDir, `${stem}.wav`)
+      await runProcess(ffmpeg, [
+        '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+        '-i', path.join(tmpDir, `${stem}.mp3`), '-vn', '-ac', '1', '-ar', '24000', '-c:a', 'pcm_s16le', wav,
+      ], processOptions)
+      if (index > 0) entries.push(`file '${gap}'`)
+      entries.push(`file '${wav}'`)
+    }
+    const listFile = path.join(tmpDir, 'concat.txt')
+    writeFileSync(listFile, `${entries.join('\n')}\n`, 'utf8')
+    const output = path.join(tmpDir, 'dub.mp3')
+    await runProcess(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
+      '-f', 'concat', '-safe', '0', '-i', listFile,
+      '-codec:a', 'libmp3lame', '-q:a', '2', output,
+    ], processOptions)
+    if (!existsSync(output) || statSync(output).size === 0) {
+      throw new AppError('dub_assembly_failed', 'ffmpeg finished without an MP3 file')
+    }
+    return output
+  }
+
+  async function dubItem(req, res, id) {
+    const record = findVideo(id)
+    if (!record) throw new AppError('not_found', null, 404)
+    const dubId = `dub-${id}`
+    if (activeDubControllers.has(id) || activeDubControllers.has(dubId)) throw new AppError('dub_active', null, 409)
+    const existing = findVideo(dubId)
+    if (existing) {
+      sendJson(res, 200, { audio: publicVideo(existing), existing: true })
+      return
+    }
+    // Validate every provider before streaming so configuration problems surface as JSON errors.
+    const tts = ttsTarget()
+    translationTarget()
+    const asrEndpoint = openAIEndpoint(options.asrBaseUrl, '/audio/transcriptions', 'asr_config')
+    const dirs = dirsOf()
+    const tmpDir = mkdtempSync(path.join(dirs.tmp, 'dub-'))
+    const controller = new AbortController()
+    activeDubControllers.set(id, controller)
+    activeDubControllers.set(dubId, controller)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, MEDIA_PROCESS_TIMEOUT_MS)
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort()
+    }
+    res.once('close', onClose)
+    const createdFiles = []
+    let saved = false
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders()
+    try {
+      writeSummaryEvent(res, { type: 'status', phase: 'transcribing' })
+      let segments = null
+      try {
+        const savedSummary = readSavedSummary(id)
+        if (savedSummary && savedSummary.subtitles.length > 0) segments = savedSummary.subtitles
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== 'summary_corrupt') throw error
+      }
+      if (!segments) {
+        const audioFile = await prepareSummaryAudio(record, tmpDir, controller.signal)
+        const transcript = await transcribeAudio(audioFile, asrEndpoint, controller.signal)
+        segments = transcript.segments.length > 0
+          ? transcript.segments
+          : [{ start: null, end: null, text: transcript.text }]
+      }
+      for (const segment of segments) writeSummaryEvent(res, { type: 'subtitle', ...segment })
+
+      writeSummaryEvent(res, { type: 'status', phase: 'translating' })
+      const translated = await translateSegments(segments, controller.signal, (index, text) => {
+        writeSummaryEvent(res, { type: 'translation', index, text })
+      })
+      const units = speechUnits(translated)
+      if (!units) throw new AppError('translate_failed', 'nothing to synthesize', 502)
+
+      writeSummaryEvent(res, { type: 'status', phase: 'synthesizing', total: units.length })
+      let done = 0
+      await mapWithConcurrency(units, SPEECH_CONCURRENCY, async (text, index) => {
+        const audio = await synthesizeSpeech(text, tts, controller.signal)
+        writeFileSync(path.join(tmpDir, `speech-${String(index).padStart(5, '0')}.mp3`), audio)
+        done += 1
+        writeSummaryEvent(res, { type: 'speech', done, total: units.length })
+      })
+
+      writeSummaryEvent(res, { type: 'status', phase: 'assembling' })
+      const output = await assembleSpeech(tmpDir, units.length, controller.signal)
+      if (controller.signal.aborted) throw new AppError('summary_aborted')
+      const filename = `videos/${dubId}.mp3`
+      const target = resolveInside(dirs.root, filename)
+      if (existsSync(target)) throw new AppError('file_exists', null, 409)
+      await storeTemporaryFile(output, target)
+      createdFiles.push(target)
+      const thumbnail = await copyThumbnail(record, dubId, createdFiles)
+      if (controller.signal.aborted) throw new AppError('summary_aborted')
+      const dubRecord = {
+        id: dubId,
+        type: 'audio',
+        title: `${record.title}（中文配音）`,
+        channel: record.channel ?? null,
+        duration: null,
+        size: statSync(target).size,
+        mime: 'audio/mpeg',
+        url: record.url,
+        filename,
+        thumbnail,
+        createdAt: new Date().toISOString(),
+      }
+      writeLibrary([...readLibrary(), dubRecord])
+      saved = true
+      writeSummaryEvent(res, { type: 'done', audio: publicVideo(dubRecord), existing: false })
+    } catch (error) {
+      if (!saved) {
+        for (const file of createdFiles) {
+          try { rmSync(file, { force: true }) } catch { /* best effort */ }
+        }
+      }
+      if (timedOut) {
+        writeSummaryEvent(res, { type: 'error', error: { code: 'dub_timeout', detail: null } })
+      } else if (!controller.signal.aborted) {
+        const payload = toErrorPayload(error)
+        logWarning(`dub ${id} failed: ${payload.code}${payload.detail ? ` (${payload.detail})` : ''}`)
+        writeSummaryEvent(res, { type: 'error', error: payload })
+      }
+    } finally {
+      clearTimeout(timeout)
+      if (activeDubControllers.get(id) === controller) activeDubControllers.delete(id)
+      if (activeDubControllers.get(dubId) === controller) activeDubControllers.delete(dubId)
       res.off('close', onClose)
       rmSync(tmpDir, { recursive: true, force: true })
       if (!res.destroyed && !res.writableEnded) res.end()
@@ -2515,6 +2908,10 @@ export function createApp(overrides = {}) {
     }
     if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'audio') {
       await convertVideoToAudio(req, res, decodeSegment(segments[1]))
+      return
+    }
+    if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'dub') {
+      await dubItem(req, res, decodeSegment(segments[1]))
       return
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && segments.length === 3 && segments[0] === 'videos') {

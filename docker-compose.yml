@@ -22,6 +22,13 @@ services:
       CHAT_MODEL: ${CHAT_MODEL:-gpt-4o-mini}
       CHAT_SYSTEM_PROMPT: ${CHAT_SYSTEM_PROMPT:-你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。}
       CHAT_USER_PROMPT: ${CHAT_USER_PROMPT:-视频标题：{{title}}\n\n字幕内容：\n{{transcript}}}
+      TRANSLATE_BASE_URL: ${TRANSLATE_BASE_URL:-}
+      TRANSLATE_API_KEY: ${TRANSLATE_API_KEY:-}
+      TRANSLATE_MODEL: ${TRANSLATE_MODEL:-}
+      TTS_BASE_URL: ${TTS_BASE_URL:-}
+      TTS_API_KEY: ${TTS_API_KEY:-}
+      TTS_MODEL: ${TTS_MODEL:-}
+      TTS_VOICE: ${TTS_VOICE:-alloy}
       BASIC_AUTH_USER: ${BASIC_AUTH_USER:-admin}
       BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:-}
       MAX_CONCURRENT: ${MAX_CONCURRENT:-2}

@@ -156,6 +156,7 @@ function bootApp(savedLanguage = null, {
   channelServer = {},
   jobs = null,
   videos = null,
+  dubEvents = null,
 } = {}) {
   const ids = [
     'content', 'main-scroll', 'notice-area', 'live-status', 'live-alert',
@@ -318,6 +319,25 @@ function bootApp(savedLanguage = null, {
       }
       if (url === '/api/jobs' && jobs !== null) return respond({ jobs })
       if (url === '/api/videos' && videos !== null) return respond({ videos })
+      if (method === 'POST' && /^\/api\/videos\/[^/]+\/dub$/.test(url) && dubEvents !== null) {
+        // The dubbing endpoint streams NDJSON progress events.
+        const chunks = dubEvents.map(event => new TextEncoder().encode(`${JSON.stringify(event)}\n`))
+        let index = 0
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: name => (name === 'content-type' ? 'application/x-ndjson; charset=utf-8' : null) },
+          body: {
+            getReader: () => ({
+              // One chunk per macrotask, so a test can observe the panel between phases.
+              read: async () => {
+                await new Promise(resolve => setImmediate(resolve))
+                return index < chunks.length ? { done: false, value: chunks[index++] } : { done: true, value: undefined }
+              },
+            }),
+          },
+        })
+      }
       return new Promise(() => {})
     },
     Element: FakeElement,
@@ -327,6 +347,8 @@ function bootApp(savedLanguage = null, {
     HTMLMediaElement: FakeMediaElement,
     HTMLImageElement: class extends FakeElement {},
     URL,
+    TextDecoder,
+    AbortController,
   }
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
@@ -783,4 +805,55 @@ test('library cards badge only recognized audio, or the one being recognized', a
   booted.listeners.click({ target: booted.elements.get('language-toggle') })
   const englishHtml = booted.elements.get('content').innerHTML
   assert.match(englishHtml, /cover-badge cover-badge-recognized">[^]*?Recognized/)
+})
+
+test('library dubbing button streams dubbing progress and then lists the dubbed audio', async () => {
+  const videos = [{
+    id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: false,
+  }]
+  const dubbed = { id: 'dub-a1', type: 'audio', title: 'Audio one（中文配音）', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: false }
+  const dubEvents = [
+    { type: 'status', phase: 'transcribing' },
+    { type: 'subtitle', start: 0, end: 1, text: 'Hello.' },
+    { type: 'status', phase: 'translating' },
+    { type: 'translation', index: 0, text: '你好。' },
+    { type: 'status', phase: 'synthesizing', total: 1 },
+    { type: 'speech', done: 1, total: 1 },
+    { type: 'status', phase: 'assembling' },
+    { type: 'done', audio: dubbed, existing: false },
+  ]
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, videos, dubEvents })
+  await settle()
+  const html = booted.elements.get('content').innerHTML
+  assert.match(html, /data-action="summarize-selected"[^>]*>内容总结</)
+  assert.match(html, /data-action="dub-selected"[^]*?>中文配音<\/button>/)
+  assert.match(html, /data-action="dub-selected"[^>]* disabled/, 'dubbing needs exactly one selected item')
+
+  const checkbox = new FakeInputElement()
+  checkbox.dataset = { select: 'video', videoId: 'a1' }
+  checkbox.checked = true
+  booted.listeners.change({ target: checkbox })
+  assert.doesNotMatch(booted.elements.get('content').innerHTML, /data-action="dub-selected"[^>]* disabled/)
+
+  // The server lists the dubbed audio once the stream reports completion.
+  videos.push(dubbed)
+  clickDataAction(booted, { action: 'dub-selected' })
+  await settle()
+  const runningHtml = booted.elements.get('content').innerHTML
+  assert.match(runningHtml, /class="summary-panel dub-panel"/)
+  assert.match(runningHtml, /正在识别带时间戳的字幕/)
+  assert.match(runningHtml, /data-action="dub-selected"[^>]* disabled[^>]*>配音中…</)
+  assert.match(runningHtml, /data-action="summarize-selected"[^>]* disabled/, 'summary waits while dubbing')
+
+  await settle()
+  await settle()
+  let doneHtml = booted.elements.get('content').innerHTML
+  for (let round = 0; round < 20 && /dub-panel/.test(doneHtml); round += 1) {
+    await settle()
+    doneHtml = booted.elements.get('content').innerHTML
+  }
+  assert.doesNotMatch(doneHtml, /dub-panel/)
+  assert.match(doneHtml, /Audio one（中文配音）/)
+  assert.match(booted.elements.get('notice-area').innerHTML, /已生成中文配音：MP3 · Audio one（中文配音）/)
 })
