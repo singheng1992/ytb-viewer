@@ -19,10 +19,11 @@ function writeExecutable(directory, filename, source) {
   return file
 }
 
-function fakeYtDlpSource({ writeThumbnail = true } = {}) {
+function fakeYtDlpSource({ writeThumbnail = true, argsLog = null } = {}) {
   return `#!${process.execPath}
-const { writeFileSync } = require('node:fs')
+const { writeFileSync${argsLog ? ', appendFileSync' : ''} } = require('node:fs')
 const args = process.argv.slice(2)
+${argsLog ? `appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + '\\n')` : ''}
 if (args.includes('--version')) {
   process.stdout.write('fake yt-dlp 1.0\\n')
   process.exit(0)
@@ -380,6 +381,55 @@ test('MP3 and video downloads coexist and can be deleted independently', async (
     for (const route of ['stream', 'thumbnail']) {
       assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/${route}`)).status, 200)
     }
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('download resolution and audio quality are validated and passed to yt-dlp', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-quality-'))
+  const argsLog = path.join(workspace, 'yt-dlp-args.jsonl')
+  const app = await launch({
+    dataDir: path.join(workspace, 'data'),
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource({ argsLog })),
+    ffmpegPath: writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}\nprocess.exit(0)`),
+    maxConcurrent: 1,
+  })
+  const post = body => fetch(`${app.url}/api/download`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const url = `https://youtu.be/${TEST_VIDEO_ID}`
+  try {
+    const invalidResolution = await post({ url, resolution: '999' })
+    assert.equal(invalidResolution.status, 400)
+    assert.equal((await invalidResolution.json()).error.code, 'invalid_resolution')
+    const invalidAudio = await post({ url, type: 'audio', audioQuality: 'lossless' })
+    assert.equal(invalidAudio.status, 400)
+    assert.equal((await invalidAudio.json()).error.code, 'invalid_audio_quality')
+
+    const videoJob = (await (await post({ url, resolution: '1080', audioQuality: '128K' })).json()).job
+    assert.equal(videoJob.resolution, '1080')
+    assert.equal(videoJob.audioQuality, '128K')
+    const audioJob = (await (await post({ url, type: 'audio', resolution: '720', audioQuality: '192K' })).json()).job
+    assert.equal(audioJob.resolution, '720')
+    assert.equal(audioJob.audioQuality, '192K')
+    for (const job of [videoJob, audioJob]) {
+      const completed = await waitForJob(app.url, job.id)
+      assert.equal(completed.status, 'done', JSON.stringify(completed.error))
+      assert.equal(completed.resolution, job.resolution)
+      assert.equal(completed.audioQuality, job.audioQuality)
+    }
+
+    const invocations = readFileSync(argsLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const videoArgs = invocations.find(args => args.includes('--merge-output-format'))
+    const audioArgs = invocations.find(args => args.includes('--extract-audio'))
+    assert.ok(videoArgs)
+    assert.ok(audioArgs)
+    assert.match(videoArgs[videoArgs.indexOf('-f') + 1], /height<=1080/)
+    assert.doesNotMatch(videoArgs[videoArgs.indexOf('-f') + 1], /height<=720/)
+    assert.equal(audioArgs[audioArgs.indexOf('-f') + 1], 'bestaudio/best')
+    assert.equal(audioArgs[audioArgs.indexOf('--audio-quality') + 1], '192K')
   } finally {
     await app.close()
     rmSync(workspace, { recursive: true, force: true })

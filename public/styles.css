@@ -437,6 +437,39 @@ button {
   padding: 0 10px;
 }
 
+.download-options {
+  min-width: 0;
+  margin: 8px 0 0;
+  padding: 12px 14px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.download-options legend {
+  padding: 0 6px;
+}
+
+.download-option-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 14px;
+}
+
+.download-option {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.download-select {
+  cursor: pointer;
+}
+
+.download-options-hint {
+  grid-column: 1 / -1;
+}
+
 .hint {
   margin: 0;
   color: var(--text-muted);
@@ -1067,6 +1100,7 @@ button {
 .btn:focus-visible,
   .url-input:focus-visible,
   .settings-input:focus-visible,
+  .download-select:focus-visible,
 .checkbox:focus-visible,
 .card-check:focus-visible,
 .notice-close:focus-visible,
@@ -2237,6 +2271,10 @@ button {
 
   .download-btn {
     width: 100%;
+  }
+
+  .download-option-grid {
+    grid-template-columns: 1fr;
   }
 
   .search-submit {

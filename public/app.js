@@ -130,6 +130,8 @@
     jobsSignature: '',
     url: '',
     thirdPartyUrl: '',
+    videoResolution: 'best',
+    audioQuality: '0',
     submitting: false,
     uploadProgress: '',
     convertingId: null,
@@ -210,6 +212,8 @@
   }
 
   const SEARCH_DEBOUNCE_MS = 300
+  const DOWNLOAD_VIDEO_RESOLUTIONS = ['best', '2160', '1440', '1080', '720', '480', '360']
+  const DOWNLOAD_AUDIO_QUALITIES = ['0', '320K', '256K', '192K', '128K', '96K']
   const CHANNEL_FEED_LIMIT = 10
   const AVATAR_POLL_DELAYS = [3000, 6000, 12000, 20000, 30000, 30000]
 
@@ -1702,6 +1706,32 @@
               <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="audio-button" title="${escapeHtml(t('download.audioTitle'))}"${state.submitting ? ' disabled' : ''}>${state.submitting === 'audio' ? escapeHtml(t('download.submitting')) : escapeHtml(t('download.submitAudio'))}</button>
             </div>
           </div>
+          <fieldset class="download-options"${state.submitting ? ' disabled' : ''}>
+            <legend class="field-label">${escapeHtml(t('download.optionsTitle'))}</legend>
+            <div class="download-option-grid">
+              <div class="download-option">
+                <label class="field-label" for="video-resolution">${escapeHtml(t('download.videoResolution'))}</label>
+                <select id="video-resolution" class="settings-input download-select" data-focus="video-resolution" data-download-option="resolution">
+                  ${DOWNLOAD_VIDEO_RESOLUTIONS.map(value => {
+                    const label = value === 'best'
+                      ? t('download.resolutionBest')
+                      : `${value}p${value === '2160' ? ' (4K)' : value === '1440' ? ' (2K)' : ''}`
+                    return `<option value="${value}"${state.videoResolution === value ? ' selected' : ''}>${escapeHtml(label)}</option>`
+                  }).join('')}
+                </select>
+              </div>
+              <div class="download-option">
+                <label class="field-label" for="audio-quality">${escapeHtml(t('download.audioQuality'))}</label>
+                <select id="audio-quality" class="settings-input download-select" data-focus="audio-quality" data-download-option="audioQuality">
+                  ${DOWNLOAD_AUDIO_QUALITIES.map(value => {
+                    const label = value === '0' ? t('download.audioQualityBest') : `${value.slice(0, -1)} kbps`
+                    return `<option value="${value}"${state.audioQuality === value ? ' selected' : ''}>${escapeHtml(label)}</option>`
+                  }).join('')}
+                </select>
+              </div>
+              <p class="hint download-options-hint">${escapeHtml(t('download.optionsHint'))}</p>
+            </div>
+          </fieldset>
           ${state.formError
             ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.formError))}</p>`
             : ''}
@@ -2696,7 +2726,12 @@
     state.submitting = type
     render({ key: 'url-input', selection: 'end' })
     try {
-      const data = await api('/download', postJson({ url: raw, type }))
+      const data = await api('/download', postJson({
+        url: raw,
+        type,
+        resolution: state.videoResolution,
+        audioQuality: state.audioQuality,
+      }))
       if (data.existing) {
         state.url = ''
         state.submitting = false
@@ -2750,7 +2785,12 @@
     try {
       await api(`/jobs/${encodeURIComponent(jobId)}/dismiss`, { method: 'POST' })
       state.jobs = state.jobs.filter(candidate => candidate.id !== jobId)
-      const data = await api('/download', postJson({ url: job.url, type: job.type }))
+      const data = await api('/download', postJson({
+        url: job.url,
+        type: job.type,
+        resolution: job.resolution || 'best',
+        audioQuality: job.audioQuality || '0',
+      }))
       state.retryingId = null
       if (data.existing) {
         applyNotice('info', message('notice.alreadyInLibrary', { title: mediaTitle(data.existing) }))
@@ -3646,6 +3686,14 @@
   function handleChange(event) {
     const target = event.target
     if (target instanceof HTMLSelectElement) {
+      if (target.dataset.downloadOption === 'resolution') {
+        if (DOWNLOAD_VIDEO_RESOLUTIONS.includes(target.value)) state.videoResolution = target.value
+        return
+      }
+      if (target.dataset.downloadOption === 'audioQuality') {
+        if (DOWNLOAD_AUDIO_QUALITIES.includes(target.value)) state.audioQuality = target.value
+        return
+      }
       if (target.dataset.settingModel === 'tts' && target.dataset.settingField === 'provider') {
         changeTtsProvider(target.value)
       } else if (target.dataset.settingModel && target.dataset.settingField) {

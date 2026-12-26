@@ -214,6 +214,7 @@ function bootApp(savedLanguage = null, {
       },
     },
   }
+  const downloadRequests = []
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -360,6 +361,7 @@ function bootApp(savedLanguage = null, {
         return respond(result)
       }
       if (url === '/api/download') {
+        downloadRequests.push(body)
         return Promise.resolve({
           ok: existingDownload !== null,
           status: existingDownload === null ? 400 : 200,
@@ -368,6 +370,9 @@ function bootApp(savedLanguage = null, {
             return { error: { code: 'invalid_url', detail: '原始 server detail {keep}' } }
           },
         })
+      }
+      if (method === 'POST' && /^\/api\/jobs\/[^/]+\/dismiss$/.test(url)) {
+        return respond({ dismissed: true })
       }
       if (url === '/api/jobs' && jobs !== null) return respond({ jobs })
       if (url === '/api/videos' && videos !== null) return respond({ videos })
@@ -407,7 +412,7 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi, settingsApi }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests }
 }
 
 async function settle() {
@@ -518,6 +523,57 @@ test('app boot honors saved English without changing the saved theme preference'
   assert.equal(booted.context.document.documentElement.dataset.theme, 'light')
   assert.equal(booted.elements.get('language-toggle').textContent, '中')
   assert.deepEqual(booted.writes, [])
+})
+
+test('download form renders and submits the selected video resolution and audio quality', async () => {
+  const booted = bootApp()
+  const { elements, listeners, downloadRequests } = booted
+  assert.match(elements.get('content').innerHTML, /id="video-resolution"/)
+  assert.match(elements.get('content').innerHTML, /id="audio-quality"/)
+  assert.match(elements.get('content').innerHTML, /最佳（源站可用最高）/)
+  assert.match(elements.get('content').innerHTML, /最佳（VBR）/)
+
+  const resolution = new FakeSelectElement('video-resolution')
+  resolution.dataset = { downloadOption: 'resolution' }
+  resolution.value = '1080'
+  listeners.change({ target: resolution })
+  const quality = new FakeSelectElement('audio-quality')
+  quality.dataset = { downloadOption: 'audioQuality' }
+  quality.value = '192K'
+  listeners.change({ target: quality })
+  const input = new FakeInputElement('video-url')
+  input.value = 'https://youtu.be/TestVideo01'
+  listeners.input({ target: input, isComposing: false })
+
+  const form = new FakeFormElement('download-form')
+  listeners.submit({ target: form, submitter: { value: 'video' }, preventDefault() {} })
+  await settle()
+  listeners.submit({ target: form, submitter: { value: 'audio' }, preventDefault() {} })
+  await settle()
+  const expected = {
+    url: 'https://youtu.be/TestVideo01', resolution: '1080', audioQuality: '192K',
+  }
+  assert.deepEqual(downloadRequests, [
+    { ...expected, type: 'video' },
+    { ...expected, type: 'audio' },
+  ])
+  assert.match(elements.get('content').innerHTML, /value="1080" selected/)
+  assert.match(elements.get('content').innerHTML, /value="192K" selected/)
+})
+
+test('retrying a failed download preserves its original quality options', async () => {
+  const job = {
+    id: 'job-quality', videoId: 'TestVideo01', type: 'video', url: 'https://www.youtube.com/watch?v=TestVideo01',
+    resolution: '720', audioQuality: '128K', status: 'error', phase: 'error', progress: 0, title: 'Quality test',
+    error: { code: 'download_failed', detail: null }, createdAt: '2026-12-26T00:00:00.000Z', updatedAt: '2026-12-26T00:00:01.000Z',
+  }
+  const booted = bootApp(null, { jobs: [job] })
+  await settle()
+  clickDataAction(booted, { action: 'retry-job', jobId: job.id })
+  await settle()
+  assert.deepEqual(booted.downloadRequests[0], {
+    url: job.url, type: 'video', resolution: '720', audioQuality: '128K',
+  })
 })
 
 test('dynamic notifications retranslate without translating the media title', async () => {

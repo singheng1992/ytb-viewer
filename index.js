@@ -57,6 +57,8 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PUBLIC_DIR = path.join(HERE, 'public')
 const API_PREFIX = '/api/'
 const DEFAULT_YTDLP_ARGS = ['--js-runtimes', 'node']
+const VIDEO_RESOLUTIONS = new Set(['best', '2160', '1440', '1080', '720', '480', '360'])
+const AUDIO_QUALITIES = new Set(['0', '320K', '256K', '192K', '128K', '96K'])
 const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1'
 const DEFAULT_MIMO_BASE_URL = 'https://api.xiaomimimo.com/v1'
 const DEFAULT_MIMO_MODEL = 'mimo-v2.5-tts'
@@ -1288,6 +1290,8 @@ export function createApp(overrides = {}) {
       videoId: job.videoId,
       type: job.type,
       url: job.url,
+      resolution: job.resolution,
+      audioQuality: job.audioQuality,
       status: job.status,
       phase: job.phase,
       progress: job.progress,
@@ -1561,14 +1565,18 @@ export function createApp(overrides = {}) {
     throw new AppError('channel_metadata_failed', failures.join('\n'))
   }
 
-  function chooseFormat(info, hasFfmpeg) {
+  function chooseFormat(info, hasFfmpeg, resolution = 'best') {
     const formats = Array.isArray(info.formats) ? info.formats : []
     const hasMuxed = formats.some(format => format
       && typeof format.vcodec === 'string' && format.vcodec !== 'none'
       && typeof format.acodec === 'string' && format.acodec !== 'none')
-    if (hasFfmpeg) return 'bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/b'
+    const height = resolution === 'best' ? '' : `[height<=${resolution}]`
+    if (hasFfmpeg) {
+      const mp4 = `bv*${height}[ext=mp4]+ba[ext=m4a]/b${height}[ext=mp4]`
+      return height ? `${mp4}/bv*${height}+ba/b${height}` : `${mp4}/b`
+    }
     if (hasMuxed || formats.length === 0) {
-      return 'b[ext=mp4][vcodec!=none][acodec!=none]/b[vcodec!=none][acodec!=none]'
+      return `b${height}[ext=mp4][vcodec!=none][acodec!=none]/b${height}[vcodec!=none][acodec!=none]`
     }
     throw new AppError('no_compatible_format')
   }
@@ -1607,7 +1615,7 @@ export function createApp(overrides = {}) {
       '-f',
       selector,
       ...(job.type === 'audio'
-        ? ['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '0']
+        ? ['--extract-audio', '--audio-format', 'mp3', '--audio-quality', job.audioQuality || '0']
         : ['--merge-output-format', 'mp4']),
       ...(ffmpegCache && ffmpegCache !== 'ffmpeg' ? ['--ffmpeg-location', ffmpegCache] : []),
       '--restrict-filenames',
@@ -1713,7 +1721,9 @@ export function createApp(overrides = {}) {
         ? Math.max(0, Math.round(info.duration))
         : null
       updateJob(job, { title })
-      const selector = job.type === 'audio' ? 'bestaudio/best' : chooseFormat(info, ffmpeg !== null)
+      const selector = job.type === 'audio'
+        ? 'bestaudio/best'
+        : chooseFormat(info, ffmpeg !== null, job.resolution)
       updateJob(job, { phase: 'downloading', progress: 0 })
       await downloadMedia(ytDlp, job, selector, tmpDir)
       updateJob(job, { phase: 'finalize', progress: 100 })
@@ -1780,9 +1790,17 @@ export function createApp(overrides = {}) {
     }
   }
 
-  function startDownload(rawUrl, type = 'video') {
+  function startDownload(rawUrl, type = 'video', requested = {}) {
     if (disposed) throw new AppError('internal_error', 'the server is shutting down', 500)
     if (type !== 'audio' && type !== 'video') throw new AppError('invalid_type')
+    const resolution = requested.resolution ?? 'best'
+    const audioQuality = requested.audioQuality ?? '0'
+    if (typeof resolution !== 'string' || !VIDEO_RESOLUTIONS.has(resolution)) {
+      throw new AppError('invalid_resolution')
+    }
+    if (typeof audioQuality !== 'string' || !AUDIO_QUALITIES.has(audioQuality)) {
+      throw new AppError('invalid_audio_quality')
+    }
     const { videoId: sourceId, url, platform } = parseVideo(rawUrl)
     const videoId = type === 'audio' ? `audio-${sourceId}` : sourceId
     if (receiving.has(videoId) || activeConversionControllers.has(videoId)) throw new AppError('job_active', null, 409)
@@ -1801,6 +1819,8 @@ export function createApp(overrides = {}) {
       sourceId,
       type,
       url,
+      resolution,
+      audioQuality,
       platform,
       status: 'queued',
       phase: 'queued',
@@ -3406,7 +3426,7 @@ export function createApp(overrides = {}) {
     }
     if (req.method === 'POST' && segments.length === 1 && segments[0] === 'download') {
       const body = await readJsonBody(req)
-      const result = startDownload(body.url, body.type)
+      const result = startDownload(body.url, body.type, body)
       sendJson(res, 200, result)
       return
     }
