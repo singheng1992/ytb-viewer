@@ -129,6 +129,7 @@
     jobs: [],
     jobsSignature: '',
     url: '',
+    thirdPartyUrl: '',
     submitting: false,
     uploadProgress: '',
     convertingId: null,
@@ -1654,6 +1655,33 @@
         </form>
       </div>
     `
+    const thirdPartyHtml = `
+      <section class="card third-party-card" aria-labelledby="third-party-download-title">
+        <h2 class="section-title third-party-title" id="third-party-download-title">${escapeHtml(t('download.thirdPartyTitle'))}</h2>
+        <form class="form third-party-form" id="third-party-download-form" novalidate>
+          <label class="field-label" for="third-party-video-url">${escapeHtml(t('download.thirdPartyUrlLabel'))}</label>
+          <div class="form-row">
+            <input
+              id="third-party-video-url"
+              class="url-input"
+              data-focus="third-party-url-input"
+              type="url"
+              inputmode="url"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="${escapeHtml(t('download.thirdPartyUrlPlaceholder'))}"
+              value="${escapeHtml(state.thirdPartyUrl)}"
+              aria-describedby="third-party-download-hint"
+            >
+            <div class="download-actions">
+              <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="third-party-download-button">${escapeHtml(t('download.submitVideo'))}</button>
+              <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="third-party-audio-button" title="${escapeHtml(t('download.audioTitle'))}">${escapeHtml(t('download.submitAudio'))}</button>
+            </div>
+          </div>
+          <p id="third-party-download-hint" class="hint">${escapeHtml(t('download.thirdPartyPending'))}</p>
+        </form>
+      </section>
+    `
     const activeHtml = activeJobs.length > 0
       ? `
         <section class="jobs" aria-label="${escapeHtml(t('download.jobsLabel'))}">
@@ -1669,7 +1697,7 @@
         </section>
       `
       : ''
-    return `${formHtml}${activeHtml}${failedHtml}`
+    return `${formHtml}${thirdPartyHtml}${activeHtml}${failedHtml}`
   }
 
   function renderJob(job) {
@@ -3489,6 +3517,12 @@
       void saveSettings()
       return
     }
+    if (form.id === 'third-party-download-form') {
+      event.preventDefault()
+      applyNotice('info', message('download.thirdPartyPending'))
+      renderChrome()
+      return
+    }
     if (form.id !== 'download-form') return
     event.preventDefault()
     void submitDownload(event.submitter?.value || 'video')
@@ -3508,6 +3542,10 @@
     }
     if (target.id === 'video-url') {
       state.url = target.value
+      return
+    }
+    if (target.id === 'third-party-video-url') {
+      state.thirdPartyUrl = target.value
       return
     }
     if (target.id === 'channel-url') {

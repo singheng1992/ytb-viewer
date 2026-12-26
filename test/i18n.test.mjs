@@ -86,13 +86,15 @@ test('blocked storage does not prevent initialization or in-memory switching', (
 
 test('core messages translate and interpolation preserves user and media text verbatim', () => {
   const { i18n } = initializeI18n()
-  assert.equal(i18n.t('download.title'), '新建下载')
+  assert.equal(i18n.t('download.title'), '本地下载')
+  assert.equal(i18n.t('download.thirdPartyTitle'), '第三方下载')
   assert.equal(i18n.t('library.itemCount', { count: 3 }), '共 3 项')
   assert.equal(i18n.t('phase.downloading'), '正在下载')
   assert.equal(i18n.t('error.network'), '无法连接到服务，请检查网络或确认服务正在运行。')
 
   i18n.setLanguage('en')
-  assert.equal(i18n.t('download.title'), 'New download')
+  assert.equal(i18n.t('download.title'), 'Local download')
+  assert.equal(i18n.t('download.thirdPartyTitle'), 'Third-party download')
   assert.equal(i18n.t('library.itemCount', { count: 3 }), '3 items')
   assert.equal(i18n.t('phase.downloading'), 'Downloading')
   assert.equal(i18n.t('error.network'), 'Unable to connect. Check your network and make sure the service is running.')
@@ -473,7 +475,9 @@ function submitSettings(booted) {
 test('language button updates the real app UI, dynamic errors, storage, and accessibility text', async () => {
   const booted = bootApp()
   const { context, elements, listeners, writes } = booted
-  assert.match(elements.get('content').innerHTML, /新建下载/)
+  assert.match(elements.get('content').innerHTML, /本地下载/)
+  assert.match(elements.get('content').innerHTML, /第三方下载/)
+  assert.match(elements.get('content').innerHTML, /id="third-party-video-url"/)
   assert.equal(elements.get('language-toggle').textContent, 'EN')
 
   clickLanguage(booted)
@@ -484,7 +488,8 @@ test('language button updates the real app UI, dynamic errors, storage, and acce
   assert.equal(elements.get('language-toggle').textContent, '中')
   assert.equal(elements.get('language-toggle').attributes['aria-label'], 'Switch to Chinese')
   assert.equal(elements.get('language-toggle').title, 'Switch to Chinese')
-  assert.match(elements.get('content').innerHTML, /New download/)
+  assert.match(elements.get('content').innerHTML, /Local download/)
+  assert.match(elements.get('content').innerHTML, /Third-party download/)
   assert.match(elements.get('content').innerHTML, /Download video/)
   assert.deepEqual(writes, [['ytb-viewer-language', 'en']])
 
@@ -507,7 +512,8 @@ test('language button updates the real app UI, dynamic errors, storage, and acce
 
 test('app boot honors saved English without changing the saved theme preference', () => {
   const booted = bootApp('en')
-  assert.match(booted.elements.get('content').innerHTML, /New download/)
+  assert.match(booted.elements.get('content').innerHTML, /Local download/)
+  assert.match(booted.elements.get('content').innerHTML, /Third-party download/)
   assert.equal(booted.context.document.documentElement.lang, 'en')
   assert.equal(booted.context.document.documentElement.dataset.theme, 'light')
   assert.equal(booted.elements.get('language-toggle').textContent, '中')
