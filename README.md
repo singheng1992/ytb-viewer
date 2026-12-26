@@ -119,6 +119,12 @@
 node docs/capture-screenshots.mjs
 ```
 
+## GitHub Pages 静态演示
+
+仓库包含 `.github/workflows/pages.yml`，把 `public/` 原样发布为静态网站，不需要 Node.js 构建步骤。将代码合并到 `main` 后，在 GitHub 仓库的 **Settings → Pages → Build and deployment** 中将 **Source** 设为 **GitHub Actions**。
+
+`public/demo.js` 在 `*.github.io` 上自动启用，也可用 `?demo=1` 手动开启。它提供本地示例数据，保留页签、主题、语言和搜索等展示交互；下载、播放、删除和保存设置等操作不会请求真实后端。正式 Node 服务默认不受影响。
+
 ## 快速开始
 
 要求：Docker 与 Docker Compose v2。

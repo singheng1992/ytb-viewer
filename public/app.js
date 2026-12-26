@@ -413,6 +413,8 @@
   }
 
   function videoThumbnailUrl(id) {
+    const demoThumbnail = globalThis.YtbDemo?.thumbnailUrl?.(id)
+    if (demoThumbnail) return demoThumbnail
     return `${API}/videos/${encodeURIComponent(id)}/thumbnail`
   }
 

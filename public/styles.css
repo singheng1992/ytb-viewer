@@ -107,6 +107,50 @@ button {
   padding: 0 24px;
 }
 
+.demo-banner {
+  flex: none;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.demo-banner-inner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 12px;
+  max-width: 1080px;
+  margin: 0 auto;
+  text-align: center;
+}
+
+.demo-banner strong,
+.demo-banner a {
+  color: var(--accent);
+}
+
+.demo-readonly-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 76px;
+  left: 16px;
+  z-index: 120;
+  width: fit-content;
+  max-width: min(680px, calc(100vw - 32px));
+  margin: 0 auto;
+  padding: 11px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  color: var(--text);
+  box-shadow: var(--shadow-md);
+  text-align: center;
+}
+
 .brand {
   display: flex;
   align-items: center;
