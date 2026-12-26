@@ -847,7 +847,7 @@ test('model settings load safely and save only changed fields without retaining 
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
-  assert.match(elements.get('content').innerHTML, /模型设置/)
+  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">设置<\/h2>/)
   assert.match(elements.get('content').innerHTML, /语音识别/)
   assert.match(elements.get('content').innerHTML, /内容总结/)
   assert.match(elements.get('content').innerHTML, /字幕翻译/)
@@ -873,13 +873,38 @@ test('model settings load safely and save only changed fields without retaining 
     },
   })
   assert.doesNotMatch(elements.get('content').innerHTML, /new-secret/)
-  assert.match(elements.get('notice-area').innerHTML, /模型设置已保存/)
+  assert.match(elements.get('notice-area').innerHTML, /设置已保存/)
   assert.equal(settingsApi.requests.some(request => request.url === '/api/settings/test'), false)
 
   clickLanguage(booted)
-  assert.match(elements.get('content').innerHTML, /Model settings/)
+  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">Settings<\/h2>/)
   assert.match(elements.get('content').innerHTML, /Speech recognition/)
   assert.equal(elements.get('tab-settings-label').textContent, 'Settings')
+})
+
+test('download auto-sync saves independently and keeps model settings unchanged', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi, listeners } = booted
+  settingsApi.snapshot.download = { autoSync: false, overridden: false, cloudConfigured: true }
+  await settle()
+  assert.match(elements.get('content').innerHTML, /下载设置/)
+  assert.match(elements.get('content').innerHTML, /云端接收端已配置/)
+  assert.match(elements.get('content').innerHTML, /id="download-auto-sync"/)
+
+  const toggle = new FakeInputElement('download-auto-sync')
+  toggle.checked = true
+  listeners.change({ target: toggle })
+  settingsApi.snapshot.download = { autoSync: true, overridden: true, cloudConfigured: true }
+  submitSettings(booted)
+  await settle()
+
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.ok(saved)
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), { download: { autoSync: true } })
+  assert.equal(Object.hasOwn(saved.body, 'models'), false)
+  assert.match(elements.get('notice-area').innerHTML, /设置已保存/)
+  assert.match(elements.get('content').innerHTML, /id="download-auto-sync"[\s\S]*?checked/)
 })
 
 test('model settings validate URLs and test the current unsaved provider values', async () => {
@@ -964,22 +989,22 @@ test('model settings retry loading and require confirmation before resetting ove
   const booted = bootApp(null, { savedTabs, settingsServer: { getFailures: 1 } })
   const { elements, settingsApi, listeners } = booted
   await settle()
-  assert.match(elements.get('content').innerHTML, /无法加载模型设置/)
+  assert.match(elements.get('content').innerHTML, /无法加载设置/)
   clickDataAction(booted, { action: 'retry-settings' })
   await settle()
-  assert.match(elements.get('content').innerHTML, /模型设置/)
+  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">设置<\/h2>/)
 
   clickDataAction(booted, { action: 'request-reset-settings' })
-  assert.match(elements.get('content').innerHTML, /恢复环境变量配置？/)
+  assert.match(elements.get('content').innerHTML, /恢复默认配置？/)
   listeners.keydown({ target: elements.get('tab-settings'), key: 'Escape', preventDefault() {}, stopPropagation() {} })
-  assert.doesNotMatch(elements.get('content').innerHTML, /恢复环境变量配置？/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /恢复默认配置？/)
   assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), false)
 
   clickDataAction(booted, { action: 'request-reset-settings' })
   clickDataAction(booted, { action: 'confirm-reset-settings' })
   await settle()
   assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), true)
-  assert.match(elements.get('notice-area').innerHTML, /已恢复环境变量配置/)
+  assert.match(elements.get('notice-area').innerHTML, /已恢复默认配置/)
 })
 
 test('translation tests include unsaved chat fallbacks and chat edits invalidate their result', async () => {
@@ -1021,7 +1046,7 @@ test('saving a changed model is not blocked by invalid unchanged provider defaul
   const saved = settingsApi.requests.find(request => request.method === 'PUT')
   assert.ok(saved)
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), { models: { asr: { model: 'new-asr-model' } } })
-  assert.match(elements.get('notice-area').innerHTML, /模型设置已保存/)
+  assert.match(elements.get('notice-area').innerHTML, /设置已保存/)
   assert.doesNotMatch(elements.get('content').innerHTML, /class="inline-error settings-form-error"/)
 })
 

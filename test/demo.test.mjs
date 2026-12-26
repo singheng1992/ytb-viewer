@@ -64,6 +64,7 @@ test('GitHub Pages serves local fixtures without sending API requests to a backe
   assert.equal(channels.channels.length, 2)
   const settings = await (await booted.context.fetch('/api/settings')).json()
   assert.equal(Object.keys(settings.models).length, 4)
+  assert.equal(settings.download.autoSync, false)
   assert.match(booted.context.YtbDemo.thumbnailUrl('demo-video-1'), /^data:image\/svg\+xml/)
 })
 

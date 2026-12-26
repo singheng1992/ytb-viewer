@@ -23,9 +23,9 @@
  * - `GET    /api/videos/:id/stream` (HTTP Range supported)
  * - `POST   /api/videos/:id/audio` (convert a library video to MP3)
  * - `POST   /api/videos/:id/summary` (NDJSON transcript and summary stream)
- * - `GET    /api/settings` (effective model settings for the web form)
- * - `PUT    /api/settings` (save model overrides to data/settings.json)
- * - `DELETE /api/settings` (drop overrides and fall back to environment variables)
+ * - `GET    /api/settings` (effective download and model settings for the web form)
+ * - `PUT    /api/settings` (save download and model overrides to data/settings.json)
+ * - `DELETE /api/settings` (drop page overrides and restore defaults)
  * - `POST   /api/settings/test` (test a model provider with unsaved form values)
  *
  * yt-dlp and ffmpeg are installed in the container image instead of being
@@ -325,6 +325,7 @@ function resolveOptions(overrides = {}) {
     basicAuthPassword: overrides.basicAuthPassword ?? env.BASIC_AUTH_PASSWORD ?? '',
     cloudUrl: overrides.cloudUrl ?? env.CLOUD_URL ?? '',
     uploadToken: overrides.uploadToken ?? env.UPLOAD_TOKEN ?? '',
+    downloadAutoSync: overrides.downloadAutoSync === true,
     httpProxy: overrides.httpProxy ?? env.HTTPS_PROXY ?? env.https_proxy ?? env.HTTP_PROXY ?? env.http_proxy ?? '',
     // Test seams for the channel feed; production uses the module's own fetchers.
     feedFetchText: overrides.feedFetchText ?? null,
@@ -450,7 +451,14 @@ function normalizeStoredSettings(parsed) {
     }
     if (Object.keys(values).length > 0) stored[model] = values
   }
-  return stored
+  const download = {}
+  if (parsed.download !== undefined) {
+    if (!parsed.download || typeof parsed.download !== 'object' || Array.isArray(parsed.download)) {
+      throw new AppError('settings_corrupt', null, 500)
+    }
+    if (typeof parsed.download.autoSync === 'boolean') download.autoSync = parsed.download.autoSync
+  }
+  return { models: stored, download }
 }
 
 function validateBaseUrl(value, label) {
@@ -533,6 +541,24 @@ function mergeStoredSettings(current, modelsInput, environmentTtsProvider) {
       }
     }
     if (Object.keys(merged).length > 0) next[model] = merged
+  }
+  return next
+}
+
+function mergeStoredDownloadSettings(current, input) {
+  if (input === undefined) return { ...current }
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new AppError('bad_request', 'settings.download must be an object')
+  }
+  for (const field of Object.keys(input)) {
+    if (field !== 'autoSync') throw new AppError('bad_request', `unknown download setting ${field}`)
+  }
+  const next = { ...current }
+  if (Object.hasOwn(input, 'autoSync')) {
+    if (typeof input.autoSync !== 'boolean') {
+      throw new AppError('bad_request', 'settings.download.autoSync must be a boolean')
+    }
+    next.autoSync = input.autoSync
   }
   return next
 }
@@ -895,7 +921,7 @@ export function createApp(overrides = {}) {
       raw = readFileSync(file, 'utf8')
     } catch (error) {
       if (error && error.code === 'ENOENT') {
-        settingsCache = {}
+        settingsCache = { models: {}, download: {} }
         return settingsCache
       }
       throw error
@@ -910,28 +936,29 @@ export function createApp(overrides = {}) {
     return settingsCache
   }
 
-  function writeStoredSettings(models) {
+  function writeStoredSettings(settings) {
     const file = settingsPath()
     const temporary = `${file}.${process.pid}.tmp`
     try {
-      writeFileSync(temporary, JSON.stringify({ version: 1, models }, null, 2), { encoding: 'utf8', mode: 0o600 })
+      writeFileSync(temporary, JSON.stringify({ version: 1, ...settings }, null, 2), { encoding: 'utf8', mode: 0o600 })
       renameSync(temporary, file)
     } finally {
       rmSync(temporary, { force: true })
     }
-    settingsCache = models
+    settingsCache = settings
   }
 
   // Stored settings override environment variables field by field.
   function effectiveOptions() {
     const config = { ...options }
     const stored = readStoredSettings()
-    for (const [model, values] of Object.entries(stored)) {
+    for (const [model, values] of Object.entries(stored.models)) {
       applyModelOverrides(config, model, values)
     }
-    if (stored.tts?.provider && stored.tts.provider !== options.ttsProvider && !stored.tts.apiKey) {
+    if (stored.models.tts?.provider && stored.models.tts.provider !== options.ttsProvider && !stored.models.tts.apiKey) {
       config.ttsApiKey = ''
     }
+    if (typeof stored.download.autoSync === 'boolean') config.downloadAutoSync = stored.download.autoSync
     return config
   }
 
@@ -952,11 +979,18 @@ export function createApp(overrides = {}) {
       models[model] = {
         values,
         apiKeySet: typeof key === 'string' && key.trim() !== '',
-        apiKeyStored: Boolean(stored[model]?.apiKey),
-        overridden: Object.keys(stored[model] || {}),
+        apiKeyStored: Boolean(stored.models[model]?.apiKey),
+        overridden: Object.keys(stored.models[model] || {}),
       }
     }
-    return { models }
+    return {
+      models,
+      download: {
+        autoSync: config.downloadAutoSync === true,
+        overridden: typeof stored.download.autoSync === 'boolean',
+        cloudConfigured: Boolean(options.cloudUrl && options.uploadToken),
+      },
+    }
   }
 
   function addChannelLocal(input) {
@@ -1259,6 +1293,7 @@ export function createApp(overrides = {}) {
       progress: job.progress,
       title: job.title,
       error: job.error,
+      syncError: job.syncError ?? null,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
     }
@@ -1708,7 +1743,17 @@ export function createApp(overrides = {}) {
       videos.push(record)
       writeLibrary(videos)
       saved = true
-      updateJob(job, { status: 'done', phase: 'done', progress: 100, error: null })
+      let syncError = null
+      if (effectiveOptions().downloadAutoSync) {
+        updateJob(job, { phase: 'syncing', progress: 100 })
+        try {
+          await uploadItem(job.videoId)
+        } catch (error) {
+          syncError = toErrorPayload(error)
+          logWarning(`automatic cloud sync ${job.videoId} failed: ${syncError.code}${syncError.detail ? ` (${syncError.detail})` : ''}`)
+        }
+      }
+      updateJob(job, { status: 'done', phase: 'done', progress: 100, error: null, syncError })
     } catch (error) {
       if (targetAbs && !saved) {
         try { rmSync(targetAbs, { force: true }) } catch { /* best effort */ }
@@ -1762,6 +1807,7 @@ export function createApp(overrides = {}) {
       progress: 0,
       title: null,
       error: null,
+      syncError: null,
       createdAt: now,
       updatedAt: now,
     }
@@ -3280,14 +3326,16 @@ export function createApp(overrides = {}) {
     if (req.method === 'PUT' && url.pathname === '/api/settings') {
       if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new AppError('invalid_json')
       const body = await readJsonBody(req, SETTINGS_BODY_LIMIT)
-      const models = mergeStoredSettings(readStoredSettings(), body.models, options.ttsProvider)
-      writeStoredSettings(models)
+      const stored = readStoredSettings()
+      const models = mergeStoredSettings(stored.models, body.models ?? {}, options.ttsProvider)
+      const download = mergeStoredDownloadSettings(stored.download, body.download)
+      writeStoredSettings({ models, download })
       sendJson(res, 200, settingsSnapshot())
       return
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/settings') {
-      writeStoredSettings({})
+      writeStoredSettings({ models: {}, download: {} })
       sendJson(res, 200, settingsSnapshot())
       return
     }

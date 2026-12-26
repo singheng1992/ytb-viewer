@@ -482,6 +482,72 @@ test('manual uploads transfer media and cover between libraries without replacin
   }
 })
 
+test('automatic sync uploads only downloads completed while the setting is enabled', async t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-auto-sync-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const uploadToken = 'test-auto-sync'
+  const dest = await launch({ dataDir: path.join(base, 'dest'), uploadToken })
+  const src = await launch({
+    dataDir: path.join(base, 'src'), uploadToken, cloudUrl: dest.url,
+    ytDlpPath: writeExecutable(base, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: writeExecutable(base, 'fake-ffmpeg', `#!${process.execPath}\nprocess.exit(0)`),
+  })
+  const post = body => fetch(`${src.url}/api/download`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  try {
+    const first = await (await post({ url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type: 'video' })).json()
+    assert.equal((await waitForJob(src.url, first.job.id)).status, 'done')
+    assert.deepEqual((await (await fetch(`${dest.url}/api/videos`)).json()).videos, [])
+
+    const enabled = await fetch(`${src.url}/api/settings`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ download: { autoSync: true } }),
+    })
+    assert.equal(enabled.status, 200)
+    assert.deepEqual((await enabled.json()).download, { autoSync: true, overridden: true, cloudConfigured: true })
+
+    const second = await (await post({ url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type: 'audio' })).json()
+    const completed = await waitForJob(src.url, second.job.id)
+    assert.equal(completed.status, 'done', JSON.stringify(completed.syncError))
+    assert.equal(completed.syncError, null)
+    const cloud = (await (await fetch(`${dest.url}/api/videos`)).json()).videos
+    assert.deepEqual(cloud.map(video => video.id), [second.job.videoId])
+    assert.equal((await (await fetch(`${src.url}/api/videos`)).json()).videos.length, 2)
+  } finally {
+    await src.close()
+    await dest.close()
+  }
+})
+
+test('automatic sync failure preserves the local download and reports a separate error', async t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-auto-sync-failure-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const app = await launch({
+    dataDir: path.join(base, 'data'),
+    ytDlpPath: writeExecutable(base, 'fake-yt-dlp', fakeYtDlpSource()),
+  })
+  try {
+    const enabled = await fetch(`${app.url}/api/settings`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ download: { autoSync: true } }),
+    })
+    assert.equal(enabled.status, 200)
+    assert.equal((await enabled.json()).download.cloudConfigured, false)
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    const completed = await waitForJob(app.url, started.job.id)
+    assert.equal(completed.status, 'done')
+    assert.equal(completed.error, null)
+    assert.equal(completed.syncError.code, 'upload_config')
+    assert.equal((await (await fetch(`${app.url}/api/videos`)).json()).videos.length, 1)
+  } finally {
+    await app.close()
+  }
+})
+
 test('content summaries return timestamped ASR subtitles and stream chat completion deltas', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-summary-'))
   const dataDir = path.join(workspace, 'data')

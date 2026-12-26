@@ -567,6 +567,31 @@ button {
   border: 0;
 }
 
+.download-setting-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.download-setting-row .checkbox {
+  flex: none;
+  margin-top: 2px;
+}
+
+.download-setting-row .field-label {
+  display: inline-block;
+  margin-bottom: 4px;
+  cursor: pointer;
+}
+
+.download-cloud-status {
+  margin-top: 12px;
+}
+
+.download-cloud-status.is-configured {
+  color: var(--success);
+}
+
 .settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

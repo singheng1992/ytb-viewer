@@ -70,6 +70,7 @@
   ]
 
   const settings = {
+    download: { autoSync: false, overridden: false, cloudConfigured: false },
     models: {
       asr: {
         values: { baseUrl: 'https://asr.example/v1', apiKey: '', model: 'whisper-1', responseFormat: '', prompt: '' },

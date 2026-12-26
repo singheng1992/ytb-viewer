@@ -177,6 +177,8 @@
       error: null,
       models: null,
       drafts: null,
+      download: null,
+      downloadDraft: false,
       saving: false,
       testing: null,
       resetting: false,
@@ -1248,6 +1250,12 @@
       model,
       { ...models[model].values },
     ]))
+    state.settings.download = {
+      autoSync: data?.download?.autoSync === true,
+      overridden: data?.download?.overridden === true,
+      cloudConfigured: data?.download?.cloudConfigured === true,
+    }
+    state.settings.downloadDraft = state.settings.download.autoSync
     state.settings.ttsProviderDrafts = new Map()
   }
 
@@ -1272,12 +1280,17 @@
   }
 
   function settingsDirty() {
-    return Object.keys(settingsPatch()).length > 0
+    return Object.keys(settingsPatch()).length > 0 || Object.keys(downloadSettingsPatch()).length > 0
+  }
+
+  function downloadSettingsPatch() {
+    if (!state.settings.download || state.settings.downloadDraft === state.settings.download.autoSync) return {}
+    return { autoSync: state.settings.downloadDraft }
   }
 
   function settingsHasOverrides() {
-    return state.settings.models !== null
-      && SETTINGS_MODEL_ORDER.some(model => state.settings.models[model].overridden.length > 0)
+    return state.settings.download?.overridden === true || (state.settings.models !== null
+      && SETTINGS_MODEL_ORDER.some(model => state.settings.models[model].overridden.length > 0))
   }
 
   function updateSettingsSaveButtons() {
@@ -1432,6 +1445,40 @@
     `
   }
 
+  function renderDownloadSettings() {
+    const download = state.settings.download
+    const cloudConfigured = download.cloudConfigured
+    return `
+      <section class="card settings-card" aria-labelledby="settings-download-title">
+        <div class="settings-card-head">
+          <div>
+            <div class="settings-title-row">
+              <h2 class="section-title" id="settings-download-title">${escapeHtml(t('settings.download.title'))}</h2>
+              <span class="settings-source${download.overridden ? ' is-customized' : ''}">${escapeHtml(t(download.overridden ? 'settings.sourceCustomized' : 'settings.sourceDefault'))}</span>
+            </div>
+            <p class="muted">${escapeHtml(t('settings.download.description'))}</p>
+          </div>
+        </div>
+        <fieldset class="settings-fields"${settingsBusy() ? ' disabled' : ''}>
+          <div class="download-setting-row">
+            <input
+              id="download-auto-sync"
+              class="checkbox"
+              type="checkbox"
+              data-focus="download-auto-sync"
+              ${state.settings.downloadDraft ? 'checked' : ''}
+            >
+            <div>
+              <label class="field-label" for="download-auto-sync">${escapeHtml(t('settings.download.autoSync'))}</label>
+              <p class="hint">${escapeHtml(t('settings.download.autoSyncHint'))}</p>
+            </div>
+          </div>
+          <p class="hint download-cloud-status${cloudConfigured ? ' is-configured' : ''}">${escapeHtml(t(cloudConfigured ? 'settings.download.cloudConfigured' : 'settings.download.cloudNotConfigured'))}</p>
+        </fieldset>
+      </section>
+    `
+  }
+
   function renderSettingsTab() {
     if (state.settings.status === 'idle' || state.settings.status === 'loading') {
       return `
@@ -1482,6 +1529,7 @@
             </div>
           </div>
         ` : ''}
+        ${renderDownloadSettings()}
         ${SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
         <div class="settings-bottom-actions">
           <p class="hint">${escapeHtml(t('settings.saveHint'))}</p>
@@ -1528,8 +1576,9 @@
 
   async function saveSettings() {
     if (settingsBusy() || !settingsDirty()) return
-    const patch = settingsPatch()
-    const invalid = validateSettings(patch)
+    const models = settingsPatch()
+    const download = downloadSettingsPatch()
+    const invalid = validateSettings(models)
     if (invalid) {
       state.settings.formError = invalid.error
       render({ key: invalid.focus, selection: 'end' })
@@ -1541,7 +1590,10 @@
     clearNotice()
     render({ key: 'settings-save' })
     try {
-      const data = await api('/settings', putJson({ models: patch }))
+      const payload = {}
+      if (Object.keys(models).length > 0) payload.models = models
+      if (Object.keys(download).length > 0) payload.download = download
+      const data = await api('/settings', putJson(payload))
       installSettingsSnapshot(data)
       state.settings.tests = {}
       applyNotice('success', message('settings.saved'))
@@ -3330,7 +3382,12 @@
       }
       if (completed) {
         needsRefresh = true
-        applyNotice('success', message('notice.downloadComplete', { title: mediaTitle(completed) }))
+        const params = { title: mediaTitle(completed) }
+        if (completed.syncError) params.failure = errorMessage(completed.syncError)
+        applyNotice(completed.syncError ? 'error' : 'success', message(
+          completed.syncError ? 'notice.downloadSyncFailed' : 'notice.downloadComplete',
+          params,
+        ))
         changed = true
       }
       if (failedJob) {
@@ -3602,6 +3659,13 @@
       return
     }
     if (!(target instanceof HTMLInputElement)) return
+    if (target.id === 'download-auto-sync') {
+      if (!state.settings.download || settingsBusy()) return
+      state.settings.downloadDraft = target.checked
+      state.settings.formError = null
+      updateSettingsSaveButtons()
+      return
+    }
     if (target.id === 'select-all') {
       toggleAll(target.checked)
       return
