@@ -458,6 +458,17 @@ function setSettingsInput(booted, model, field, value, textarea = false) {
   booted.listeners.input({ target: input, isComposing: false })
 }
 
+function setDownloadSettingInput(booted, field, value, textarea = false) {
+  const input = textarea ? new FakeTextAreaElement(`download-${field}`) : new FakeInputElement(`download-${field}`)
+  input.dataset = { downloadSetting: field }
+  input.value = value
+  booted.listeners.input({ target: input, isComposing: false })
+}
+
+function clickSettingsSection(booted, section) {
+  clickDataAction(booted, { action: 'settings-section', settingsSection: section })
+}
+
 function selectTtsProvider(booted, value) {
   const select = new FakeSelectElement('settings-tts-provider')
   select.dataset = { settingModel: 'tts', settingField: 'provider' }
@@ -903,6 +914,7 @@ test('model settings load safely and save only changed fields without retaining 
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
+  clickSettingsSection(booted, 'models')
   assert.match(elements.get('content').innerHTML, /<h2 class="section-title">设置<\/h2>/)
   assert.match(elements.get('content').innerHTML, /语音识别/)
   assert.match(elements.get('content').innerHTML, /内容总结/)
@@ -963,11 +975,74 @@ test('download auto-sync saves independently and keeps model settings unchanged'
   assert.match(elements.get('content').innerHTML, /id="download-auto-sync"[\s\S]*?checked/)
 })
 
+test('download and model tabs retain drafts, validate values, and save all download settings', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  settingsApi.snapshot.download = {
+    autoSync: false,
+    retries: 3,
+    maxConcurrent: 2,
+    metadataTimeoutMs: 60000,
+    ytDlpArgs: '[]',
+    overridden: false,
+    cloudConfigured: true,
+  }
+  await settle()
+  assert.match(elements.get('content').innerHTML, /id="settings-tab-download"[^>]*aria-selected="true"/)
+  assert.match(elements.get('content').innerHTML, /id="download-retries"[^>]*value="3"/)
+  assert.match(elements.get('content').innerHTML, /id="download-max-concurrent"[^>]*value="2"/)
+  assert.match(elements.get('content').innerHTML, /id="download-metadata-timeout-ms"[^>]*value="60000"/)
+  assert.match(elements.get('content').innerHTML, /id="download-yt-dlp-args"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
+
+  setDownloadSettingInput(booted, 'retries', '11')
+  submitSettings(booted)
+  assert.match(elements.get('content').innerHTML, /请输入 0 到 10 之间的整数/)
+  assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
+
+  setDownloadSettingInput(booted, 'retries', '5')
+  setDownloadSettingInput(booted, 'ytDlpArgs', '--proxy', true)
+  submitSettings(booted)
+  assert.match(elements.get('content').innerHTML, /请输入有效的 JSON 字符串数组/)
+  assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
+
+  const ytDlpArgs = '["--proxy","http://127.0.0.1:7890"]'
+  setDownloadSettingInput(booted, 'maxConcurrent', '4')
+  setDownloadSettingInput(booted, 'metadataTimeoutMs', '120000')
+  setDownloadSettingInput(booted, 'ytDlpArgs', ytDlpArgs, true)
+  clickSettingsSection(booted, 'models')
+  assert.match(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="download-retries"/)
+  clickSettingsSection(booted, 'download')
+  assert.match(elements.get('content').innerHTML, /id="download-retries"[^>]*value="5"/)
+  assert.match(elements.get('content').innerHTML, /id="download-max-concurrent"[^>]*value="4"/)
+  assert.match(elements.get('content').innerHTML, /http:\/\/127\.0\.0\.1:7890/)
+
+  settingsApi.snapshot.download = {
+    ...settingsApi.snapshot.download,
+    retries: 5,
+    maxConcurrent: 4,
+    metadataTimeoutMs: 120000,
+    ytDlpArgs,
+    overridden: true,
+  }
+  submitSettings(booted)
+  await settle()
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.ok(saved)
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), {
+    download: { retries: 5, maxConcurrent: 4, metadataTimeoutMs: 120000, ytDlpArgs },
+  })
+  assert.match(elements.get('notice-area').innerHTML, /设置已保存/)
+})
+
 test('model settings validate URLs and test the current unsaved provider values', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
+  clickSettingsSection(booted, 'models')
   setSettingsInput(booted, 'tts', 'baseUrl', 'ftp://invalid.example/v1')
   clickDataAction(booted, { action: 'test-settings', model: 'tts' })
   assert.match(elements.get('content').innerHTML, /请输入有效的 HTTP 或 HTTPS 服务地址/)
@@ -999,6 +1074,7 @@ test('TTS provider select lists MIMO first, applies presets, and tests the selec
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
+  clickSettingsSection(booted, 'models')
   const initial = elements.get('content').innerHTML
   assert.ok(initial.indexOf('value="mimo"') < initial.indexOf('value="openai"'))
   assert.match(initial, /value="openai" selected>OpenAI 兼容/)
@@ -1068,6 +1144,7 @@ test('translation tests include unsaved chat fallbacks and chat edits invalidate
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
+  clickSettingsSection(booted, 'models')
   setSettingsInput(booted, 'chat', 'model', 'unsaved-chat-model')
   setSettingsInput(booted, 'chat', 'apiKey', 'unsaved-chat-key')
   clickDataAction(booted, { action: 'test-settings', model: 'translate' })
@@ -1096,6 +1173,7 @@ test('saving a changed model is not blocked by invalid unchanged provider defaul
   const booted = bootApp(null, { savedTabs, settingsServer: { snapshot } })
   const { elements, settingsApi } = booted
   await settle()
+  clickSettingsSection(booted, 'models')
   setSettingsInput(booted, 'asr', 'model', 'new-asr-model')
   submitSettings(booted)
   await settle()

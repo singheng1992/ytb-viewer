@@ -79,6 +79,13 @@ const MODEL_SETTING_LIMITS = {
   prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
   stylePrompt: 8192,
 }
+const DOWNLOAD_SETTING_FIELDS = Object.freeze(['autoSync', 'retries', 'maxConcurrent', 'metadataTimeoutMs', 'ytDlpArgs'])
+const DOWNLOAD_SETTING_LIMITS = Object.freeze({
+  retries: [0, 10],
+  maxConcurrent: [1, 4],
+  metadataTimeoutMs: [1000, 600000],
+})
+const DOWNLOAD_YTDLP_ARGS_LIMIT = 16384
 const MODEL_TEST_TIMEOUT_MS = 30_000
 const SETTINGS_BODY_LIMIT = 256 * 1024
 // Long transcripts are translated in batches and synthesized in limited parallel requests.
@@ -321,6 +328,7 @@ function resolveOptions(overrides = {}) {
     ytDlpPath: resolveExecutable(overrides.ytDlpPath ?? env.YTDLP_PATH ?? 'yt-dlp') || 'yt-dlp',
     ffmpegPath: resolveExecutable(overrides.ffmpegPath ?? env.FFMPEG_PATH ?? 'ffmpeg') || 'ffmpeg',
     ytDlpArgs: normalizeArgs(overrides.ytDlpArgs, env.YTDLP_ARGS),
+    downloadRetries: clampNumber(overrides.downloadRetries ?? env.DOWNLOAD_RETRIES, 3, 0, 10),
     maxConcurrent: clampNumber(overrides.maxConcurrent ?? env.MAX_CONCURRENT, 2, 1, 4),
     metadataTimeoutMs: clampNumber(overrides.metadataTimeoutMs ?? env.METADATA_TIMEOUT_MS, 60_000, 1_000, 600_000),
     basicAuthUser: overrides.basicAuthUser ?? env.BASIC_AUTH_USER ?? 'admin',
@@ -459,6 +467,11 @@ function normalizeStoredSettings(parsed) {
       throw new AppError('settings_corrupt', null, 500)
     }
     if (typeof parsed.download.autoSync === 'boolean') download.autoSync = parsed.download.autoSync
+    for (const [field, [minimum, maximum]] of Object.entries(DOWNLOAD_SETTING_LIMITS)) {
+      const value = parsed.download[field]
+      if (Number.isInteger(value) && value >= minimum && value <= maximum) download[field] = value
+    }
+    if (typeof parsed.download.ytDlpArgs === 'string') download.ytDlpArgs = parsed.download.ytDlpArgs
   }
   return { models: stored, download }
 }
@@ -553,7 +566,7 @@ function mergeStoredDownloadSettings(current, input) {
     throw new AppError('bad_request', 'settings.download must be an object')
   }
   for (const field of Object.keys(input)) {
-    if (field !== 'autoSync') throw new AppError('bad_request', `unknown download setting ${field}`)
+    if (!DOWNLOAD_SETTING_FIELDS.includes(field)) throw new AppError('bad_request', `unknown download setting ${field}`)
   }
   const next = { ...current }
   if (Object.hasOwn(input, 'autoSync')) {
@@ -561,6 +574,33 @@ function mergeStoredDownloadSettings(current, input) {
       throw new AppError('bad_request', 'settings.download.autoSync must be a boolean')
     }
     next.autoSync = input.autoSync
+  }
+  for (const [field, [minimum, maximum]] of Object.entries(DOWNLOAD_SETTING_LIMITS)) {
+    if (!Object.hasOwn(input, field)) continue
+    const value = input[field]
+    if (!Number.isInteger(value) || value < minimum || value > maximum) {
+      throw new AppError('bad_request', `settings.download.${field} must be an integer from ${minimum} to ${maximum}`)
+    }
+    next[field] = value
+  }
+  if (Object.hasOwn(input, 'ytDlpArgs')) {
+    if (typeof input.ytDlpArgs !== 'string' || input.ytDlpArgs.length > DOWNLOAD_YTDLP_ARGS_LIMIT) {
+      throw new AppError('bad_request', `settings.download.ytDlpArgs must be a string of at most ${DOWNLOAD_YTDLP_ARGS_LIMIT} characters`)
+    }
+    const value = input.ytDlpArgs.trim()
+    if (value === '') {
+      delete next.ytDlpArgs
+    } else {
+      let args = null
+      try {
+        const parsed = JSON.parse(value)
+        if (Array.isArray(parsed) && parsed.every(argument => typeof argument === 'string')) args = parsed
+      } catch {
+        // The localized form validation shows the same JSON syntax requirement.
+      }
+      if (args === null) throw new AppError('bad_request', 'settings.download.ytDlpArgs must be a JSON string array')
+      next.ytDlpArgs = value
+    }
   }
   return next
 }
@@ -961,6 +1001,10 @@ export function createApp(overrides = {}) {
       config.ttsApiKey = ''
     }
     if (typeof stored.download.autoSync === 'boolean') config.downloadAutoSync = stored.download.autoSync
+    if (Number.isInteger(stored.download.retries)) config.downloadRetries = stored.download.retries
+    if (Number.isInteger(stored.download.maxConcurrent)) config.maxConcurrent = stored.download.maxConcurrent
+    if (Number.isInteger(stored.download.metadataTimeoutMs)) config.metadataTimeoutMs = stored.download.metadataTimeoutMs
+    if (typeof stored.download.ytDlpArgs === 'string') config.ytDlpArgs = normalizeArgs(undefined, stored.download.ytDlpArgs)
     return config
   }
 
@@ -989,7 +1033,11 @@ export function createApp(overrides = {}) {
       models,
       download: {
         autoSync: config.downloadAutoSync === true,
-        overridden: typeof stored.download.autoSync === 'boolean',
+        retries: config.downloadRetries,
+        maxConcurrent: config.maxConcurrent,
+        metadataTimeoutMs: config.metadataTimeoutMs,
+        ytDlpArgs: JSON.stringify(config.ytDlpArgs),
+        overridden: Object.keys(stored.download).length > 0,
         cloudConfigured: Boolean(options.cloudUrl && options.uploadToken),
       },
     }
@@ -1298,6 +1346,8 @@ export function createApp(overrides = {}) {
       title: job.title,
       error: job.error,
       syncError: job.syncError ?? null,
+      retryAttempt: job.retryAttempt,
+      retryLimit: job.retryLimit,
       createdAt: job.createdAt,
       updatedAt: job.updatedAt,
     }
@@ -1460,10 +1510,10 @@ export function createApp(overrides = {}) {
     return info
   }
 
-  async function fetchVideoInfo(ytDlp, url) {
+  async function fetchVideoInfo(ytDlp, url, config) {
     const args = [
       ...DEFAULT_YTDLP_ARGS,
-      ...options.ytDlpArgs,
+      ...config.ytDlpArgs,
       '--dump-single-json',
       '--skip-download',
       '--no-playlist',
@@ -1478,16 +1528,17 @@ export function createApp(overrides = {}) {
     const { stdout } = await runProcess(ytDlp, args, {
       maxBuffer: 16 * 1024 * 1024,
       errorCode: 'metadata_failed',
-      timeoutMs: options.metadataTimeoutMs,
+      timeoutMs: config.metadataTimeoutMs,
     })
     return parseYtDlpJson(stdout, 'metadata_failed')
   }
 
   async function fetchChannelListing(url) {
     const ytDlp = resolveYtDlp()
+    const config = effectiveOptions()
     const args = [
       ...DEFAULT_YTDLP_ARGS,
-      ...options.ytDlpArgs,
+      ...config.ytDlpArgs,
       '--flat-playlist',
       '--playlist-end',
       '1',
@@ -1504,7 +1555,7 @@ export function createApp(overrides = {}) {
     const { stdout } = await runProcess(ytDlp, args, {
       maxBuffer: 4 * 1024 * 1024,
       errorCode: 'channel_metadata_failed',
-      timeoutMs: options.metadataTimeoutMs,
+      timeoutMs: config.metadataTimeoutMs,
     })
     return parseYtDlpJson(stdout, 'channel_metadata_failed')
   }
@@ -1588,7 +1639,7 @@ export function createApp(overrides = {}) {
     return Number.isFinite(value) ? Math.max(0, Math.min(99, value)) : null
   }
 
-  async function downloadMedia(ytDlp, job, selector, tmpDir) {
+  async function downloadMedia(ytDlp, job, selector, tmpDir, config) {
     let pending = ''
     const consume = chunk => {
       pending += chunk
@@ -1601,15 +1652,15 @@ export function createApp(overrides = {}) {
     }
     const args = [
       ...DEFAULT_YTDLP_ARGS,
-      ...options.ytDlpArgs,
+      ...config.ytDlpArgs,
       '--no-playlist',
       '--newline',
       '--no-warnings',
       '--no-colors',
       '--retries',
-      '3',
+      String(config.downloadRetries),
       '--fragment-retries',
-      '3',
+      String(config.downloadRetries),
       '--socket-timeout',
       '20',
       '-f',
@@ -1701,8 +1752,14 @@ export function createApp(overrides = {}) {
     return null
   }
 
-  async function runJob(job) {
-    updateJob(job, { status: 'running', phase: 'metadata', progress: 0, error: null })
+  async function runJobAttempt(job, config) {
+    updateJob(job, {
+      status: 'running',
+      phase: job.retryAttempt > 0 ? 'retrying' : 'metadata',
+      progress: 0,
+      error: null,
+      retryLimit: config.downloadRetries,
+    })
     const dirs = dirsOf()
     const tmpDir = path.join(dirs.tmp, job.id)
     let targetAbs = null
@@ -1714,7 +1771,7 @@ export function createApp(overrides = {}) {
       const ytDlp = resolveYtDlp()
       const ffmpeg = findFfmpeg()
       if (job.type === 'audio' && !ffmpeg) throw new AppError('ffmpeg_required')
-      const info = await fetchVideoInfo(ytDlp, job.url)
+      const info = await fetchVideoInfo(ytDlp, job.url, config)
       const title = cleanText(info.title, 300) || `${job.platform} ${job.sourceId}`
       const channel = cleanText(info.channel || info.uploader, 200) || null
       const duration = typeof info.duration === 'number' && Number.isFinite(info.duration)
@@ -1725,7 +1782,7 @@ export function createApp(overrides = {}) {
         ? 'bestaudio/best'
         : chooseFormat(info, ffmpeg !== null, job.resolution)
       updateJob(job, { phase: 'downloading', progress: 0 })
-      await downloadMedia(ytDlp, job, selector, tmpDir)
+      await downloadMedia(ytDlp, job, selector, tmpDir, config)
       updateJob(job, { phase: 'finalize', progress: 100 })
       const file = findDownloadedFile(tmpDir, job.type)
       let extension = path.extname(file).slice(1).toLowerCase()
@@ -1754,7 +1811,7 @@ export function createApp(overrides = {}) {
       writeLibrary(videos)
       saved = true
       let syncError = null
-      if (effectiveOptions().downloadAutoSync) {
+      if (config.downloadAutoSync) {
         updateJob(job, { phase: 'syncing', progress: 100 })
         try {
           await uploadItem(job.videoId)
@@ -1771,14 +1828,39 @@ export function createApp(overrides = {}) {
           try { rmSync(thumbnailAbs, { force: true }) } catch { /* best effort */ }
         }
       }
-      failJob(job, error)
+      throw error
     } finally {
       try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* best effort */ }
     }
   }
 
+  async function runJob(job) {
+    let config
+    try {
+      config = effectiveOptions()
+    } catch (error) {
+      failJob(job, error)
+      return
+    }
+    while (!disposed) {
+      try {
+        await runJobAttempt(job, config)
+        return
+      } catch (error) {
+        const retryable = error instanceof AppError && (error.code === 'metadata_failed' || error.code === 'download_failed')
+        if (!retryable || job.retryAttempt >= config.downloadRetries || disposed) {
+          failJob(job, error)
+          return
+        }
+        const retryAttempt = job.retryAttempt + 1
+        updateJob(job, { status: 'running', phase: 'retrying', progress: 0, error: null, retryAttempt })
+        logWarning(`download ${job.videoId} will retry (${retryAttempt}/${config.downloadRetries})`)
+      }
+    }
+  }
+
   function pump() {
-    while (!disposed && activeCount < options.maxConcurrent && queue.length > 0) {
+    while (!disposed && activeCount < effectiveOptions().maxConcurrent && queue.length > 0) {
       const id = queue.shift()
       const job = jobs.get(id)
       if (!job) continue
@@ -1825,6 +1907,8 @@ export function createApp(overrides = {}) {
       status: 'queued',
       phase: 'queued',
       progress: 0,
+      retryAttempt: 0,
+      retryLimit: 0,
       title: null,
       error: null,
       syncError: null,
@@ -2157,12 +2241,13 @@ export function createApp(overrides = {}) {
   // The channel feed uses the same HTTP proxy as yt-dlp, so a deployment that
   // reaches YouTube through `YTDLP_ARGS=--proxy …` needs no extra setting.
   function feedProxy() {
-    const args = options.ytDlpArgs
+    const config = effectiveOptions()
+    const args = config.ytDlpArgs
     for (let index = 0; index < args.length; index += 1) {
       if (args[index] === '--proxy') return parseProxyUrl(args[index + 1])
       if (args[index].startsWith('--proxy=')) return parseProxyUrl(args[index].slice('--proxy='.length))
     }
-    return parseProxyUrl(options.httpProxy)
+    return parseProxyUrl(config.httpProxy)
   }
 
   function channelFeedContext() {
@@ -2184,9 +2269,10 @@ export function createApp(overrides = {}) {
   // YouTube channel ID that the listing resolved, or null.
   async function fetchChannelVideosWithYtDlp(channel) {
     const ytDlp = resolveYtDlp()
+    const config = effectiveOptions()
     const args = [
       ...DEFAULT_YTDLP_ARGS,
-      ...options.ytDlpArgs,
+      ...config.ytDlpArgs,
       '--flat-playlist',
       '--playlist-end',
       String(CHANNEL_FEED_LIMIT),
@@ -2203,7 +2289,7 @@ export function createApp(overrides = {}) {
     const { stdout } = await runProcess(ytDlp, args, {
       maxBuffer: 16 * 1024 * 1024,
       errorCode: 'channel_feed_failed',
-      timeoutMs: options.metadataTimeoutMs,
+      timeoutMs: config.metadataTimeoutMs,
     })
     const payload = parseYtDlpJson(stdout, 'channel_feed_failed')
     const videos = parseYtDlpEntries(payload, channel.platform)
@@ -3351,12 +3437,14 @@ export function createApp(overrides = {}) {
       const download = mergeStoredDownloadSettings(stored.download, body.download)
       writeStoredSettings({ models, download })
       sendJson(res, 200, settingsSnapshot())
+      pump()
       return
     }
 
     if (req.method === 'DELETE' && url.pathname === '/api/settings') {
       writeStoredSettings({ models: {}, download: {} })
       sendJson(res, 200, settingsSnapshot())
+      pump()
       return
     }
 

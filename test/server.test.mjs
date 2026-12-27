@@ -19,9 +19,9 @@ function writeExecutable(directory, filename, source) {
   return file
 }
 
-function fakeYtDlpSource({ writeThumbnail = true, argsLog = null } = {}) {
+function fakeYtDlpSource({ writeThumbnail = true, argsLog = null, failuresBeforeSuccess = 0, stateFile = null } = {}) {
   return `#!${process.execPath}
-const { writeFileSync${argsLog ? ', appendFileSync' : ''} } = require('node:fs')
+const { writeFileSync${argsLog ? ', appendFileSync' : ''}${stateFile ? ', existsSync, readFileSync' : ''} } = require('node:fs')
 const args = process.argv.slice(2)
 ${argsLog ? `appendFileSync(${JSON.stringify(argsLog)}, JSON.stringify(args) + '\\n')` : ''}
 if (args.includes('--version')) {
@@ -46,6 +46,12 @@ if (!template) {
   process.stderr.write('missing output template\\n')
   process.exit(1)
 }
+${stateFile ? `const attempt = existsSync(${JSON.stringify(stateFile)}) ? Number(readFileSync(${JSON.stringify(stateFile)}, 'utf8')) + 1 : 0
+writeFileSync(${JSON.stringify(stateFile)}, String(attempt))
+if (attempt < ${failuresBeforeSuccess}) {
+  process.stderr.write('ERROR: temporary download failure\\n')
+  process.exit(1)
+}` : ''}
 process.stdout.write('[download]  25.0% of 1.00MiB\\n')
 if (args.includes('--extract-audio')) {
   if (args[args.indexOf('-f') + 1] !== 'bestaudio/best' || args[args.indexOf('--audio-format') + 1] !== 'mp3') process.exit(1)
@@ -436,6 +442,63 @@ test('download resolution and audio quality are validated and passed to yt-dlp',
   }
 })
 
+test('download settings control yt-dlp arguments and automatic task retries', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-viewer-retries-'))
+  const dataDir = path.join(workspace, 'data')
+  const argsLog = path.join(workspace, 'yt-dlp-args.jsonl')
+  const stateFile = path.join(workspace, 'download-attempt')
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource({
+      argsLog,
+      stateFile,
+      failuresBeforeSuccess: 2,
+    })),
+    ffmpegPath: writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}\nprocess.exit(0)`),
+    downloadRetries: 0,
+    maxConcurrent: 1,
+  })
+  try {
+    const saved = await fetch(`${app.url}/api/settings`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        download: {
+          retries: 2,
+          ytDlpArgs: '["--proxy","http://127.0.0.1:7890"]',
+        },
+      }),
+    })
+    assert.equal(saved.status, 200)
+
+    const started = await (await fetch(`${app.url}/api/download`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: `https://youtu.be/${TEST_VIDEO_ID}` }),
+    })).json()
+    const completed = await waitForJob(app.url, started.job.id)
+    assert.equal(completed.status, 'done', JSON.stringify(completed.error))
+    assert.equal(completed.retryAttempt, 2)
+    assert.equal(completed.retryLimit, 2)
+    assert.equal(Number(readFileSync(stateFile, 'utf8')), 2)
+
+    const invocations = readFileSync(argsLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    const downloads = invocations.filter(args => args.includes('--merge-output-format'))
+    assert.equal(downloads.length, 3, 'the initial attempt plus two automatic retries')
+    for (const args of invocations) {
+      if (args.includes('--version')) continue
+      assert.equal(args[args.indexOf('--proxy') + 1], 'http://127.0.0.1:7890')
+      if (args.includes('--retries')) {
+        assert.equal(args[args.indexOf('--retries') + 1], '2')
+        assert.equal(args[args.indexOf('--fragment-retries') + 1], '2')
+      }
+    }
+  } finally {
+    await app.close()
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
 test('library videos convert to reusable MP3 records with the existing cover', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-convert-'))
   const dataDir = path.join(workspace, 'data')
@@ -555,7 +618,10 @@ test('automatic sync uploads only downloads completed while the setting is enabl
       body: JSON.stringify({ download: { autoSync: true } }),
     })
     assert.equal(enabled.status, 200)
-    assert.deepEqual((await enabled.json()).download, { autoSync: true, overridden: true, cloudConfigured: true })
+    assert.deepEqual((await enabled.json()).download, {
+      autoSync: true, retries: 3, maxConcurrent: 2, metadataTimeoutMs: 60000,
+      ytDlpArgs: '[]', overridden: true, cloudConfigured: true,
+    })
 
     const second = await (await post({ url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type: 'audio' })).json()
     const completed = await waitForJob(src.url, second.job.id)

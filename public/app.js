@@ -15,6 +15,12 @@
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
   const SETTINGS_MODEL_ORDER = Object.freeze(Object.keys(SETTINGS_FIELDS))
+  const SETTINGS_SECTION_ORDER = Object.freeze(['download', 'models'])
+  const DOWNLOAD_NUMBER_SETTINGS = Object.freeze({
+    retries: { minimum: 0, maximum: 10 },
+    maxConcurrent: { minimum: 1, maximum: 4 },
+    metadataTimeoutMs: { minimum: 1000, maximum: 600000 },
+  })
   const SETTINGS_FIELD_LIMITS = Object.freeze({
     provider: 32, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
     prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
@@ -177,10 +183,11 @@
     settings: {
       status: 'idle',
       error: null,
+      section: 'download',
       models: null,
       drafts: null,
       download: null,
-      downloadDraft: false,
+      downloadDraft: null,
       saving: false,
       testing: null,
       resetting: false,
@@ -1256,10 +1263,20 @@
     ]))
     state.settings.download = {
       autoSync: data?.download?.autoSync === true,
+      retries: Number.isInteger(data?.download?.retries) ? data.download.retries : 3,
+      maxConcurrent: Number.isInteger(data?.download?.maxConcurrent) ? data.download.maxConcurrent : 2,
+      metadataTimeoutMs: Number.isInteger(data?.download?.metadataTimeoutMs) ? data.download.metadataTimeoutMs : 60000,
+      ytDlpArgs: typeof data?.download?.ytDlpArgs === 'string' ? data.download.ytDlpArgs : '[]',
       overridden: data?.download?.overridden === true,
       cloudConfigured: data?.download?.cloudConfigured === true,
     }
-    state.settings.downloadDraft = state.settings.download.autoSync
+    state.settings.downloadDraft = {
+      autoSync: state.settings.download.autoSync,
+      retries: String(state.settings.download.retries),
+      maxConcurrent: String(state.settings.download.maxConcurrent),
+      metadataTimeoutMs: String(state.settings.download.metadataTimeoutMs),
+      ytDlpArgs: state.settings.download.ytDlpArgs,
+    }
     state.settings.ttsProviderDrafts = new Map()
   }
 
@@ -1288,8 +1305,18 @@
   }
 
   function downloadSettingsPatch() {
-    if (!state.settings.download || state.settings.downloadDraft === state.settings.download.autoSync) return {}
-    return { autoSync: state.settings.downloadDraft }
+    if (!state.settings.download || !state.settings.downloadDraft) return {}
+    const saved = state.settings.download
+    const draft = state.settings.downloadDraft
+    const patch = {}
+    if (draft.autoSync !== saved.autoSync) patch.autoSync = draft.autoSync
+    for (const field of Object.keys(DOWNLOAD_NUMBER_SETTINGS)) {
+      if (draft[field].trim() !== String(saved[field])) {
+        patch[field] = draft[field].trim() === '' ? Number.NaN : Number(draft[field])
+      }
+    }
+    if (draft.ytDlpArgs.trim() !== saved.ytDlpArgs) patch.ytDlpArgs = draft.ytDlpArgs.trim()
+    return patch
   }
 
   function settingsHasOverrides() {
@@ -1449,6 +1476,31 @@
     `
   }
 
+  function renderDownloadNumberSetting(field) {
+    const id = `download-${field.replace(/[A-Z]/g, character => `-${character.toLowerCase()}`)}`
+    const limits = DOWNLOAD_NUMBER_SETTINGS[field]
+    const step = field === 'metadataTimeoutMs' ? 1000 : 1
+    return `
+      <div class="settings-field">
+        <label class="field-label" for="${id}">${escapeHtml(t(`settings.download.${field}`))}</label>
+        <input
+          id="${id}"
+          class="settings-input"
+          type="number"
+          min="${limits.minimum}"
+          max="${limits.maximum}"
+          step="${step}"
+          inputmode="numeric"
+          data-download-setting="${field}"
+          data-focus="${id}"
+          aria-describedby="${id}-hint"
+          value="${escapeHtml(state.settings.downloadDraft[field])}"
+        >
+        <p class="hint" id="${id}-hint">${escapeHtml(t(`settings.download.${field}Hint`))}</p>
+      </div>
+    `
+  }
+
   function renderDownloadSettings() {
     const download = state.settings.download
     const cloudConfigured = download.cloudConfigured
@@ -1464,22 +1516,66 @@
           </div>
         </div>
         <fieldset class="settings-fields"${settingsBusy() ? ' disabled' : ''}>
-          <div class="download-setting-row">
-            <input
-              id="download-auto-sync"
-              class="checkbox"
-              type="checkbox"
-              data-focus="download-auto-sync"
-              ${state.settings.downloadDraft ? 'checked' : ''}
-            >
-            <div>
-              <label class="field-label" for="download-auto-sync">${escapeHtml(t('settings.download.autoSync'))}</label>
-              <p class="hint">${escapeHtml(t('settings.download.autoSyncHint'))}</p>
+          <div class="settings-grid download-settings-grid">
+            ${Object.keys(DOWNLOAD_NUMBER_SETTINGS).map(renderDownloadNumberSetting).join('')}
+            <div class="settings-field settings-field-yt-dlp-args">
+              <label class="field-label" for="download-yt-dlp-args">${escapeHtml(t('settings.download.ytDlpArgs'))}</label>
+              <textarea
+                id="download-yt-dlp-args"
+                class="settings-input settings-textarea download-args-input"
+                rows="3"
+                maxlength="16384"
+                spellcheck="false"
+                data-download-setting="ytDlpArgs"
+                data-focus="download-yt-dlp-args"
+                aria-describedby="download-yt-dlp-args-hint"
+                placeholder='["--proxy","http://host.docker.internal:7890"]'
+              >${escapeHtml(state.settings.downloadDraft.ytDlpArgs)}</textarea>
+              <p class="hint" id="download-yt-dlp-args-hint">${escapeHtml(t('settings.download.ytDlpArgsHint'))}</p>
             </div>
           </div>
-          <p class="hint download-cloud-status${cloudConfigured ? ' is-configured' : ''}">${escapeHtml(t(cloudConfigured ? 'settings.download.cloudConfigured' : 'settings.download.cloudNotConfigured'))}</p>
+          <div class="download-sync-settings">
+            <div class="download-setting-row">
+              <input
+                id="download-auto-sync"
+                class="checkbox"
+                type="checkbox"
+                data-focus="download-auto-sync"
+                ${state.settings.downloadDraft.autoSync ? 'checked' : ''}
+              >
+              <div>
+                <label class="field-label" for="download-auto-sync">${escapeHtml(t('settings.download.autoSync'))}</label>
+                <p class="hint">${escapeHtml(t('settings.download.autoSyncHint'))}</p>
+              </div>
+            </div>
+            <p class="hint download-cloud-status${cloudConfigured ? ' is-configured' : ''}">${escapeHtml(t(cloudConfigured ? 'settings.download.cloudConfigured' : 'settings.download.cloudNotConfigured'))}</p>
+          </div>
         </fieldset>
       </section>
+    `
+  }
+
+  function renderSettingsSectionTabs() {
+    return `
+      <div class="tabs settings-section-tabs" role="tablist" aria-label="${escapeHtml(t('settings.sectionsLabel'))}">
+        ${SETTINGS_SECTION_ORDER.map(section => {
+          const selected = state.settings.section === section
+          return `
+            <button
+              type="button"
+              class="tab"
+              id="settings-tab-${section}"
+              role="tab"
+              aria-selected="${selected ? 'true' : 'false'}"
+              aria-controls="settings-section-panel"
+              tabindex="${selected ? '0' : '-1'}"
+              data-action="settings-section"
+              data-settings-section="${section}"
+              data-focus="settings-section-${section}"
+            >${escapeHtml(t(`settings.${section}.tab`))}</button>
+          `
+        }).join('')}
+      </div>
     `
   }
 
@@ -1522,6 +1618,7 @@
           <p class="muted">${escapeHtml(t('settings.description'))}</p>
           <p class="hint">${escapeHtml(t('settings.storage'))}</p>
         </div>
+        ${renderSettingsSectionTabs()}
         ${state.settings.formError ? `<p class="inline-error settings-form-error" role="alert">${escapeHtml(messageText(state.settings.formError))}</p>` : ''}
         ${state.settings.confirmReset ? `
           <div class="settings-reset-confirm" role="alert">
@@ -1533,14 +1630,25 @@
             </div>
           </div>
         ` : ''}
-        ${renderDownloadSettings()}
-        ${SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
+        <div id="settings-section-panel" role="tabpanel" aria-labelledby="settings-tab-${state.settings.section}">
+          ${state.settings.section === 'download'
+            ? renderDownloadSettings()
+            : SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
+        </div>
         <div class="settings-bottom-actions">
           <p class="hint">${escapeHtml(t('settings.saveHint'))}</p>
           <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save-bottom"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
         </div>
       </form>
     `
+  }
+
+  function switchSettingsSection(next) {
+    if (!SETTINGS_SECTION_ORDER.includes(next) || next === state.settings.section || settingsBusy()) return
+    state.settings.section = next
+    state.settings.confirmReset = false
+    state.settings.formError = null
+    render({ key: `settings-section-${next}` })
   }
 
   async function loadSettings() {
@@ -1559,7 +1667,7 @@
     if (state.tab === 'settings') render()
   }
 
-  function validateSettings(models) {
+  function validateSettings(models, download = {}) {
     for (const [model, changed] of Object.entries(models)) {
       const values = state.settings.drafts[model]
       const baseUrl = values.baseUrl.trim()
@@ -1567,12 +1675,36 @@
         let parsed
         try { parsed = new URL(baseUrl) } catch { parsed = null }
         if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
-          return { error: message('settings.invalidUrl'), focus: `settings-${model}-baseUrl` }
+          return { error: message('settings.invalidUrl'), focus: `settings-${model}-baseUrl`, section: 'models' }
         }
       }
       if (model === 'chat' && Object.hasOwn(changed, 'userPrompt')
         && values.userPrompt.trim() && !values.userPrompt.includes('{{transcript}}')) {
-        return { error: message('settings.userPromptRequired'), focus: 'settings-chat-userPrompt' }
+        return { error: message('settings.userPromptRequired'), focus: 'settings-chat-userPrompt', section: 'models' }
+      }
+    }
+    for (const [field, limits] of Object.entries(DOWNLOAD_NUMBER_SETTINGS)) {
+      if (!Object.hasOwn(download, field)) continue
+      const value = download[field]
+      if (!Number.isInteger(value) || value < limits.minimum || value > limits.maximum) {
+        const id = `download-${field.replace(/[A-Z]/g, character => `-${character.toLowerCase()}`)}`
+        return {
+          error: message('settings.download.invalidNumber', { min: limits.minimum, max: limits.maximum }),
+          focus: id,
+          section: 'download',
+        }
+      }
+    }
+    if (Object.hasOwn(download, 'ytDlpArgs') && download.ytDlpArgs !== '') {
+      let valid = false
+      try {
+        const parsed = JSON.parse(download.ytDlpArgs)
+        valid = Array.isArray(parsed) && parsed.every(argument => typeof argument === 'string')
+      } catch {
+        valid = false
+      }
+      if (!valid) {
+        return { error: message('settings.download.invalidYtDlpArgs'), focus: 'download-yt-dlp-args', section: 'download' }
       }
     }
     return null
@@ -1582,8 +1714,9 @@
     if (settingsBusy() || !settingsDirty()) return
     const models = settingsPatch()
     const download = downloadSettingsPatch()
-    const invalid = validateSettings(models)
+    const invalid = validateSettings(models, download)
     if (invalid) {
+      state.settings.section = invalid.section
       state.settings.formError = invalid.error
       render({ key: invalid.focus, selection: 'end' })
       return
@@ -1787,16 +1920,19 @@
   function renderJob(job) {
     const title = mediaTitle(job)
     const percent = Math.max(0, Math.min(100, Number(job.progress) || 0))
-    const unfinished = job.phase === 'queued' || job.phase === 'metadata'
+    const unfinished = job.phase === 'queued' || job.phase === 'metadata' || job.phase === 'retrying'
     const indeterminate = unfinished || percent <= 0
     const progressValue = indeterminate ? '' : ` value="${Math.round(percent)}"`
     const percentLabel = indeterminate ? '' : `<span class="job-percent" aria-hidden="true">${Math.round(percent)}%</span>`
+    const phase = job.phase === 'retrying'
+      ? t('phase.retrying', { attempt: job.retryAttempt, limit: job.retryLimit })
+      : phaseLabel(job.phase)
     return `
       <div class="job">
         <div class="job-head">
           <div class="job-title-wrap">
             <span class="job-title" title="${escapeHtml(title)}">${escapeHtml(title)}</span>
-            <span class="job-phase">${escapeHtml(phaseLabel(job.phase))}</span>
+            <span class="job-phase">${escapeHtml(phase)}</span>
           </div>
           ${percentLabel}
         </div>
@@ -3495,6 +3631,10 @@
       void loadSettings()
       return
     }
+    if (action === 'settings-section') {
+      switchSettingsSection(target.dataset.settingsSection)
+      return
+    }
     if (action === 'test-settings') {
       void testSettingsModel(target.dataset.model)
       return
@@ -3639,6 +3779,15 @@
       updateSettingsSaveButtons()
       return
     }
+    if (target.dataset.downloadSetting) {
+      const field = target.dataset.downloadSetting
+      if (!state.settings.downloadDraft || settingsBusy()) return
+      if (!Object.hasOwn(DOWNLOAD_NUMBER_SETTINGS, field) && field !== 'ytDlpArgs') return
+      state.settings.downloadDraft[field] = target.value
+      state.settings.formError = null
+      updateSettingsSaveButtons()
+      return
+    }
     if (target.id === 'video-url') {
       state.url = target.value
       return
@@ -3709,7 +3858,7 @@
     if (!(target instanceof HTMLInputElement)) return
     if (target.id === 'download-auto-sync') {
       if (!state.settings.download || settingsBusy()) return
-      state.settings.downloadDraft = target.checked
+      state.settings.downloadDraft.autoSync = target.checked
       state.settings.formError = null
       updateSettingsSaveButtons()
       return
@@ -3743,6 +3892,10 @@
       }
       if (tab.dataset.action === 'search-type') {
         switchSearchType(cycle(SEARCH_TYPES.map(([value]) => value), tab.dataset.searchType, event.key, step))
+        return
+      }
+      if (tab.dataset.action === 'settings-section') {
+        switchSettingsSection(cycle(SETTINGS_SECTION_ORDER, tab.dataset.settingsSection, event.key, step))
         return
       }
       switchTab(cycle(TAB_ORDER, tab.dataset.tab, event.key, step))

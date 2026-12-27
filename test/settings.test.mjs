@@ -55,7 +55,10 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(initial.body.models.asr.apiKeyStored, false)
     assert.deepEqual(initial.body.models.asr.overridden, [])
     assert.equal(initial.body.models.tts.values.voice, 'alloy')
-    assert.deepEqual(initial.body.download, { autoSync: false, overridden: false, cloudConfigured: false })
+    assert.deepEqual(initial.body.download, {
+      autoSync: false, retries: 3, maxConcurrent: 2, metadataTimeoutMs: 60000,
+      ytDlpArgs: '[]', overridden: false, cloudConfigured: false,
+    })
     assert.equal(JSON.stringify(initial.body).includes('environment-secret'), false)
     assert.equal(JSON.stringify(initial.body).includes('environment-tts-key'), false)
 
@@ -89,6 +92,28 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(downloadOnly.body.download.overridden, true)
     assert.equal(downloadOnly.body.models.asr.values.model, 'page-whisper')
     assert.equal(JSON.parse(readFileSync(settingsFile, 'utf8')).download.autoSync, true)
+
+    const configuredDownload = await request(app, 'PUT', '/api/settings', {
+      download: {
+        retries: 5,
+        maxConcurrent: 4,
+        metadataTimeoutMs: 120000,
+        ytDlpArgs: '["--proxy","http://127.0.0.1:7890"]',
+      },
+    })
+    assert.equal(configuredDownload.status, 200)
+    assert.equal(configuredDownload.body.download.retries, 5)
+    assert.equal(configuredDownload.body.download.maxConcurrent, 4)
+    assert.equal(configuredDownload.body.download.metadataTimeoutMs, 120000)
+    assert.equal(configuredDownload.body.download.ytDlpArgs, '["--proxy","http://127.0.0.1:7890"]')
+    assert.equal(configuredDownload.body.download.autoSync, true)
+    assert.deepEqual(JSON.parse(readFileSync(settingsFile, 'utf8')).download, {
+      autoSync: true,
+      retries: 5,
+      maxConcurrent: 4,
+      metadataTimeoutMs: 120000,
+      ytDlpArgs: '["--proxy","http://127.0.0.1:7890"]',
+    })
   } finally {
     await app.close()
   }
@@ -100,6 +125,10 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(restored.body.models.asr.apiKeyStored, true)
     assert.equal(restored.body.models.translate.values.systemPrompt, '自定义翻译提示词：保留编号。')
     assert.equal(restored.body.download.autoSync, true)
+    assert.equal(restored.body.download.retries, 5)
+    assert.equal(restored.body.download.maxConcurrent, 4)
+    assert.equal(restored.body.download.metadataTimeoutMs, 120000)
+    assert.equal(restored.body.download.ytDlpArgs, '["--proxy","http://127.0.0.1:7890"]')
 
     const cleared = await request(app, 'PUT', '/api/settings', {
       models: { asr: { model: '', apiKey: '' } },
@@ -128,6 +157,18 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     const invalidDownload = await request(app, 'PUT', '/api/settings', { download: { autoSync: 'yes' } })
     assert.equal(invalidDownload.status, 400)
     assert.equal(invalidDownload.body.error.code, 'bad_request')
+    for (const download of [
+      { retries: -1 },
+      { retries: 1.5 },
+      { maxConcurrent: 5 },
+      { metadataTimeoutMs: 999 },
+      { ytDlpArgs: '--proxy http://127.0.0.1:7890' },
+      { ytDlpArgs: '["--proxy",123]' },
+    ]) {
+      const invalid = await request(app, 'PUT', '/api/settings', { download })
+      assert.equal(invalid.status, 400, JSON.stringify(download))
+      assert.equal(invalid.body.error.code, 'bad_request')
+    }
 
     const invalidUrl = await request(app, 'PUT', '/api/settings', {
       models: { chat: { baseUrl: 'file:///tmp/provider' } },
@@ -146,7 +187,10 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(reset.body.models.asr.apiKeyStored, false)
     assert.deepEqual(reset.body.models.asr.overridden, [])
     assert.equal(reset.body.models.tts.values.baseUrl, '')
-    assert.deepEqual(reset.body.download, { autoSync: false, overridden: false, cloudConfigured: false })
+    assert.deepEqual(reset.body.download, {
+      autoSync: false, retries: 3, maxConcurrent: 2, metadataTimeoutMs: 60000,
+      ytDlpArgs: '[]', overridden: false, cloudConfigured: false,
+    })
     assert.deepEqual(JSON.parse(readFileSync(path.join(dataDir, 'settings.json'), 'utf8')).models, {})
     assert.deepEqual(JSON.parse(readFileSync(path.join(dataDir, 'settings.json'), 'utf8')).download, {})
   } finally {

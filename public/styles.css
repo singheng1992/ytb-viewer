@@ -519,6 +519,16 @@ button {
   padding: 0 4px;
 }
 
+.settings-section-tabs {
+  align-self: flex-start;
+}
+
+.settings-section-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
 .settings-title-row {
   display: flex;
   flex-wrap: wrap;
@@ -623,6 +633,21 @@ button {
 
 .download-cloud-status.is-configured {
   color: var(--success);
+}
+
+.download-sync-settings {
+  margin-top: 20px;
+  padding-top: 18px;
+  border-top: 1px solid var(--border);
+}
+
+.settings-field-yt-dlp-args {
+  grid-column: 1 / -1;
+}
+
+.download-args-input {
+  min-height: 76px;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
 }
 
 .settings-grid {
