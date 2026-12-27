@@ -161,6 +161,7 @@ function bootApp(savedLanguage = null, {
   jobs = null,
   videos = null,
   dubEvents = null,
+  playerSummary = null,
   settingsServer = {},
 } = {}) {
   const ids = [
@@ -215,6 +216,7 @@ function bootApp(savedLanguage = null, {
     },
   }
   const downloadRequests = []
+  const playerSummaryRequests = []
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -239,9 +241,11 @@ function bootApp(savedLanguage = null, {
     querySelectorAll() { return [] },
     addEventListener(type, handler) { listeners[type] = handler },
   }
-  document.querySelectorAll = selector => (
-    selector === '[data-focus]' ? [...elements.values()].filter(element => element.dataset.focus) : []
-  )
+  document.querySelectorAll = selector => {
+    if (selector === '[data-focus]') return [...elements.values()].filter(element => element.dataset.focus)
+    if (selector === '[data-player-section]') return [...elements.values()].filter(element => element.dataset.playerSection)
+    return []
+  }
   for (const id of ['channel-url', 'channel-submit', 'sync-channels']) {
     elements.get(id).dataset.focus = id
   }
@@ -371,6 +375,11 @@ function bootApp(savedLanguage = null, {
           },
         })
       }
+      const playerSummaryMatch = /^\/api\/videos\/([^/]+)\/summary$/.exec(url)
+      if (method === 'GET' && playerSummaryMatch && playerSummary !== null) {
+        playerSummaryRequests.push(decodeURIComponent(playerSummaryMatch[1]))
+        return respond(playerSummary)
+      }
       if (method === 'POST' && /^\/api\/jobs\/[^/]+\/dismiss$/.test(url)) {
         return respond({ dismissed: true })
       }
@@ -412,7 +421,7 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests }
 }
 
 async function settle() {
@@ -467,6 +476,17 @@ function setDownloadSettingInput(booted, field, value, textarea = false) {
 
 function clickSettingsSection(booted, section) {
   clickDataAction(booted, { action: 'settings-section', settingsSection: section })
+}
+
+function mountPlayerAnalysis(booted) {
+  const panel = new FakeElement('player-analysis-panel')
+  booted.elements.set(panel.id, panel)
+  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap']) {
+    const tab = new FakeElement(`player-section-${section}`)
+    tab.dataset = { action: 'player-section', playerSection: section, focus: `player-section-${section}` }
+    booted.elements.set(tab.id, tab)
+  }
+  return panel
 }
 
 function selectTtsProvider(booted, value) {
@@ -1236,6 +1256,68 @@ test('library cards badge only recognized audio, or the one being recognized', a
   assert.match(englishHtml, /cover-badge cover-badge-recognized">[^]*?Recognized/)
   assert.match(englishHtml, /cover-badge cover-badge-dubbed">Dubbed/)
   assert.match(englishHtml, /data-action="upload-selected"[\s\S]*?Sync to cloud/)
+})
+
+test('library plays inline and switches subtitle, summary, chapter, and mind-map tabs without rebuilding the player', async () => {
+  const videos = [{
+    id: 'a1', type: 'audio', title: 'Episode <One>', createdAt: '2026-01-01T00:00:00.000Z',
+    size: 1024, duration: 60, hasThumbnail: false, hasSummary: true,
+  }]
+  const playerSummary = {
+    subtitles: [
+      { start: 0, end: 4, text: 'Opening <unsafe>' },
+      { start: 4, end: 8, text: 'Second point' },
+    ],
+    summary: '## 核心摘要\n- 第一点\n- 第二点\n- 第三点\n- 第四点\n\n## 行动计划\n继续探索。',
+  }
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, videos, playerSummary })
+  const { elements, playerSummaryRequests } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /class="library-workspace"/)
+  assert.match(elements.get('content').innerHTML, /选择要播放的媒体/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
+
+  clickDataAction(booted, { action: 'play', videoId: 'a1' })
+  const panel = mountPlayerAnalysis(booted)
+  const workspaceHtml = elements.get('content').innerHTML
+  assert.match(workspaceHtml, /<audio[\s\S]*?id="player-video"/)
+  assert.match(workspaceHtml, /library-list[\s\S]*?Episode &lt;One&gt;/)
+  assert.match(workspaceHtml, /player-section-subtitles[\s\S]*?时间戳字幕/)
+  await settle()
+  assert.deepEqual(playerSummaryRequests, ['a1'])
+  assert.match(panel.innerHTML, /id="player-summary-output"/)
+  assert.match(panel.innerHTML, /核心摘要/)
+
+  booted.listeners.click({ target: elements.get('player-section-chapters') })
+  assert.match(panel.innerHTML, /class="player-chapters"/)
+  assert.match(panel.innerHTML, /行动计划/)
+  assert.equal(elements.get('content').innerHTML, workspaceHtml, 'tab switches do not replace the media element')
+
+  booted.listeners.click({ target: elements.get('player-section-mindmap') })
+  assert.match(panel.innerHTML, /class="mind-map-root"/)
+  assert.match(panel.innerHTML, /<details class="mind-map-branch" open>/)
+  assert.match(panel.innerHTML, /另有 1 个要点/)
+
+  booted.listeners.click({ target: elements.get('player-section-subtitles') })
+  assert.match(panel.innerHTML, /data-action="seek-subtitle" data-seconds="4"/)
+  assert.match(panel.innerHTML, /Opening &lt;unsafe&gt;/)
+  assert.match(panel.innerHTML, /00:04/)
+  const media = new FakeMediaElement('player-video')
+  media.currentTime = 0
+  let playCalls = 0
+  media.play = () => { playCalls += 1 }
+  elements.set(media.id, media)
+  clickDataAction(booted, { action: 'seek-subtitle', seconds: '4' })
+  assert.equal(media.currentTime, 4)
+  assert.equal(playCalls, 1)
+
+  booted.listeners.keydown({ target: elements.get('player-section-subtitles'), key: 'ArrowRight', preventDefault() {} })
+  assert.match(panel.innerHTML, /id="player-summary-output"/)
+  assert.equal(elements.get('player-section-summary').attributes['aria-selected'], 'true')
+  clickDataAction(booted, { action: 'back' })
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
+  assert.match(elements.get('content').innerHTML, /选择要播放的媒体/)
 })
 
 test('library dubbing button streams dubbing progress and then lists the dubbed audio', async () => {
