@@ -16,6 +16,7 @@
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
   const SETTINGS_MODEL_ORDER = Object.freeze(Object.keys(SETTINGS_FIELDS))
+  const DOWNLOAD_SECTION_ORDER = Object.freeze(['local', 'thirdParty'])
   const SETTINGS_SECTION_ORDER = Object.freeze(['download', 'models'])
   const DOWNLOAD_NUMBER_SETTINGS = Object.freeze({
     retries: { minimum: 0, maximum: 10 },
@@ -63,7 +64,14 @@
   }
 
   function readTabPreferences() {
-    const preferences = { tab: 'download', libraryType: 'video', searchType: 'all' }
+    const preferences = {
+      tab: 'download',
+      libraryType: 'video',
+      searchType: 'all',
+      downloadSection: 'local',
+      settingsSection: 'download',
+      channelKey: null,
+    }
     try {
       const raw = localStorage.getItem(TAB_STORAGE_KEY)
       if (raw === null) return preferences
@@ -72,6 +80,9 @@
       if (TAB_ORDER.includes(saved.tab)) preferences.tab = saved.tab
       if (LIBRARY_TYPES.includes(saved.libraryType)) preferences.libraryType = saved.libraryType
       if (SEARCH_TYPES.some(([value]) => value === saved.searchType)) preferences.searchType = saved.searchType
+      if (DOWNLOAD_SECTION_ORDER.includes(saved.downloadSection)) preferences.downloadSection = saved.downloadSection
+      if (SETTINGS_SECTION_ORDER.includes(saved.settingsSection)) preferences.settingsSection = saved.settingsSection
+      if (typeof saved.channelKey === 'string' && saved.channelKey.length > 0) preferences.channelKey = saved.channelKey
     } catch {
       // Defaults also cover malformed JSON and unavailable storage.
     }
@@ -126,7 +137,7 @@
     channelFormError: null,
     channelFormErrorField: null,
     channelFeeds: new Map(),
-    openChannelKey: null,
+    openChannelKey: tabPreferences.channelKey,
     channelDownloading: null,
     activeJobsSignature: '',
     videos: [],
@@ -136,6 +147,7 @@
     jobs: [],
     jobsSignature: '',
     url: '',
+    downloadSection: tabPreferences.downloadSection,
     thirdPartyUrl: '',
     videoResolution: 'best',
     audioQuality: '0',
@@ -185,7 +197,7 @@
     settings: {
       status: 'idle',
       error: null,
-      section: 'download',
+      section: tabPreferences.settingsSection,
       models: null,
       drafts: null,
       download: null,
@@ -193,7 +205,7 @@
       saving: false,
       testing: null,
       resetting: false,
-      confirmReset: false,
+      resetFocus: 'settings-reset-download',
       formError: null,
       tests: {},
       ttsProviderDrafts: new Map(),
@@ -263,6 +275,9 @@
         tab: state.tab,
         libraryType: state.libraryType,
         searchType: state.search.type,
+        downloadSection: state.downloadSection,
+        settingsSection: state.settings.section,
+        channelKey: state.openChannelKey,
       }))
     } catch {
       // Tab switching still works when persistent storage is blocked.
@@ -662,9 +677,30 @@
     return channelLoading || state.channelSaving || state.channelRemovingKey !== null || state.channelSyncing
   }
 
+  function currentChannel() {
+    return state.favoriteChannels.find(channel => channel.key === state.openChannelKey)
+      ?? state.favoriteChannels[0]
+      ?? null
+  }
+
+  function ensureChannelSelection() {
+    const next = currentChannel()?.key ?? null
+    if (next === state.openChannelKey) return
+    state.openChannelKey = next
+    saveTabPreferences()
+  }
+
+  function loadOpenChannelVideos() {
+    const channel = currentChannel()
+    if (!channel) return
+    const feed = state.channelFeeds.get(channel.key)
+    if (!feed || feed.status === 'error') void loadChannelVideos(channel.key, false)
+  }
+
   async function refreshChannels() {
     const data = await api('/channels')
     state.favoriteChannels = Channels.normalizeFavorites(data.channels)
+    ensureChannelSelection()
     state.channelCloudConfigured = data.cloudConfigured === true
     return data.avatarsPending === true
   }
@@ -751,6 +787,7 @@
       channelLoading = false
       state.channelMigrationProgress = null
       renderBackground()
+      if (state.tab === 'channels') loadOpenChannelVideos()
     }
   }
 
@@ -768,6 +805,11 @@
 
   function channelAvatarUrl(avatar) {
     return `${API}/channel-thumbnail?url=${encodeURIComponent(avatar)}`
+  }
+
+  function renderChannelAvatar(channel) {
+    const initial = Array.from(channel.name.trim())[0] || '?'
+    return `<span class="channel-initial" aria-hidden="true">${escapeHtml(initial)}${channel.avatar ? `<img class="channel-avatar" src="${escapeHtml(channelAvatarUrl(channel.avatar))}" alt="" loading="lazy" decoding="async">` : ''}</span>`
   }
 
   function formatDate(value) {
@@ -862,6 +904,9 @@
   function renderChannelFeed(channel) {
     const feed = state.channelFeeds.get(channel.key) ?? null
     const id = `${channelDomId(channel.key)}-feed`
+    const removing = state.channelRemovingKey === channel.key
+    const openLabel = t('channels.open', { name: channel.name })
+    const platform = t(channel.platform === 'youtube' ? 'channels.platformYoutube' : 'channels.platformBilibili')
     const loading = feed === null || feed.status === 'loading'
     const refreshing = feed?.refreshing === true
     const videos = feed?.videos ?? []
@@ -892,13 +937,24 @@
         </ol>
       `
     }
-    const updated = feed?.fetchedAt ? formatDateTime(feed.fetchedAt) : ''
     return `
-      <div class="channel-feed" id="${escapeHtml(id)}">
+      <section class="channel-feed" id="${escapeHtml(id)}" role="tabpanel" aria-labelledby="${escapeHtml(channelDomId(channel.key))}">
+        <div class="channel-current">
+          <div class="channel-current-heading">
+            ${renderChannelAvatar(channel)}
+            <div>
+              <h2>${escapeHtml(channel.name)}</h2>
+              <span class="channel-platform channel-platform-${escapeHtml(channel.platform)}">${escapeHtml(platform)}</span>
+            </div>
+          </div>
+          <div class="channel-current-actions">
+            <a class="btn btn-ghost btn-small channel-home-link" href="${escapeHtml(channel.url)}" target="_blank" rel="noopener noreferrer" aria-label="${escapeHtml(openLabel)}" title="${escapeHtml(openLabel)}">${escapeHtml(t('channels.openShort'))}</a>
+            <button type="button" class="btn btn-ghost btn-small channel-remove" data-action="remove-channel" data-channel-key="${escapeHtml(channel.key)}" aria-label="${escapeHtml(t('channels.removeWithName', { name: channel.name }))}"${channelsBusy() ? ' disabled' : ''}>${escapeHtml(t(removing ? 'channels.removing' : 'channels.remove'))}</button>
+          </div>
+        </div>
         <div class="channel-feed-head">
           <h4>${escapeHtml(t('channels.feedTitle', { count: CHANNEL_FEED_LIMIT }))}</h4>
           <div class="channel-feed-tools">
-            ${updated ? `<span class="muted">${escapeHtml(t('channels.feedUpdated', { date: updated }))}</span>` : ''}
             <button
               type="button"
               class="btn btn-ghost btn-small"
@@ -910,7 +966,7 @@
           </div>
         </div>
         ${body}
-      </div>
+      </section>
     `
   }
 
@@ -956,12 +1012,11 @@
   }
 
   function toggleChannel(key) {
-    if (state.openChannelKey === key) {
-      state.openChannelKey = null
-      render({ key: channelDomId(key) })
-      return
+    if (!state.favoriteChannels.some(channel => channel.key === key)) return
+    if (key !== state.openChannelKey) {
+      state.openChannelKey = key
+      saveTabPreferences()
     }
-    state.openChannelKey = key
     render({ key: channelDomId(key) })
     const feed = state.channelFeeds.get(key)
     if (!feed || feed.status === 'error') void loadChannelVideos(key, false)
@@ -1012,7 +1067,7 @@
       `
     }
     const busy = channelsBusy()
-    const describedBy = state.channelFormError ? 'channel-form-error channel-hint' : 'channel-hint'
+    const describedBy = state.channelFormError ? 'channel-form-error' : ''
     const migrationText = state.channelMigrationProgress
       ? t('channels.migrating', state.channelMigrationProgress)
       : messageText(state.channelStatusMessage)
@@ -1032,11 +1087,9 @@
     } else if (state.channelSyncResult) {
       cloudStatus = t('channels.syncResult', state.channelSyncResult)
       cloudStatusError = state.channelSyncResult.failed > 0
-    } else {
-      cloudStatus = t(state.channelCloudConfigured ? 'channels.cloudConfigured' : 'channels.cloudNotConfigured')
     }
     const form = `
-      <div class="card">
+      <div class="card channel-form-card">
         <div class="channel-card-head">
           <h2 class="section-title">${escapeHtml(t('channels.formTitle'))}</h2>
           <div class="channel-cloud">
@@ -1047,13 +1100,12 @@
               data-focus="sync-channels"
               ${busy || !state.channelCloudConfigured || state.favoriteChannels.length === 0 ? 'disabled' : ''}
             >${escapeHtml(t(state.channelSyncing ? 'channels.syncing' : 'channels.sync'))}</button>
-            <p class="${cloudStatusError ? 'inline-error' : 'muted'} channel-cloud-status" role="${cloudStatusError ? 'alert' : 'status'}">${escapeHtml(cloudStatus)}</p>
+            ${cloudStatus ? `<p class="${cloudStatusError ? 'inline-error' : 'muted'} channel-cloud-status" role="${cloudStatusError ? 'alert' : 'status'}">${escapeHtml(cloudStatus)}</p>` : ''}
           </div>
         </div>
         ${statusHtml}
         ${loadError}
         <form class="form" id="channel-form" novalidate>
-          <label class="field-label" for="channel-url">${escapeHtml(t('channels.urlLabel'))}</label>
           <div class="form-row">
             <input
               id="channel-url"
@@ -1065,8 +1117,9 @@
               spellcheck="false"
               value="${escapeHtml(state.channelUrl)}"
               placeholder="${escapeHtml(t('channels.urlPlaceholder'))}"
+              aria-label="${escapeHtml(t('channels.urlLabel'))}"
               aria-invalid="${state.channelFormErrorField === 'channel-url' ? 'true' : 'false'}"
-              aria-describedby="${describedBy}"
+              ${describedBy ? `aria-describedby="${describedBy}"` : ''}
               ${busy ? 'disabled' : ''}
             >
             <button type="submit" class="btn btn-primary channel-submit" data-focus="channel-submit"${busy ? ' disabled' : ''}>${escapeHtml(t(state.channelSaving ? 'channels.adding' : 'channels.add'))}</button>
@@ -1074,7 +1127,6 @@
           ${state.channelFormError
             ? `<p id="channel-form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.channelFormError))}</p>`
             : ''}
-          <p id="channel-hint" class="hint">${escapeHtml(t('channels.hint'))}</p>
         </form>
       </div>
     `
@@ -1087,60 +1139,46 @@
         </div>
       `
     }
-    return `${form}
-      <section class="channel-list" aria-labelledby="channel-list-title">
-        <div class="channel-list-head">
-          <h2 class="section-title" id="channel-list-title">${escapeHtml(t('channels.listTitle'))}</h2>
-          <p class="muted">${escapeHtml(t('channels.count', { count: state.favoriteChannels.length }))}</p>
-        </div>
-        <ul class="channel-items">
-          ${state.favoriteChannels.map(channel => {
-            const initial = Array.from(channel.name.trim())[0] || '?'
-            const platform = t(channel.platform === 'youtube' ? 'channels.platformYoutube' : 'channels.platformBilibili')
-            const openLabel = t('channels.open', { name: channel.name })
-            const removing = state.channelRemovingKey === channel.key
-            const domId = channelDomId(channel.key)
-            const open = state.openChannelKey === channel.key
-            return `
-              <li class="channel-item${open ? ' is-open' : ''}">
+    const selected = currentChannel()
+    return `
+      <section class="channel-browser" aria-label="${escapeHtml(t('channels.listTitle'))}">
+        <aside class="channel-sidebar">
+          <div class="channel-list-head">
+            <h2 class="section-title" id="channel-list-title">${escapeHtml(t('channels.listTitle'))}</h2>
+          </div>
+          <div class="channel-tabs" role="tablist" aria-label="${escapeHtml(t('channels.listTitle'))}">
+            ${state.favoriteChannels.map(channel => {
+              const platform = t(channel.platform === 'youtube' ? 'channels.platformYoutube' : 'channels.platformBilibili')
+              const domId = channelDomId(channel.key)
+              const open = state.openChannelKey === channel.key
+              return `
                 <button
                   type="button"
-                  class="channel-toggle"
+                  class="channel-toggle${open ? ' is-active' : ''}"
+                  id="${escapeHtml(domId)}"
+                  role="tab"
                   data-action="toggle-channel"
                   data-channel-key="${escapeHtml(channel.key)}"
                   data-focus="${escapeHtml(domId)}"
-                  aria-expanded="${open ? 'true' : 'false'}"
+                  aria-selected="${open ? 'true' : 'false'}"
                   aria-controls="${escapeHtml(domId)}-feed"
+                  tabindex="${open ? '0' : '-1'}"
                   aria-label="${escapeHtml(t('channels.feedToggle', { name: channel.name }))}"
                 >
-                  <span class="channel-initial" aria-hidden="true">${escapeHtml(initial)}${channel.avatar ? `<img class="channel-avatar" src="${escapeHtml(channelAvatarUrl(channel.avatar))}" alt="" loading="lazy" decoding="async">` : ''}</span>
+                  ${renderChannelAvatar(channel)}
                   <span class="channel-name-row">
                     <span class="channel-name">${escapeHtml(channel.name)}</span>
                     <span class="channel-platform channel-platform-${escapeHtml(channel.platform)}">${escapeHtml(platform)}</span>
                   </span>
-                  <span class="channel-chevron" aria-hidden="true">${ICONS.chevron}</span>
                 </button>
-                <button
-                  type="button"
-                  class="btn btn-ghost btn-small channel-remove"
-                  data-action="remove-channel"
-                  data-channel-key="${escapeHtml(channel.key)}"
-                  aria-label="${escapeHtml(t('channels.removeWithName', { name: channel.name }))}"
-                  ${busy ? 'disabled' : ''}
-                >${escapeHtml(t(removing ? 'channels.removing' : 'channels.remove'))}</button>
-                <a
-                  class="channel-link"
-                  href="${escapeHtml(channel.url)}"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  aria-label="${escapeHtml(openLabel)}"
-                  title="${escapeHtml(openLabel)}"
-                >${escapeHtml(channel.url)}</a>
-                ${open ? renderChannelFeed(channel) : ''}
-              </li>
-            `
-          }).join('')}
-        </ul>
+              `
+            }).join('')}
+          </div>
+        </aside>
+        <div class="channel-content">
+          ${form}
+          ${selected ? renderChannelFeed(selected) : ''}
+        </div>
       </section>
     `
   }
@@ -1175,6 +1213,7 @@
         state.channelFormErrorField = 'channel-url'
         return
       }
+      ensureChannelSelection()
       state.channelUrl = ''
       applyChannelAddNotice(result.channel.name, result.cloud)
       scheduleChannelAvatarRefresh()
@@ -1184,6 +1223,7 @@
     } finally {
       state.channelSaving = false
       render({ key: 'channel-url' })
+      loadOpenChannelVideos()
     }
   }
 
@@ -1197,13 +1237,14 @@
       const result = await api(`/channels/${encodeURIComponent(key)}`, { method: 'DELETE' })
       state.favoriteChannels = state.favoriteChannels.filter(candidate => candidate.key !== key)
       state.channelFeeds.delete(key)
-      if (state.openChannelKey === key) state.openChannelKey = null
+      ensureChannelSelection()
       applyChannelRemoveNotice(channel.name, result.cloud)
     } catch (error) {
       applyNotice('error', errorMessage(error))
     } finally {
       state.channelRemovingKey = null
       render({ key: 'channel-url' })
+      loadOpenChannelVideos()
     }
   }
 
@@ -1275,7 +1316,6 @@
       retries: Number.isInteger(data?.download?.retries) ? data.download.retries : 3,
       maxConcurrent: Number.isInteger(data?.download?.maxConcurrent) ? data.download.maxConcurrent : 2,
       metadataTimeoutMs: Number.isInteger(data?.download?.metadataTimeoutMs) ? data.download.metadataTimeoutMs : 60000,
-      ytDlpArgs: typeof data?.download?.ytDlpArgs === 'string' ? data.download.ytDlpArgs : '[]',
       overridden: data?.download?.overridden === true,
       cloudConfigured: data?.download?.cloudConfigured === true,
     }
@@ -1284,7 +1324,6 @@
       retries: String(state.settings.download.retries),
       maxConcurrent: String(state.settings.download.maxConcurrent),
       metadataTimeoutMs: String(state.settings.download.metadataTimeoutMs),
-      ytDlpArgs: state.settings.download.ytDlpArgs,
     }
     state.settings.ttsProviderDrafts = new Map()
   }
@@ -1324,7 +1363,6 @@
         patch[field] = draft[field].trim() === '' ? Number.NaN : Number(draft[field])
       }
     }
-    if (draft.ytDlpArgs.trim() !== saved.ytDlpArgs) patch.ytDlpArgs = draft.ytDlpArgs.trim()
     return patch
   }
 
@@ -1336,10 +1374,8 @@
   function updateSettingsSaveButtons() {
     const disabled = settingsBusy() || !settingsDirty()
     for (const button of document.querySelectorAll('.settings-save')) button.disabled = disabled
-    const unsaved = document.getElementById('settings-unsaved')
-    if (unsaved) unsaved.hidden = !settingsDirty()
-    const reset = document.getElementById('settings-reset')
-    if (reset) reset.disabled = settingsBusy() || (!settingsDirty() && !settingsHasOverrides())
+    const resetDisabled = settingsBusy() || (!settingsDirty() && !settingsHasOverrides())
+    for (const button of document.querySelectorAll('[data-action="reset-settings"]')) button.disabled = resetDisabled
   }
 
   function invalidateSettingsTests(model) {
@@ -1372,30 +1408,9 @@
     return SETTINGS_FIELDS[model]
   }
 
-  function settingsFieldHint(model, field) {
-    if (field === 'apiKey') {
-      const providerChanged = model === 'tts'
-        && state.settings.drafts.tts.provider !== state.settings.models.tts.values.provider
-      if (providerChanged) return t('settings.apiKeyHint')
-      if (state.settings.models[model].apiKeyStored) return t('settings.apiKeyStoredHint')
-      if (state.settings.models[model].apiKeySet) return t('settings.apiKeyEnvironmentHint')
-      return t('settings.apiKeyHint')
-    }
-    if (field === 'responseFormat') return t('settings.responseFormatHint')
-    if (field === 'prompt') return t('settings.promptHint')
-    if (field === 'systemPrompt') return t('settings.systemPromptHint')
-    if (field === 'userPrompt') return t('settings.userPromptHint')
-    if (field === 'provider') return t('settings.providerHint')
-    if (field === 'stylePrompt') return t('settings.stylePromptHint')
-    if (model === 'translate' && field !== 'apiKey') return t('settings.translateFallbackHint')
-    return ''
-  }
-
   function renderSettingsField(model, field) {
     const id = `settings-${model}-${field}`
     const value = state.settings.drafts[model][field]
-    const hint = settingsFieldHint(model, field)
-    const hintId = hint ? `${id}-hint` : ''
     const secret = field === 'apiKey'
     const multiline = field === 'prompt' || field === 'systemPrompt' || field === 'userPrompt' || field === 'stylePrompt'
     const examples = { asr: 'whisper-1', chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
@@ -1423,14 +1438,13 @@
       return `
         <div class="settings-field settings-field-provider">
           <label class="field-label" for="${id}">${escapeHtml(t('settings.provider'))}</label>
-          <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}" aria-describedby="${hintId}">
+          <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}">
             ${['mimo', 'openai'].map(option => `<option value="${option}"${value === option ? ' selected' : ''}>${escapeHtml(t(option === 'mimo' ? 'settings.providerMimo' : 'settings.providerOpenAI'))}</option>`).join('')}
           </select>
-          <p class="hint" id="${hintId}">${escapeHtml(hint)}</p>
         </div>
       `
     }
-    const shared = `id="${id}" class="settings-input${multiline ? ' settings-textarea' : ''}" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}" maxlength="${SETTINGS_FIELD_LIMITS[field]}" spellcheck="false"${hintId ? ` aria-describedby="${hintId}"` : ''}${placeholder ? ` placeholder="${escapeHtml(placeholder)}"` : ''}`
+    const shared = `id="${id}" class="settings-input${multiline ? ' settings-textarea' : ''}" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}" maxlength="${SETTINGS_FIELD_LIMITS[field]}" spellcheck="false"${placeholder ? ` placeholder="${escapeHtml(placeholder)}"` : ''}`
     const control = multiline
       ? `<textarea ${shared} rows="${field === 'prompt' ? 3 : 4}">${escapeHtml(value)}</textarea>`
       : `<input ${shared} type="${secret ? 'password' : field === 'baseUrl' ? 'url' : 'text'}"${field === 'baseUrl' ? ' inputmode="url"' : ''} autocomplete="${secret ? 'new-password' : 'off'}" autocapitalize="none" value="${escapeHtml(value)}">`
@@ -1438,7 +1452,6 @@
       <div class="settings-field settings-field-${field}">
         <label class="field-label" for="${id}">${escapeHtml(t(`settings.${field}`))}</label>
         ${control}
-        ${hint ? `<p class="hint" id="${hintId}">${escapeHtml(hint)}</p>` : ''}
       </div>
     `
   }
@@ -1455,26 +1468,34 @@
     return `<p class="inline-error" role="alert">${escapeHtml(errorText(result.error))}</p>`
   }
 
+  function renderSettingsActions(scope) {
+    const busy = settingsBusy()
+    const dirty = settingsDirty()
+    return `
+      <div class="settings-card-actions">
+        <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save-${scope}"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
+        <button type="button" class="btn btn-ghost" id="settings-reset-${scope}" data-action="reset-settings" data-focus="settings-reset-${scope}"${busy || (!dirty && !settingsHasOverrides()) ? ' disabled' : ''}>${escapeHtml(t('settings.reset'))}</button>
+      </div>
+    `
+  }
+
   function renderSettingsCard(model) {
     const busy = settingsBusy()
-    const customized = state.settings.models[model].overridden.length > 0
     return `
       <section class="card settings-card" aria-labelledby="settings-${model}-title">
         <div class="settings-card-head">
-          <div>
+          <div class="settings-card-heading">
             <div class="settings-title-row">
               <h2 class="section-title" id="settings-${model}-title">${escapeHtml(t(`settings.${model}.title`))}</h2>
-              <span class="settings-source${customized ? ' is-customized' : ''}">${escapeHtml(t(customized ? 'settings.sourceCustomized' : 'settings.sourceEnvironment'))}</span>
             </div>
-            <p class="muted">${escapeHtml(t(`settings.${model}.description`))}</p>
           </div>
+          ${renderSettingsActions(model)}
         </div>
         <fieldset class="settings-fields"${busy ? ' disabled' : ''}>
           <div class="settings-grid">
             ${visibleSettingsFields(model).map(field => renderSettingsField(model, field)).join('')}
           </div>
           <div class="settings-card-footer">
-            <p class="hint">${escapeHtml(t('settings.testHint'))}</p>
             <button type="button" class="btn btn-secondary" data-action="test-settings" data-model="${model}" data-focus="settings-test-${model}"${busy ? ' disabled' : ''}>
               ${escapeHtml(state.settings.testing === model ? t('settings.testing') : t('settings.test'))}
             </button>
@@ -1502,62 +1523,38 @@
           inputmode="numeric"
           data-download-setting="${field}"
           data-focus="${id}"
-          aria-describedby="${id}-hint"
           value="${escapeHtml(state.settings.downloadDraft[field])}"
         >
-        <p class="hint" id="${id}-hint">${escapeHtml(t(`settings.download.${field}Hint`))}</p>
       </div>
     `
   }
 
   function renderDownloadSettings() {
-    const download = state.settings.download
-    const cloudConfigured = download.cloudConfigured
     return `
       <section class="card settings-card" aria-labelledby="settings-download-title">
         <div class="settings-card-head">
-          <div>
+          <div class="settings-card-heading">
             <div class="settings-title-row">
               <h2 class="section-title" id="settings-download-title">${escapeHtml(t('settings.download.title'))}</h2>
-              <span class="settings-source${download.overridden ? ' is-customized' : ''}">${escapeHtml(t(download.overridden ? 'settings.sourceCustomized' : 'settings.sourceDefault'))}</span>
             </div>
-            <p class="muted">${escapeHtml(t('settings.download.description'))}</p>
           </div>
+          ${renderSettingsActions('download')}
         </div>
         <fieldset class="settings-fields"${settingsBusy() ? ' disabled' : ''}>
           <div class="settings-grid download-settings-grid">
             ${Object.keys(DOWNLOAD_NUMBER_SETTINGS).map(renderDownloadNumberSetting).join('')}
-            <div class="settings-field settings-field-yt-dlp-args">
-              <label class="field-label" for="download-yt-dlp-args">${escapeHtml(t('settings.download.ytDlpArgs'))}</label>
-              <textarea
-                id="download-yt-dlp-args"
-                class="settings-input settings-textarea download-args-input"
-                rows="3"
-                maxlength="16384"
-                spellcheck="false"
-                data-download-setting="ytDlpArgs"
-                data-focus="download-yt-dlp-args"
-                aria-describedby="download-yt-dlp-args-hint"
-                placeholder='["--proxy","http://host.docker.internal:7890"]'
-              >${escapeHtml(state.settings.downloadDraft.ytDlpArgs)}</textarea>
-              <p class="hint" id="download-yt-dlp-args-hint">${escapeHtml(t('settings.download.ytDlpArgsHint'))}</p>
-            </div>
-          </div>
-          <div class="download-sync-settings">
-            <div class="download-setting-row">
-              <input
-                id="download-auto-sync"
-                class="checkbox"
-                type="checkbox"
-                data-focus="download-auto-sync"
-                ${state.settings.downloadDraft.autoSync ? 'checked' : ''}
-              >
-              <div>
+            <div class="settings-field download-sync-setting">
+              <div class="download-setting-row">
+                <input
+                  id="download-auto-sync"
+                  class="checkbox"
+                  type="checkbox"
+                  data-focus="download-auto-sync"
+                  ${state.settings.downloadDraft.autoSync ? 'checked' : ''}
+                >
                 <label class="field-label" for="download-auto-sync">${escapeHtml(t('settings.download.autoSync'))}</label>
-                <p class="hint">${escapeHtml(t('settings.download.autoSyncHint'))}</p>
               </div>
             </div>
-            <p class="hint download-cloud-status${cloudConfigured ? ' is-configured' : ''}">${escapeHtml(t(cloudConfigured ? 'settings.download.cloudConfigured' : 'settings.download.cloudNotConfigured'))}</p>
           </div>
         </fieldset>
       </section>
@@ -1566,7 +1563,7 @@
 
   function renderSettingsSectionTabs() {
     return `
-      <div class="tabs settings-section-tabs" role="tablist" aria-label="${escapeHtml(t('settings.sectionsLabel'))}">
+      <div class="tabs section-tabs-vertical settings-section-tabs" role="tablist" aria-label="${escapeHtml(t('settings.sectionsLabel'))}">
         ${SETTINGS_SECTION_ORDER.map(section => {
           const selected = state.settings.section === section
           return `
@@ -1607,46 +1604,16 @@
         </div>
       `
     }
-    const busy = settingsBusy()
-    const dirty = settingsDirty()
     return `
       <form id="settings-form" class="settings-form" novalidate>
-        <section class="card settings-overview">
-          <div class="settings-overview-copy">
-            <div class="settings-title-row">
-              <h2 class="section-title">${escapeHtml(t('settings.title'))}</h2>
-              <span class="settings-unsaved" id="settings-unsaved"${dirty ? '' : ' hidden'}>${escapeHtml(t('settings.unsaved'))}</span>
-            </div>
-          </div>
-          <div class="settings-overview-actions">
-            <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
-            <button type="button" class="btn btn-ghost" id="settings-reset" data-action="request-reset-settings" data-focus="settings-reset"${busy || (!dirty && !settingsHasOverrides()) ? ' disabled' : ''}>${escapeHtml(t('settings.reset'))}</button>
-          </div>
-        </section>
-        <div class="settings-intro">
-          <p class="muted">${escapeHtml(t('settings.description'))}</p>
-          <p class="hint">${escapeHtml(t('settings.storage'))}</p>
-        </div>
-        ${renderSettingsSectionTabs()}
         ${state.settings.formError ? `<p class="inline-error settings-form-error" role="alert">${escapeHtml(messageText(state.settings.formError))}</p>` : ''}
-        ${state.settings.confirmReset ? `
-          <div class="settings-reset-confirm" role="alert">
-            <strong>${escapeHtml(t('settings.resetTitle'))}</strong>
-            <p>${escapeHtml(t('settings.resetBody'))}</p>
-            <div class="settings-reset-actions">
-              <button type="button" class="btn btn-danger-filled" data-action="confirm-reset-settings" data-focus="settings-reset-confirm">${escapeHtml(t('settings.resetConfirm'))}</button>
-              <button type="button" class="btn btn-secondary" data-action="cancel-reset-settings" data-focus="settings-reset-cancel">${escapeHtml(t('common.cancel'))}</button>
-            </div>
+        <div class="section-layout">
+          ${renderSettingsSectionTabs()}
+          <div class="section-panel" id="settings-section-panel" role="tabpanel" aria-labelledby="settings-tab-${state.settings.section}">
+            ${state.settings.section === 'download'
+              ? renderDownloadSettings()
+              : SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
           </div>
-        ` : ''}
-        <div id="settings-section-panel" role="tabpanel" aria-labelledby="settings-tab-${state.settings.section}">
-          ${state.settings.section === 'download'
-            ? renderDownloadSettings()
-            : SETTINGS_MODEL_ORDER.map(renderSettingsCard).join('')}
-        </div>
-        <div class="settings-bottom-actions">
-          <p class="hint">${escapeHtml(t('settings.saveHint'))}</p>
-          <button type="submit" class="btn btn-primary settings-save" data-focus="settings-save-bottom"${busy || !dirty ? ' disabled' : ''}>${escapeHtml(state.settings.saving ? t('settings.saving') : t('settings.save'))}</button>
         </div>
       </form>
     `
@@ -1655,7 +1622,7 @@
   function switchSettingsSection(next) {
     if (!SETTINGS_SECTION_ORDER.includes(next) || next === state.settings.section || settingsBusy()) return
     state.settings.section = next
-    state.settings.confirmReset = false
+    saveTabPreferences()
     state.settings.formError = null
     render({ key: `settings-section-${next}` })
   }
@@ -1704,37 +1671,30 @@
         }
       }
     }
-    if (Object.hasOwn(download, 'ytDlpArgs') && download.ytDlpArgs !== '') {
-      let valid = false
-      try {
-        const parsed = JSON.parse(download.ytDlpArgs)
-        valid = Array.isArray(parsed) && parsed.every(argument => typeof argument === 'string')
-      } catch {
-        valid = false
-      }
-      if (!valid) {
-        return { error: message('settings.download.invalidYtDlpArgs'), focus: 'download-yt-dlp-args', section: 'download' }
-      }
-    }
     return null
   }
 
-  async function saveSettings() {
+  async function saveSettings(focusKey) {
     if (settingsBusy() || !settingsDirty()) return
+    const saveFocus = typeof focusKey === 'string' && focusKey.startsWith('settings-save-')
+      ? focusKey
+      : 'settings-save-download'
     const models = settingsPatch()
     const download = downloadSettingsPatch()
     const invalid = validateSettings(models, download)
     if (invalid) {
-      state.settings.section = invalid.section
+      if (state.settings.section !== invalid.section) {
+        state.settings.section = invalid.section
+        saveTabPreferences()
+      }
       state.settings.formError = invalid.error
       render({ key: invalid.focus, selection: 'end' })
       return
     }
     state.settings.saving = true
-    state.settings.confirmReset = false
     state.settings.formError = null
     clearNotice()
-    render({ key: 'settings-save' })
+    render({ key: saveFocus })
     try {
       const payload = {}
       if (Object.keys(models).length > 0) payload.models = models
@@ -1747,7 +1707,7 @@
       state.settings.formError = errorMessage(error)
     } finally {
       state.settings.saving = false
-      if (state.tab === 'settings') render({ key: 'settings-save' })
+      if (state.tab === 'settings') render({ key: saveFocus })
       else renderChrome()
     }
   }
@@ -1762,7 +1722,6 @@
       return
     }
     state.settings.testing = model
-    state.settings.confirmReset = false
     state.settings.formError = null
     delete state.settings.tests[model]
     clearNotice()
@@ -1785,25 +1744,13 @@
     }
   }
 
-  function requestSettingsReset() {
+  async function resetSettings(focusKey) {
     if (settingsBusy()) return
-    state.settings.confirmReset = true
-    state.settings.formError = null
-    render({ key: 'settings-reset-confirm' })
-  }
-
-  function cancelSettingsReset() {
-    state.settings.confirmReset = false
-    render({ key: 'settings-reset' })
-  }
-
-  async function resetSettings() {
-    if (settingsBusy()) return
+    if (typeof focusKey === 'string' && focusKey.startsWith('settings-reset-')) state.settings.resetFocus = focusKey
     state.settings.resetting = true
-    state.settings.confirmReset = false
     state.settings.formError = null
     clearNotice()
-    render({ key: 'settings-reset' })
+    render({ key: state.settings.resetFocus })
     try {
       const data = await api('/settings', { method: 'DELETE' })
       installSettingsSnapshot(data)
@@ -1813,14 +1760,59 @@
       state.settings.formError = errorMessage(error)
     } finally {
       state.settings.resetting = false
-      if (state.tab === 'settings') render({ key: 'settings-reset' })
+      if (state.tab === 'settings') render({ key: state.settings.resetFocus })
       else renderChrome()
     }
   }
 
+  function renderSectionLayout(tabs, panelId, tabId, content) {
+    return `
+      <div class="section-layout section-layout-wide">
+        ${tabs}
+        <div class="section-panel" id="${panelId}" role="tabpanel" aria-labelledby="${tabId}">${content}</div>
+      </div>
+    `
+  }
+
+  function renderDownloadSectionTabs() {
+    const sections = [
+      ['local', 'download.title'],
+      ['thirdParty', 'download.thirdPartyTitle'],
+    ]
+    return `
+      <div class="tabs section-tabs-vertical download-section-tabs" role="tablist" aria-label="${escapeHtml(t('nav.download'))}">
+        ${sections.map(([value, label]) => {
+          const selected = state.downloadSection === value
+          return `
+            <button
+              type="button"
+              class="tab"
+              id="download-tab-${value}"
+              role="tab"
+              aria-selected="${selected ? 'true' : 'false'}"
+              aria-controls="download-section-panel"
+              tabindex="${selected ? '0' : '-1'}"
+              data-action="download-section"
+              data-download-section="${value}"
+              data-focus="download-section-${value}"
+            >${escapeHtml(t(label))}</button>
+          `
+        }).join('')}
+      </div>
+    `
+  }
+
+  function switchDownloadSection(next) {
+    if (!DOWNLOAD_SECTION_ORDER.includes(next) || next === state.downloadSection) return
+    state.downloadSection = next
+    saveTabPreferences()
+    state.formError = null
+    render({ key: `download-section-${next}` })
+  }
+
   function renderDownloadTab() {
     const errorId = state.formError ? 'form-error' : ''
-    const describedBy = errorId ? `${errorId} download-hint` : 'download-hint'
+    const describedBy = errorId || ''
     const orderedJobs = [...state.jobs].sort((left, right) => Date.parse(left.createdAt) - Date.parse(right.createdAt))
     const activeJobs = orderedJobs.filter(job => job.status === 'queued' || job.status === 'running')
     const failedJobs = orderedJobs.filter(job => job.status === 'error')
@@ -1841,7 +1833,7 @@
               placeholder="${escapeHtml(t('download.urlPlaceholder'))}"
               value="${escapeHtml(state.url)}"
               aria-invalid="${state.formError ? 'true' : 'false'}"
-              aria-describedby="${describedBy}"
+              ${describedBy ? `aria-describedby="${describedBy}"` : ''}
             >
             <div class="download-actions">
               <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="download-button"${state.submitting ? ' disabled' : ''}>${state.submitting === 'video' ? escapeHtml(t('download.submitting')) : escapeHtml(t('download.submitVideo'))}</button>
@@ -1871,13 +1863,11 @@
                   }).join('')}
                 </select>
               </div>
-              <p class="hint download-options-hint">${escapeHtml(t('download.optionsHint'))}</p>
             </div>
           </fieldset>
           ${state.formError
             ? `<p id="form-error" class="inline-error" role="alert">${escapeHtml(messageText(state.formError))}</p>`
             : ''}
-          <p id="download-hint" class="hint">${escapeHtml(t('download.hint'))}</p>
         </form>
       </div>
     `
@@ -1897,14 +1887,12 @@
               spellcheck="false"
               placeholder="${escapeHtml(t('download.thirdPartyUrlPlaceholder'))}"
               value="${escapeHtml(state.thirdPartyUrl)}"
-              aria-describedby="third-party-download-hint"
             >
             <div class="download-actions">
               <button type="submit" value="video" class="btn btn-primary download-btn" data-focus="third-party-download-button">${escapeHtml(t('download.submitVideo'))}</button>
               <button type="submit" value="audio" class="btn btn-secondary download-btn" data-focus="third-party-audio-button" title="${escapeHtml(t('download.audioTitle'))}">${escapeHtml(t('download.submitAudio'))}</button>
             </div>
           </div>
-          <p id="third-party-download-hint" class="hint">${escapeHtml(t('download.thirdPartyPending'))}</p>
         </form>
       </section>
     `
@@ -1923,7 +1911,15 @@
         </section>
       `
       : ''
-    return `${formHtml}${thirdPartyHtml}${activeHtml}${failedHtml}`
+    const content = state.downloadSection === 'thirdParty'
+      ? thirdPartyHtml
+      : `${formHtml}${activeHtml}${failedHtml}`
+    return renderSectionLayout(
+      renderDownloadSectionTabs(),
+      'download-section-panel',
+      `download-tab-${state.downloadSection}`,
+      content,
+    )
   }
 
   function renderJob(job) {
@@ -1988,7 +1984,7 @@
     const videoCount = state.videos.filter(video => video.type !== 'audio').length
     const audioCount = state.videos.length - videoCount
     return `
-      <div class="tabs library-type-tabs" role="tablist" aria-label="${escapeHtml(t('library.typeLabel'))}">
+      <div class="tabs section-tabs-vertical library-type-tabs" role="tablist" aria-label="${escapeHtml(t('library.typeLabel'))}">
         ${['video', 'audio'].map(type => {
           const selected = state.libraryType === type
           const label = t(type === 'video' ? 'common.video' : 'common.audio')
@@ -2014,32 +2010,32 @@
 
   function renderLibraryTab() {
     if (state.videosStatus === 'loading' && state.videos.length === 0) {
-      return `
+      return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
         <div class="state" role="status">
           <span class="spinner" aria-hidden="true"></span>
           <p>${escapeHtml(t('library.loading'))}</p>
         </div>
-      `
+      `)
     }
     if (state.videosStatus === 'error' && state.videos.length === 0) {
-      return `
+      return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
         <div class="state" role="alert">
           <span class="state-icon">${ICONS.film}</span>
           <h2>${escapeHtml(t('library.loadFailed'))}</h2>
           <p>${escapeHtml(errorText(state.videosError))}</p>
           <button type="button" class="btn btn-secondary" data-action="retry-load">${escapeHtml(t('common.retry'))}</button>
         </div>
-      `
+      `)
     }
     if (state.videos.length === 0) {
-      return `
+      return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
         <div class="state">
           <span class="state-icon">${ICONS.film}</span>
           <h2>${escapeHtml(t('library.emptyTitle'))}</h2>
           <p>${escapeHtml(t('library.emptyBody'))}</p>
           <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">${escapeHtml(t('library.goDownload'))}</button>
         </div>
-      `
+      `)
     }
 
     const errorBanner = state.videosStatus === 'error'
@@ -2053,16 +2049,15 @@
     const items = libraryVideos()
     if (items.length === 0) {
       const label = t(state.libraryType === 'video' ? 'search.typeVideo' : 'search.typeAudio')
-      return `
+      return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
         ${errorBanner}
-        ${renderLibraryTypeTabs()}
-        <div class="state" id="library-panel" role="tabpanel" aria-labelledby="library-tab-${state.libraryType}">
+        <div class="state">
           <span class="state-icon">${ICONS.film}</span>
           <h2>${escapeHtml(t('library.noneTitle', { type: label }))}</h2>
           <p>${escapeHtml(t('library.noneBody', { type: label }))}</p>
           <button type="button" class="btn btn-primary" data-action="go-download" data-focus="go-download">${escapeHtml(t('library.goDownload'))}</button>
         </div>
-      `
+      `)
     }
     const selectedCount = selectedLibraryIds().length
     const playing = items.find(video => video.id === state.playingId) ?? null
@@ -2092,13 +2087,11 @@
         </div>
       `
       : ''
-    return `
+    return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
       ${errorBanner}
-      ${renderLibraryTypeTabs()}
       <div class="library-head">
         <div class="library-head-main">
           <h2 class="section-title">${escapeHtml(t('library.downloaded'))}</h2>
-          <p class="muted">${escapeHtml(t('library.itemCount', { count: items.length }))}</p>
         </div>
         <div class="toolbar">
           <label class="check-label">
@@ -2159,24 +2152,16 @@
         </div>
       </div>
       ${confirm}
-      <div class="library-workspace${state.playingId ? ' has-player' : ''}" id="library-panel" role="tabpanel" aria-labelledby="library-tab-${state.libraryType}">
+      <div class="library-workspace${playing ? ' has-player' : ''}">
         <div class="library-list-column">
           ${playing ? renderMediaPlayer(playing, true) : ''}
           <div class="library-list">${items.map(renderVideoCard).join('')}</div>
         </div>
-        <aside class="library-detail-column" aria-label="${escapeHtml(t('player.analysisLabel'))}">
-          ${playing ? renderPlayerAnalysis(playing) : `
-            <div class="library-detail-empty">
-              <span class="state-icon">${ICONS.film}</span>
-              <h2>${escapeHtml(t('player.selectPromptTitle'))}</h2>
-              <p>${escapeHtml(t('player.selectPromptBody'))}</p>
-            </div>
-          `}
-        </aside>
+        ${playing ? `<aside class="library-detail-column" aria-label="${escapeHtml(t('player.analysisLabel'))}">${renderPlayerAnalysis(playing)}</aside>` : ''}
       </div>
       ${state.summary && items.some(video => video.id === state.summary.id) ? renderSummaryPanel() : ''}
       ${state.dub && items.some(video => video.id === state.dub.id) ? renderDubPanel() : ''}
-    `
+    `)
   }
 
   function subtitleTime(seconds) {
@@ -2217,11 +2202,9 @@
               maxlength="100"
               placeholder="${escapeHtml(t('search.placeholder'))}"
               value="${escapeHtml(search.query)}"
-              aria-describedby="search-hint"
             >
             <button type="submit" class="btn btn-primary search-submit" data-focus="search-button">${escapeHtml(t('search.submit'))}</button>
           </div>
-          <p id="search-hint" class="hint">${escapeHtml(t('search.hint'))}</p>
         </form>
         <div class="tabs search-type-tabs" role="tablist" aria-label="${escapeHtml(t('search.scopeLabel'))}">
           ${SEARCH_TYPES.map(([value, labelKey]) => `
@@ -3696,10 +3679,10 @@
     state.formError = null
     state.channelFormError = null
     state.channelFormErrorField = null
-    state.settings.confirmReset = false
     state.restoreScroll = 0
     render({ key: `tab-${next}` })
     if (next === 'settings') void loadSettings()
+    if (next === 'channels') loadOpenChannelVideos()
   }
 
   function dismissNotice() {
@@ -3842,20 +3825,16 @@
       void testSettingsModel(target.dataset.model)
       return
     }
-    if (action === 'request-reset-settings') {
-      requestSettingsReset()
-      return
-    }
-    if (action === 'cancel-reset-settings') {
-      cancelSettingsReset()
-      return
-    }
-    if (action === 'confirm-reset-settings') {
-      void resetSettings()
+    if (action === 'reset-settings') {
+      void resetSettings(target.dataset.focus)
       return
     }
     if (action === 'library-type') {
       switchLibraryType(target.dataset.libraryType)
+      return
+    }
+    if (action === 'download-section') {
+      switchDownloadSection(target.dataset.downloadSection)
       return
     }
     if (action === 'search-type') {
@@ -3968,7 +3947,7 @@
     }
     if (form.id === 'settings-form') {
       event.preventDefault()
-      void saveSettings()
+      void saveSettings(event.submitter?.dataset.focus)
       return
     }
     if (form.id === 'third-party-download-form') {
@@ -3997,7 +3976,7 @@
     if (target.dataset.downloadSetting) {
       const field = target.dataset.downloadSetting
       if (!state.settings.downloadDraft || settingsBusy()) return
-      if (!Object.hasOwn(DOWNLOAD_NUMBER_SETTINGS, field) && field !== 'ytDlpArgs') return
+      if (!Object.hasOwn(DOWNLOAD_NUMBER_SETTINGS, field)) return
       state.settings.downloadDraft[field] = target.value
       state.settings.formError = null
       updateSettingsSaveButtons()
@@ -4097,10 +4076,21 @@
   function handleKeyDown(event) {
     const target = event.target instanceof Element ? event.target : null
     const tab = target ? target.closest('[role="tab"]') : null
+    const channelTab = tab?.dataset.action === 'toggle-channel'
+    const verticalTab = ['toggle-channel', 'download-section', 'library-type', 'settings-section'].includes(tab?.dataset.action)
     if (tab && (event.key === 'ArrowLeft' || event.key === 'ArrowRight'
+      || (verticalTab && (event.key === 'ArrowUp' || event.key === 'ArrowDown'))
       || event.key === 'Home' || event.key === 'End')) {
       event.preventDefault()
-      const step = event.key === 'ArrowRight' ? 1 : -1
+      const step = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1
+      if (channelTab) {
+        toggleChannel(cycle(state.favoriteChannels.map(channel => channel.key), tab.dataset.channelKey, event.key, step))
+        return
+      }
+      if (tab.dataset.action === 'download-section') {
+        switchDownloadSection(cycle(DOWNLOAD_SECTION_ORDER, tab.dataset.downloadSection, event.key, step))
+        return
+      }
       if (tab.dataset.action === 'library-type') {
         switchLibraryType(cycle(['video', 'audio'], tab.dataset.libraryType, event.key, step))
         return
@@ -4125,11 +4115,6 @@
       event.stopPropagation()
       cancelDelete()
       return
-    }
-    if (event.key === 'Escape' && state.settings.confirmReset && !state.settings.resetting) {
-      event.preventDefault()
-      event.stopPropagation()
-      cancelSettingsReset()
     }
   }
 

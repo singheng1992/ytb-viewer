@@ -243,8 +243,7 @@
   const blockedActions = new Set([
     'play', 'open-match', 'download-channel-video', 'sync-channels', 'remove-channel',
     'upload-selected', 'convert-audio', 'summarize-selected', 'dub-selected',
-    'delete-selected', 'confirm-delete', 'test-settings', 'request-reset-settings',
-    'confirm-reset-settings', 'retry-job',
+    'delete-selected', 'confirm-delete', 'test-settings', 'reset-settings', 'retry-job',
   ])
   const blockedForms = new Set(['channel-form', 'download-form', 'third-party-download-form', 'settings-form'])
   let toastTimer = null

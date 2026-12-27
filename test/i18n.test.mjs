@@ -189,6 +189,7 @@ function bootApp(savedLanguage = null, {
     failKeys: new Set(channelServer.failKeys || []),
     syncResults: [...(channelServer.syncResults || [])],
     metadataRequests: [],
+    feedRequests: [],
     requests: [],
   }
   const settingsApi = {
@@ -364,6 +365,17 @@ function bootApp(savedLanguage = null, {
         }
         return respond(result)
       }
+      const channelFeedMatch = /^\/api\/channels\/([^/]+)\/videos(?:\?.*)?$/.exec(url)
+      if (method === 'GET' && channelFeedMatch) {
+        const key = decodeURIComponent(channelFeedMatch[1])
+        const refresh = url.includes('refresh=1')
+        channelApi.feedRequests.push({ key, refresh })
+        return respond({
+          videos: channelServer.feedVideos?.[key] || [],
+          source: 'test-feed',
+          fetchedAt: '2026-12-27T08:00:00.000Z',
+        })
+      }
       if (url === '/api/download') {
         downloadRequests.push(body)
         return Promise.resolve({
@@ -513,6 +525,8 @@ test('language button updates the real app UI, dynamic errors, storage, and acce
   const { context, elements, listeners, writes } = booted
   assert.match(elements.get('content').innerHTML, /本地下载/)
   assert.match(elements.get('content').innerHTML, /第三方下载/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="third-party-video-url"/)
+  clickDataAction(booted, { action: 'download-section', downloadSection: 'thirdParty' })
   assert.match(elements.get('content').innerHTML, /id="third-party-video-url"/)
   assert.equal(elements.get('language-toggle').textContent, 'EN')
 
@@ -527,8 +541,9 @@ test('language button updates the real app UI, dynamic errors, storage, and acce
   assert.match(elements.get('content').innerHTML, /Local download/)
   assert.match(elements.get('content').innerHTML, /Third-party download/)
   assert.match(elements.get('content').innerHTML, /Download video/)
-  assert.deepEqual(writes, [['ytb-viewer-language', 'en']])
+  assert.deepEqual(writes.filter(([key]) => key === 'ytb-viewer-language'), [['ytb-viewer-language', 'en']])
 
+  clickDataAction(booted, { action: 'download-section', downloadSection: 'local' })
   const input = new FakeInputElement('video-url')
   input.value = 'not a URL'
   listeners.input({ target: input, isComposing: false })
@@ -554,6 +569,99 @@ test('app boot honors saved English without changing the saved theme preference'
   assert.equal(booted.context.document.documentElement.dataset.theme, 'light')
   assert.equal(booted.elements.get('language-toggle').textContent, '中')
   assert.deepEqual(booted.writes, [])
+  clickDataAction(booted, { action: 'download-section', downloadSection: 'thirdParty' })
+  assert.match(booted.elements.get('content').innerHTML, /id="third-party-video-url"/)
+})
+
+test('static helper text stays hidden across tabs while input placeholders remain', async () => {
+  const videos = [{ id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-01T00:00:00.000Z', hasSummary: false }]
+  const channels = [{ key: 'youtube:handle:alpha', name: 'Alpha', url: 'https://www.youtube.com/@Alpha', platform: 'youtube', createdAt: 200 }]
+  const booted = bootApp(null, { videos, channelServer: { channels } })
+  const { elements } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /placeholder="粘贴 YouTube 或 B 站视频链接"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
+
+  clickMainTab(booted, 'channels')
+  await settle()
+  assert.match(elements.get('content').innerHTML, /placeholder="粘贴 YouTube 或 B 站频道链接"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /更新于|1 个频道|未配置云端/)
+
+  clickMainTab(booted, 'library')
+  assert.match(elements.get('content').innerHTML, /Video one/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /共 1 项|class="hint"/)
+
+  clickMainTab(booted, 'search')
+  assert.match(elements.get('content').innerHTML, /placeholder="输入关键词，例如：GPU 微调"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
+
+  clickMainTab(booted, 'settings')
+  await settle()
+  clickSettingsSection(booted, 'models')
+  assert.match(elements.get('content').innerHTML, /placeholder="https:\/\/api\.openai\.com\/v1"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
+})
+
+test('download, library, and settings use vertical secondary tabs with independent panels', async () => {
+  const videos = [
+    { id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-02T00:00:00.000Z', hasSummary: false },
+    { id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', hasSummary: false },
+  ]
+  const booted = bootApp(null, { videos })
+  const { elements } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /class="section-layout section-layout-wide"/)
+  assert.match(elements.get('content').innerHTML, /class="tabs section-tabs-vertical download-section-tabs"/)
+  assert.match(elements.get('content').innerHTML, /id="download-tab-local"[\s\S]*?aria-selected="true"/)
+  clickDataAction(booted, { action: 'download-section', downloadSection: 'thirdParty' })
+  assert.match(elements.get('content').innerHTML, /id="third-party-download-form"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="download-form"/)
+  const downloadTab = new FakeElement()
+  downloadTab.dataset = { action: 'download-section', downloadSection: 'thirdParty' }
+  booted.listeners.keydown({ target: downloadTab, key: 'ArrowDown', preventDefault() {} })
+  assert.match(elements.get('content').innerHTML, /id="download-form"/)
+
+  clickMainTab(booted, 'library')
+  assert.match(elements.get('content').innerHTML, /class="section-layout section-layout-wide"/)
+  assert.match(elements.get('content').innerHTML, /class="tabs section-tabs-vertical library-type-tabs"/)
+  clickDataAction(booted, { action: 'library-type', libraryType: 'audio' })
+  assert.match(elements.get('content').innerHTML, /id="library-panel" role="tabpanel" aria-labelledby="library-tab-audio"/)
+  assert.match(elements.get('content').innerHTML, /Audio one/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /Video one/)
+
+  clickMainTab(booted, 'settings')
+  await settle()
+  assert.match(elements.get('content').innerHTML, /class="section-layout"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /section-layout-wide/)
+  assert.match(elements.get('content').innerHTML, /class="tabs section-tabs-vertical settings-section-tabs"/)
+  clickSettingsSection(booted, 'models')
+  assert.match(elements.get('content').innerHTML, /id="settings-section-panel" role="tabpanel" aria-labelledby="settings-tab-models"/)
+  assert.match(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
+})
+
+test('settings actions move into every card without overview or bottom save regions', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements } = booted
+  await settle()
+  let html = elements.get('content').innerHTML
+  assert.doesNotMatch(html, /settings-overview|settings-bottom-actions|settings-unsaved/)
+  assert.doesNotMatch(html, /settings-source|包含页面配置|环境变量/)
+  assert.match(html, /settings-card-head[\s\S]*?settings-card-actions[\s\S]*?data-focus="settings-save-download"/)
+  assert.match(html, /data-focus="settings-reset-download"/)
+  assert.equal((html.match(/class="btn btn-primary settings-save"/g) || []).length, 1)
+
+  clickSettingsSection(booted, 'models')
+  html = elements.get('content').innerHTML
+  assert.doesNotMatch(html, /settings-overview|settings-bottom-actions|settings-unsaved/)
+  assert.doesNotMatch(html, /settings-source|包含页面配置|环境变量/)
+  for (const model of ['asr', 'chat', 'translate', 'tts']) {
+    assert.match(html, new RegExp(`data-focus="settings-save-${model}"`))
+    assert.match(html, new RegExp(`data-focus="settings-reset-${model}"`))
+  }
+  assert.equal((html.match(/class="btn btn-primary settings-save"/g) || []).length, 4)
+  assert.equal((html.match(/data-action="reset-settings"/g) || []).length, 4)
 })
 
 test('download form renders and submits the selected video resolution and audio quality', async () => {
@@ -639,38 +747,91 @@ test('saved tab selections restore without restoring player or search text', () 
   assert.deepEqual(booted.writes, [])
 
   clickMainTab(booted, 'library')
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'library', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'library', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
   assert.equal(elements.get('tab-library').attributes['aria-selected'], 'true')
   assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
 })
 
 test('main, library, and search tab changes save immediately with independent fallback', () => {
-  const savedTabs = JSON.stringify({ tab: 'invalid', libraryType: 'audio', searchType: 'invalid' })
+  const savedTabs = JSON.stringify({
+    tab: 'invalid', libraryType: 'audio', searchType: 'invalid', downloadSection: 'invalid', settingsSection: 'invalid',
+  })
   const booted = bootApp(null, { savedTabs })
   assert.equal(booted.elements.get('tab-download').attributes['aria-selected'], 'true')
 
   clickMainTab(booted, 'search')
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'search', libraryType: 'audio', searchType: 'all' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'search', libraryType: 'audio', searchType: 'all', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
   clickDataAction(booted, { action: 'search-type', searchType: 'video' })
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'search', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'search', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
 
   clickMainTab(booted, 'library')
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'library', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'library', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
   clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'library', libraryType: 'video', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'library', libraryType: 'video', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
 })
 
 test('malformed or blocked tab storage falls back safely without blocking navigation', () => {
   const malformed = bootApp(null, { savedTabs: '{not json' })
   assert.equal(malformed.elements.get('tab-download').attributes['aria-selected'], 'true')
   clickMainTab(malformed, 'search')
-  assert.deepEqual(lastSavedTabs(malformed), { tab: 'search', libraryType: 'video', searchType: 'all' })
+  assert.deepEqual(lastSavedTabs(malformed), {
+    tab: 'search', libraryType: 'video', searchType: 'all', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
 
   const blocked = bootApp(null, { blockTabStorage: true })
   assert.equal(blocked.elements.get('tab-download').attributes['aria-selected'], 'true')
   assert.doesNotThrow(() => clickMainTab(blocked, 'search'))
   assert.match(blocked.elements.get('content').innerHTML, /搜索库存/)
   assert.deepEqual(blocked.writes, [])
+})
+
+test('download and settings secondary tabs persist and restore independently', async () => {
+  const savedTabs = JSON.stringify({
+    tab: 'download',
+    libraryType: 'video',
+    searchType: 'all',
+    downloadSection: 'thirdParty',
+    settingsSection: 'models',
+  })
+  const booted = bootApp(null, { savedTabs })
+  const { elements } = booted
+  assert.match(elements.get('content').innerHTML, /id="third-party-download-form"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="download-form"/)
+
+  clickMainTab(booted, 'settings')
+  await settle()
+  assert.match(elements.get('content').innerHTML, /id="settings-tab-models"[\s\S]*?aria-selected="true"/)
+  assert.match(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="download-retries"/)
+
+  clickSettingsSection(booted, 'download')
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'settings', libraryType: 'video', searchType: 'all', downloadSection: 'thirdParty', settingsSection: 'download', channelKey: null,
+  })
+  clickMainTab(booted, 'download')
+  clickDataAction(booted, { action: 'download-section', downloadSection: 'local' })
+  const latest = lastSavedTabs(booted)
+  assert.deepEqual(latest, {
+    tab: 'download', libraryType: 'video', searchType: 'all', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
+
+  const reloaded = bootApp(null, { savedTabs: JSON.stringify(latest) })
+  assert.match(reloaded.elements.get('content').innerHTML, /id="download-form"/)
+  assert.doesNotMatch(reloaded.elements.get('content').innerHTML, /id="third-party-download-form"/)
+  clickMainTab(reloaded, 'settings')
+  await settle()
+  assert.match(reloaded.elements.get('content').innerHTML, /id="download-retries"/)
+  assert.doesNotMatch(reloaded.elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
 })
 
 test('favorite channel form validates and asynchronously adds, deduplicates, and removes via the server', async () => {
@@ -681,7 +842,11 @@ test('favorite channel form validates and asynchronously adds, deduplicates, and
   await settle()
   assert.match(elements.get('content').innerHTML, /收藏频道/)
   assert.match(elements.get('content').innerHTML, /还没有收藏频道/)
-  assert.match(elements.get('content').innerHTML, /未配置云端/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /未配置云端/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /<label class="field-label" for="channel-url">/)
+  assert.match(elements.get('content').innerHTML, /aria-label="频道链接"/)
+  assert.match(elements.get('content').innerHTML, /placeholder="粘贴 YouTube 或 B 站频道链接"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="channel-name"/)
 
   submitChannel(booted)
@@ -775,9 +940,105 @@ test('server channels load asynchronously in newest-first order without using lo
   await settle()
   const html = restored.elements.get('content').innerHTML
   assert.ok(html.indexOf('新频道') < html.indexOf('旧频道'))
-  assert.match(html, /2 个频道/)
-  assert.deepEqual(restored.writes, [])
+  assert.equal((html.match(/role="tab"/g) || []).length, 2)
+  assert.equal(lastSavedTabs(restored).channelKey, 'bilibili:123456')
+  assert.equal(restored.writes.some(([key]) => key === 'ytb-viewer-favorite-channels'), false)
   assert.deepEqual(restored.removals, [])
+})
+
+test('favorite channels fill the left column with the form and videos on the right', async () => {
+  const savedTabs = JSON.stringify({ tab: 'channels', libraryType: 'video', searchType: 'all' })
+  const channels = [
+    { key: 'youtube:handle:alpha', name: 'Alpha', url: 'https://www.youtube.com/@Alpha', platform: 'youtube', createdAt: 200 },
+    { key: 'bilibili:123456', name: 'Beta', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 100 },
+  ]
+  const feedVideos = {
+    'youtube:handle:alpha': [{ id: 'alpha-video', title: 'Alpha latest video', url: 'https://youtu.be/TestVideo01', duration: 12, views: 100, publishedAt: '2026-12-01T00:00:00.000Z', libraryId: 'TestVideo01' }],
+    'bilibili:123456': [{ id: 'beta-video', title: 'Beta latest video', url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', duration: 20, views: 200, publishedAt: '2026-12-02T00:00:00.000Z', libraryId: 'bilibili-BV18Ekxz5ENM' }],
+  }
+  const booted = bootApp(null, { savedTabs, channelServer: { channels, feedVideos } })
+  const { elements, channelApi } = booted
+  await settle()
+  let html = elements.get('content').innerHTML
+  assert.match(html, /class="channel-tabs" role="tablist"/)
+  assert.match(html, /<section class="channel-browser"[\s\S]*?<aside class="channel-sidebar">[\s\S]*?<div class="channel-content">[\s\S]*?<div class="card channel-form-card">[\s\S]*?<section class="channel-feed"/)
+  assert.ok(html.indexOf('class="channel-browser"') < html.indexOf('class="card channel-form-card"'))
+  assert.match(html, /id="channel-youtube-handle-alpha"[\s\S]*?role="tab"[\s\S]*?aria-selected="true"/)
+  assert.match(html, /role="tabpanel"[\s\S]*?Alpha latest video/)
+  assert.doesNotMatch(html, /Beta latest video/)
+  assert.deepEqual(channelApi.feedRequests, [{ key: 'youtube:handle:alpha', refresh: false }])
+
+  clickDataAction(booted, { action: 'toggle-channel', channelKey: 'bilibili:123456' })
+  await settle()
+  html = elements.get('content').innerHTML
+  assert.match(html, /id="channel-bilibili-123456"[\s\S]*?role="tab"[\s\S]*?aria-selected="true"/)
+  assert.match(html, /Beta latest video/)
+  assert.doesNotMatch(html, /Alpha latest video/)
+  assert.deepEqual(channelApi.feedRequests, [
+    { key: 'youtube:handle:alpha', refresh: false },
+    { key: 'bilibili:123456', refresh: false },
+  ])
+
+  const keyboardTab = new FakeElement()
+  keyboardTab.dataset = { action: 'toggle-channel', channelKey: 'bilibili:123456' }
+  booted.listeners.keydown({ target: keyboardTab, key: 'ArrowUp', preventDefault() {} })
+  assert.match(elements.get('content').innerHTML, /Alpha latest video/)
+  assert.equal(channelApi.feedRequests.length, 2, 'cached channel videos are reused')
+
+  clickDataAction(booted, { action: 'remove-channel', channelKey: 'youtube:handle:alpha' })
+  await settle()
+  html = elements.get('content').innerHTML
+  assert.match(html, /id="channel-bilibili-123456"[\s\S]*?role="tab"[\s\S]*?aria-selected="true"/)
+  assert.match(html, /Beta latest video/)
+  assert.equal(channelApi.channels.length, 1)
+  assert.equal(channelApi.feedRequests.length, 2)
+})
+
+test('selected channel restores from tab preferences and updates after switching or removal', async () => {
+  const channels = [
+    { key: 'youtube:handle:alpha', name: 'Alpha', url: 'https://www.youtube.com/@Alpha', platform: 'youtube', createdAt: 200 },
+    { key: 'bilibili:123456', name: 'Beta', url: 'https://space.bilibili.com/123456', platform: 'bilibili', createdAt: 100 },
+  ]
+  const feedVideos = {
+    'youtube:handle:alpha': [{ id: 'alpha-video', title: 'Alpha latest video', url: 'https://youtu.be/TestVideo01' }],
+    'bilibili:123456': [{ id: 'beta-video', title: 'Beta latest video', url: 'https://www.bilibili.com/video/BV18Ekxz5ENM' }],
+  }
+  const savedTabs = JSON.stringify({
+    tab: 'channels', libraryType: 'video', searchType: 'all', channelKey: 'bilibili:123456',
+  })
+  const booted = bootApp(null, { savedTabs, channelServer: { channels, feedVideos } })
+  await settle()
+  assert.match(booted.elements.get('content').innerHTML, /id="channel-bilibili-123456"[\s\S]*?aria-selected="true"/)
+  assert.match(booted.elements.get('content').innerHTML, /Beta latest video/)
+  assert.doesNotMatch(booted.elements.get('content').innerHTML, /Alpha latest video/)
+  assert.deepEqual(booted.channelApi.feedRequests, [{ key: 'bilibili:123456', refresh: false }])
+  assert.deepEqual(booted.writes, [])
+
+  clickDataAction(booted, { action: 'toggle-channel', channelKey: 'youtube:handle:alpha' })
+  await settle()
+  assert.equal(lastSavedTabs(booted).channelKey, 'youtube:handle:alpha')
+
+  const reloaded = bootApp(null, {
+    savedTabs: JSON.stringify(lastSavedTabs(booted)),
+    channelServer: { channels, feedVideos },
+  })
+  await settle()
+  assert.match(reloaded.elements.get('content').innerHTML, /id="channel-youtube-handle-alpha"[\s\S]*?aria-selected="true"/)
+  assert.match(reloaded.elements.get('content').innerHTML, /Alpha latest video/)
+  assert.deepEqual(reloaded.channelApi.feedRequests, [{ key: 'youtube:handle:alpha', refresh: false }])
+
+  clickDataAction(reloaded, { action: 'remove-channel', channelKey: 'youtube:handle:alpha' })
+  await settle()
+  assert.equal(lastSavedTabs(reloaded).channelKey, 'bilibili:123456')
+  assert.match(reloaded.elements.get('content').innerHTML, /Beta latest video/)
+
+  const missing = bootApp(null, {
+    savedTabs: JSON.stringify({ ...JSON.parse(savedTabs), channelKey: 'youtube:handle:missing' }),
+    channelServer: { channels, feedVideos },
+  })
+  await settle()
+  assert.equal(lastSavedTabs(missing).channelKey, 'youtube:handle:alpha')
+  assert.match(missing.elements.get('content').innerHTML, /id="channel-youtube-handle-alpha"[\s\S]*?aria-selected="true"/)
 })
 
 test('favoriting and unfollowing stay local without any cloud request', async () => {
@@ -920,12 +1181,18 @@ test('channels is the first keyboard tab and participates in tab persistence', a
   assert.match(booted.elements.get('content').innerHTML, /Follow a channel/)
   assert.equal(booted.elements.get('tab-channels').attributes['aria-selected'], 'true')
   clickMainTab(booted, 'download')
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'download', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'download', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
   clickMainTab(booted, 'channels')
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'channels', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'channels', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
 
   booted.listeners.keydown({ target: booted.elements.get('tab-search'), key: 'Home', preventDefault() {} })
-  assert.deepEqual(lastSavedTabs(booted), { tab: 'channels', libraryType: 'audio', searchType: 'video' })
+  assert.deepEqual(lastSavedTabs(booted), {
+    tab: 'channels', libraryType: 'audio', searchType: 'video', downloadSection: 'local', settingsSection: 'download', channelKey: null,
+  })
   assert.equal(booted.elements.get('tab-channels').attributes['aria-selected'], 'true')
 })
 
@@ -935,7 +1202,8 @@ test('model settings load safely and save only changed fields without retaining 
   const { elements, settingsApi } = booted
   await settle()
   clickSettingsSection(booted, 'models')
-  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">设置<\/h2>/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
+  assert.match(elements.get('content').innerHTML, /id="settings-asr-title"/)
   assert.match(elements.get('content').innerHTML, /语音识别/)
   assert.match(elements.get('content').innerHTML, /内容总结/)
   assert.match(elements.get('content').innerHTML, /字幕翻译/)
@@ -965,7 +1233,7 @@ test('model settings load safely and save only changed fields without retaining 
   assert.equal(settingsApi.requests.some(request => request.url === '/api/settings/test'), false)
 
   clickLanguage(booted)
-  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">Settings<\/h2>/)
+  assert.match(elements.get('content').innerHTML, /Save changes/)
   assert.match(elements.get('content').innerHTML, /Speech recognition/)
   assert.equal(elements.get('tab-settings-label').textContent, 'Settings')
 })
@@ -977,8 +1245,13 @@ test('download auto-sync saves independently and keeps model settings unchanged'
   settingsApi.snapshot.download = { autoSync: false, overridden: false, cloudConfigured: true }
   await settle()
   assert.match(elements.get('content').innerHTML, /下载设置/)
-  assert.match(elements.get('content').innerHTML, /云端接收端已配置/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="hint"/)
   assert.match(elements.get('content').innerHTML, /id="download-auto-sync"/)
+  assert.match(
+    elements.get('content').innerHTML,
+    /<div class="settings-grid download-settings-grid">[\s\S]*?id="download-metadata-timeout-ms"[\s\S]*?<div class="settings-field download-sync-setting">[\s\S]*?id="download-auto-sync"/,
+  )
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="download-sync-settings"/)
 
   const toggle = new FakeInputElement('download-auto-sync')
   toggle.checked = true
@@ -999,12 +1272,13 @@ test('download and model tabs retain drafts, validate values, and save all downl
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
+  const ytDlpArgs = '["--proxy","http://127.0.0.1:7890"]'
   settingsApi.snapshot.download = {
     autoSync: false,
     retries: 3,
     maxConcurrent: 2,
     metadataTimeoutMs: 60000,
-    ytDlpArgs: '[]',
+    ytDlpArgs,
     overridden: false,
     cloudConfigured: true,
   }
@@ -1013,7 +1287,9 @@ test('download and model tabs retain drafts, validate values, and save all downl
   assert.match(elements.get('content').innerHTML, /id="download-retries"[^>]*value="3"/)
   assert.match(elements.get('content').innerHTML, /id="download-max-concurrent"[^>]*value="2"/)
   assert.match(elements.get('content').innerHTML, /id="download-metadata-timeout-ms"[^>]*value="60000"/)
-  assert.match(elements.get('content').innerHTML, /id="download-yt-dlp-args"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="download-yt-dlp-args"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /额外 yt-dlp 参数/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /127\.0\.0\.1:7890/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
 
   setDownloadSettingInput(booted, 'retries', '11')
@@ -1022,22 +1298,15 @@ test('download and model tabs retain drafts, validate values, and save all downl
   assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
 
   setDownloadSettingInput(booted, 'retries', '5')
-  setDownloadSettingInput(booted, 'ytDlpArgs', '--proxy', true)
-  submitSettings(booted)
-  assert.match(elements.get('content').innerHTML, /请输入有效的 JSON 字符串数组/)
-  assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
-
-  const ytDlpArgs = '["--proxy","http://127.0.0.1:7890"]'
   setDownloadSettingInput(booted, 'maxConcurrent', '4')
   setDownloadSettingInput(booted, 'metadataTimeoutMs', '120000')
-  setDownloadSettingInput(booted, 'ytDlpArgs', ytDlpArgs, true)
   clickSettingsSection(booted, 'models')
   assert.match(elements.get('content').innerHTML, /id="settings-chat-userPrompt"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="download-retries"/)
   clickSettingsSection(booted, 'download')
   assert.match(elements.get('content').innerHTML, /id="download-retries"[^>]*value="5"/)
   assert.match(elements.get('content').innerHTML, /id="download-max-concurrent"[^>]*value="4"/)
-  assert.match(elements.get('content').innerHTML, /http:\/\/127\.0\.0\.1:7890/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /127\.0\.0\.1:7890/)
 
   settingsApi.snapshot.download = {
     ...settingsApi.snapshot.download,
@@ -1052,9 +1321,10 @@ test('download and model tabs retain drafts, validate values, and save all downl
   const saved = settingsApi.requests.find(request => request.method === 'PUT')
   assert.ok(saved)
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), {
-    download: { retries: 5, maxConcurrent: 4, metadataTimeoutMs: 120000, ytDlpArgs },
+    download: { retries: 5, maxConcurrent: 4, metadataTimeoutMs: 120000 },
   })
   assert.match(elements.get('notice-area').innerHTML, /设置已保存/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /127\.0\.0\.1:7890/)
 })
 
 test('model settings validate URLs and test the current unsaved provider values', async () => {
@@ -1136,26 +1406,20 @@ test('TTS provider select lists MIMO first, applies presets, and tests the selec
   })
 })
 
-test('model settings retry loading and require confirmation before resetting overrides', async () => {
+test('model settings retry loading and reset overrides directly without confirmation', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs, settingsServer: { getFailures: 1 } })
-  const { elements, settingsApi, listeners } = booted
+  const { elements, settingsApi } = booted
   await settle()
   assert.match(elements.get('content').innerHTML, /无法加载设置/)
   clickDataAction(booted, { action: 'retry-settings' })
   await settle()
-  assert.match(elements.get('content').innerHTML, /<h2 class="section-title">设置<\/h2>/)
+  assert.match(elements.get('content').innerHTML, /id="settings-download-title"/)
 
-  clickDataAction(booted, { action: 'request-reset-settings' })
-  assert.match(elements.get('content').innerHTML, /恢复默认配置？/)
-  listeners.keydown({ target: elements.get('tab-settings'), key: 'Escape', preventDefault() {}, stopPropagation() {} })
-  assert.doesNotMatch(elements.get('content').innerHTML, /恢复默认配置？/)
-  assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), false)
-
-  clickDataAction(booted, { action: 'request-reset-settings' })
-  clickDataAction(booted, { action: 'confirm-reset-settings' })
+  clickDataAction(booted, { action: 'reset-settings', focus: 'settings-reset-download' })
   await settle()
   assert.equal(settingsApi.requests.some(request => request.method === 'DELETE'), true)
+  assert.doesNotMatch(elements.get('content').innerHTML, /恢复默认配置？|settings-reset-confirm/)
   assert.match(elements.get('notice-area').innerHTML, /已恢复默认配置/)
 })
 
@@ -1275,7 +1539,8 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   const { elements, playerSummaryRequests } = booted
   await settle()
   assert.match(elements.get('content').innerHTML, /class="library-workspace"/)
-  assert.match(elements.get('content').innerHTML, /选择要播放的媒体/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /library-detail-column/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
 
   clickDataAction(booted, { action: 'play', videoId: 'a1' })
@@ -1317,7 +1582,55 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   assert.equal(elements.get('player-section-summary').attributes['aria-selected'], 'true')
   clickDataAction(booted, { action: 'back' })
   assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
-  assert.match(elements.get('content').innerHTML, /选择要播放的媒体/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /library-detail-column/)
+})
+
+test('video and audio lists reveal all detail tabs only after selection, including the search detail page', async () => {
+  const videos = [
+    { id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: true },
+    { id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: true },
+  ]
+  const playerSummary = {
+    subtitles: [{ start: 0, end: 2, text: 'Subtitle' }],
+    summary: '## 总结\n内容摘要。',
+  }
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, videos, playerSummary })
+  const { elements, playerSummaryRequests } = booted
+  await settle()
+  assert.match(elements.get('content').innerHTML, /library-list[\s\S]*?Video one/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+
+  clickDataAction(booted, { action: 'play', videoId: 'v1' })
+  mountPlayerAnalysis(booted)
+  await settle()
+  const videoHtml = elements.get('content').innerHTML
+  assert.match(videoHtml, /<video[\s\S]*?id="player-video"/)
+  for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(videoHtml, new RegExp(label))
+  assert.match(videoHtml, /class="library-workspace has-player"/)
+
+  clickDataAction(booted, { action: 'back' })
+  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+  clickDataAction(booted, { action: 'library-type', libraryType: 'audio' })
+  assert.match(elements.get('content').innerHTML, /library-list[\s\S]*?Audio one/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+  clickDataAction(booted, { action: 'play', videoId: 'a1' })
+  mountPlayerAnalysis(booted)
+  await settle()
+  const audioHtml = elements.get('content').innerHTML
+  assert.match(audioHtml, /<audio[\s\S]*?id="player-video"/)
+  for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(audioHtml, new RegExp(label))
+
+  clickMainTab(booted, 'search')
+  clickDataAction(booted, { action: 'play', videoId: 'v1' })
+  mountPlayerAnalysis(booted)
+  await settle()
+  const detailHtml = elements.get('content').innerHTML
+  assert.match(detailHtml, /class="player-view"/)
+  assert.match(detailHtml, /返回搜索结果/)
+  for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(detailHtml, new RegExp(label))
+  assert.deepEqual(playerSummaryRequests, ['v1', 'a1', 'v1'])
 })
 
 test('library dubbing button streams dubbing progress and then lists the dubbed audio', async () => {
