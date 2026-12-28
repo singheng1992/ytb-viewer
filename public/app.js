@@ -10,12 +10,15 @@
   const SEARCH_TYPES = [['all', 'search.typeAll'], ['video', 'search.typeVideo'], ['audio', 'search.typeAudio']]
   const PLAYER_SECTION_ORDER = Object.freeze(['subtitles', 'summary', 'chapters', 'mindmap'])
   const SETTINGS_FIELDS = Object.freeze({
-    asr: ['baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
+    asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
     chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
     translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
   const SETTINGS_MODEL_ORDER = Object.freeze(Object.keys(SETTINGS_FIELDS))
+  // Mirrors the server's ASR_TYPES: the type picks the request defaults, the deployed model name is typed by the user.
+  const ASR_TYPES = Object.freeze(['whisper-large-v3-turbo', 'MOSS-Transcribe-Diarize'])
+  const ASR_DIARIZE_TYPE = ASR_TYPES[1]
   const DOWNLOAD_SECTION_ORDER = Object.freeze(['local', 'thirdParty'])
   const SETTINGS_SECTION_ORDER = Object.freeze(['download', 'models'])
   const DOWNLOAD_NUMBER_SETTINGS = Object.freeze({
@@ -24,7 +27,7 @@
     metadataTimeoutMs: { minimum: 1000, maximum: 600000 },
   })
   const SETTINGS_FIELD_LIMITS = Object.freeze({
-    provider: 32, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
+    provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
     prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
     stylePrompt: 8192,
   })
@@ -1285,9 +1288,12 @@
       const values = {}
       for (const field of fields) {
         const value = source && source.values && source.values[field]
+        const fallback = model === 'tts' && field === 'provider' ? 'openai'
+          : model === 'asr' && field === 'type' ? ASR_TYPES[0]
+          : ''
         values[field] = typeof value === 'string'
           ? value
-          : model === 'tts' && field === 'provider' ? 'openai' : ''
+          : fallback
         if (model === 'tts' && field === 'voice' && values[field] === '') {
           values[field] = values.provider === 'mimo' ? 'Chloe' : 'alloy'
         }
@@ -1401,6 +1407,20 @@
     render({ key: 'settings-tts-provider' })
   }
 
+  function changeAsrType(type) {
+    if (!ASR_TYPES.includes(type) || !state.settings.drafts || settingsBusy()) return
+    const draft = state.settings.drafts.asr
+    if (draft.type === type) return
+    // The deployed name is typed by the user; a model still named after a type
+    // simply follows the new selection, while custom deployment names are kept.
+    const model = draft.model.trim()
+    if (model === '' || ASR_TYPES.includes(model)) draft.model = type
+    draft.type = type
+    state.settings.formError = null
+    invalidateSettingsTests('asr')
+    render({ key: 'settings-asr-type' })
+  }
+
   function visibleSettingsFields(model) {
     if (model === 'tts' && state.settings.drafts.tts.provider !== 'mimo') {
       return SETTINGS_FIELDS[model].filter(field => field !== 'stylePrompt')
@@ -1413,11 +1433,11 @@
     const value = state.settings.drafts[model][field]
     const secret = field === 'apiKey'
     const multiline = field === 'prompt' || field === 'systemPrompt' || field === 'userPrompt' || field === 'stylePrompt'
-    const examples = { asr: 'whisper-1', chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
+    const examples = { chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
     const ttsProvider = model === 'tts' ? state.settings.drafts.tts.provider : null
     let placeholder = ''
     if (field === 'baseUrl') placeholder = ttsProvider === 'mimo' ? TTS_PROVIDER_PRESETS.mimo.baseUrl : 'https://api.openai.com/v1'
-    if (field === 'model') placeholder = ttsProvider === 'mimo' ? TTS_PROVIDER_PRESETS.mimo.model : examples[model]
+    if (field === 'model') placeholder = ttsProvider === 'mimo' ? TTS_PROVIDER_PRESETS.mimo.model : model === 'asr' ? state.settings.drafts.asr.type : examples[model]
     if (field === 'voice') placeholder = ttsProvider === 'mimo' ? 'Chloe' : 'alloy'
     if (field === 'responseFormat') placeholder = 'verbose_json / json'
     const providerChanged = model === 'tts'
@@ -1430,6 +1450,16 @@
           <label class="field-label" for="${id}">${escapeHtml(t('settings.voice'))}</label>
           <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}">
             ${voices.map(voice => `<option value="${escapeHtml(voice)}"${value === voice ? ' selected' : ''}>${escapeHtml(voice)}</option>`).join('')}
+          </select>
+        </div>
+      `
+    }
+    if (field === 'type') {
+      return `
+        <div class="settings-field settings-field-type">
+          <label class="field-label" for="${id}">${escapeHtml(t('settings.asrType'))}</label>
+          <select id="${id}" class="settings-input" data-setting-model="${model}" data-setting-field="${field}" data-focus="${id}">
+            ${ASR_TYPES.map(option => `<option value="${option}"${value === option ? ' selected' : ''}>${escapeHtml(t(option === ASR_DIARIZE_TYPE ? 'settings.asrTypeMoss' : 'settings.asrTypeWhisper'))}</option>`).join('')}
           </select>
         </div>
       `
@@ -2164,15 +2194,11 @@
     `)
   }
 
-  function subtitleTime(seconds) {
-    if (!Number.isFinite(seconds) || seconds < 0) return ''
-    const total = Math.floor(seconds)
-    const hours = Math.floor(total / 3600)
-    const minutes = Math.floor((total % 3600) / 60)
-    const remainder = total % 60
-    return hours > 0
-      ? `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
-      : `${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+  // Same layout as the server transcript, "[start - end]:", with at most two decimals.
+  function subtitleStamp(start, end) {
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return ''
+    const stamp = seconds => String(Number(Math.max(0, seconds).toFixed(2)))
+    return `[${stamp(start)} - ${stamp(end)}]:`
   }
 
   function renderMediaTab() {
@@ -2361,9 +2387,12 @@
     if (summary.subtitles.length === 0) {
       return `<p class="summary-placeholder">${escapeHtml(t(summary.phase === 'transcribing' ? 'summary.waitingTranscript' : 'summary.noSubtitles'))}</p>`
     }
-    return summary.subtitles.map(segment => `
-      <p class="subtitle-line">${Number.isFinite(segment.start) ? `<span class="subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
-    `).join('')
+    return summary.subtitles.map((segment) => {
+      const stamp = subtitleStamp(segment.start, segment.end)
+      return `
+        <p class="subtitle-line">${stamp ? `<span class="subtitle-time">${stamp}</span>` : ''}<span>${escapeHtml(segment.text)}</span></p>
+      `
+    }).join('')
   }
 
   function summaryOutput(summary) {
@@ -2447,7 +2476,7 @@
 
   function renderDubLines(dub) {
     return dub.segments.map((segment, index) => {
-      const time = Number.isFinite(segment.start) ? subtitleTime(segment.start) : ''
+      const time = subtitleStamp(segment.start, segment.end)
       const translation = dub.translations[index] || ''
       return `
         <p class="dub-line">
@@ -2533,7 +2562,8 @@
     }
     return state.playerSubtitles.map((segment, index) => {
       const active = index === state.playerActiveSubtitle
-      const content = `${Number.isFinite(segment.start) ? `<span class="player-subtitle-time">${subtitleTime(segment.start)}</span>` : ''}<span>${escapeHtml(segment.text)}</span>`
+      const stamp = subtitleStamp(segment.start, segment.end)
+      const content = `${stamp ? `<span class="player-subtitle-time">${stamp}</span>` : ''}<span>${escapeHtml(segment.text)}</span>`
       if (!Number.isFinite(segment.start)) return `<p class="player-subtitle-line" data-subtitle-index="${index}">${content}</p>`
       return `<button type="button" class="player-subtitle-line${active ? ' is-active' : ''}" data-action="seek-subtitle" data-seconds="${segment.start}" data-subtitle-index="${index}"${active ? ' aria-current="true"' : ''}>${content}</button>`
     }).join('')
@@ -4039,6 +4069,8 @@
       }
       if (target.dataset.settingModel === 'tts' && target.dataset.settingField === 'provider') {
         changeTtsProvider(target.value)
+      } else if (target.dataset.settingModel === 'asr' && target.dataset.settingField === 'type') {
+        changeAsrType(target.value)
       } else if (target.dataset.settingModel && target.dataset.settingField) {
         const model = target.dataset.settingModel
         const field = target.dataset.settingField

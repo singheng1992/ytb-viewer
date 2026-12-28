@@ -39,6 +39,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     asrBaseUrl: 'https://asr-environment.example/v1',
     asrApiKey: 'environment-secret',
     asrModel: 'environment-whisper',
+    asrType: 'MOSS-Transcribe-Diarize',
     chatBaseUrl: 'https://chat-environment.example/v1',
     chatModel: 'environment-chat',
     chatUserPrompt: '{{title}}\\n{{transcript}}',
@@ -50,6 +51,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(initial.status, 200)
     assert.equal(initial.body.models.asr.values.baseUrl, environment.asrBaseUrl)
     assert.equal(initial.body.models.asr.values.model, 'environment-whisper')
+    assert.equal(initial.body.models.asr.values.type, 'MOSS-Transcribe-Diarize')
     assert.equal(initial.body.models.asr.values.apiKey, '')
     assert.equal(initial.body.models.asr.apiKeySet, true)
     assert.equal(initial.body.models.asr.apiKeyStored, false)
@@ -72,6 +74,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     })
     assert.equal(saved.status, 200)
     assert.equal(saved.body.models.asr.values.model, 'page-whisper')
+    assert.equal(saved.body.models.asr.values.type, 'MOSS-Transcribe-Diarize', 'an untouched type keeps the environment value')
     assert.equal(saved.body.models.asr.values.baseUrl, environment.asrBaseUrl)
     assert.equal(saved.body.models.asr.values.apiKey, '')
     assert.equal(saved.body.models.asr.apiKeyStored, true)
@@ -137,6 +140,25 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(cleared.body.models.asr.apiKeyStored, true, 'a blank key retains the saved secret')
     assert.deepEqual(cleared.body.models.asr.overridden, ['apiKey'])
 
+    const typed = await request(app, 'PUT', '/api/settings', {
+      models: { asr: { type: 'whisper-large-v3-turbo' } },
+    })
+    assert.equal(typed.status, 200)
+    assert.equal(typed.body.models.asr.values.type, 'whisper-large-v3-turbo')
+    assert.deepEqual(typed.body.models.asr.overridden, ['apiKey', 'type'])
+    assert.equal(JSON.parse(readFileSync(path.join(dataDir, 'settings.json'), 'utf8')).models.asr.type, 'whisper-large-v3-turbo')
+    const invalidType = await request(app, 'PUT', '/api/settings', {
+      models: { asr: { type: 'gpt-4o-transcribe' } },
+    })
+    assert.equal(invalidType.status, 400)
+    assert.equal(invalidType.body.error.code, 'bad_request')
+    assert.equal(JSON.parse(readFileSync(path.join(dataDir, 'settings.json'), 'utf8')).models.asr.type, 'whisper-large-v3-turbo', 'a rejected patch is not stored')
+    const clearedType = await request(app, 'PUT', '/api/settings', {
+      models: { asr: { type: '' } },
+    })
+    assert.equal(clearedType.body.models.asr.values.type, 'MOSS-Transcribe-Diarize', 'a blank type restores the environment value')
+    assert.deepEqual(clearedType.body.models.asr.overridden, ['apiKey'])
+
     const mimo = await request(app, 'PUT', '/api/settings', {
       models: { tts: { provider: 'mimo' } },
     })
@@ -183,6 +205,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     const reset = await request(app, 'DELETE', '/api/settings')
     assert.equal(reset.status, 200)
     assert.equal(reset.body.models.asr.values.model, 'environment-whisper')
+    assert.equal(reset.body.models.asr.values.type, 'MOSS-Transcribe-Diarize')
     assert.equal(reset.body.models.asr.apiKeySet, true)
     assert.equal(reset.body.models.asr.apiKeyStored, false)
     assert.deepEqual(reset.body.models.asr.overridden, [])
@@ -246,7 +269,7 @@ test('model connection tests use current values and environment fallbacks withou
   })
   try {
     const cases = [
-      ['asr', { baseUrl, apiKey: 'asr-key', model: 'asr-test', responseFormat: 'json', prompt: 'terms' }],
+      ['asr', { type: 'MOSS-Transcribe-Diarize', baseUrl, apiKey: 'asr-key', model: 'asr-test', responseFormat: '', prompt: 'terms' }],
       ['chat', { baseUrl, apiKey: 'chat-key', model: 'chat-test', systemPrompt: '', userPrompt: '{{transcript}}' }],
       ['translate', { baseUrl: '', apiKey: '', model: '', systemPrompt: '只输出编号和译文，不解释。' }],
       ['tts', { provider: 'openai', baseUrl, apiKey: 'tts-key', model: 'tts-test', voice: 'alloy', stylePrompt: '' }],
@@ -264,6 +287,7 @@ test('model connection tests use current values and environment fallbacks withou
     ])
     assert.equal(requests[0].authorization, 'Bearer asr-key')
     assert.equal(requests[0].raw.includes('asr-test'), true)
+    assert.match(requests[0].raw, /name="response_format"\r\n\r\njson/, 'diarization asks for json by default')
     assert.equal(requests[1].payload.model, 'chat-test')
     assert.equal(requests[1].authorization, 'Bearer chat-key')
     assert.equal(requests[2].payload.model, 'environment-chat')
@@ -273,6 +297,26 @@ test('model connection tests use current values and environment fallbacks withou
     assert.equal(requests[3].payload.model, 'tts-test')
     assert.equal(requests[3].payload.voice, 'alloy')
     assert.equal(requests[3].authorization, 'Bearer tts-key')
+
+    const whisper = await request(app, 'POST', '/api/settings/test', {
+      model: 'asr',
+      values: { type: 'whisper-large-v3-turbo', baseUrl, apiKey: 'asr-key', model: 'whisper-large-v3-turbo', responseFormat: '', prompt: '' },
+    })
+    assert.equal(whisper.status, 200, JSON.stringify(whisper.body))
+    assert.match(requests.at(-1).raw, /name="model"\r\n\r\nwhisper-large-v3-turbo/)
+    assert.match(requests.at(-1).raw, /name="response_format"\r\n\r\nverbose_json/, 'whisper asks for verbose_json by default')
+    const gptWhisper = await request(app, 'POST', '/api/settings/test', {
+      model: 'asr',
+      values: { type: 'whisper-large-v3-turbo', baseUrl, apiKey: 'asr-key', model: 'gpt-4o-transcribe', responseFormat: '', prompt: '' },
+    })
+    assert.equal(gptWhisper.status, 200, JSON.stringify(gptWhisper.body))
+    assert.match(requests.at(-1).raw, /name="response_format"\r\n\r\njson/, 'gpt-4o* still answers with json')
+    const invalidType = await request(app, 'POST', '/api/settings/test', {
+      model: 'asr',
+      values: { type: 'whisper-v2', baseUrl, apiKey: 'asr-key', model: 'asr-test', responseFormat: '', prompt: '' },
+    })
+    assert.equal(invalidType.status, 400)
+    assert.equal(invalidType.body.error.code, 'bad_request')
 
     const withoutPrompt = await request(app, 'POST', '/api/settings/test', {
       model: 'translate',

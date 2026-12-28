@@ -508,6 +508,13 @@ function selectTtsProvider(booted, value) {
   booted.listeners.change({ target: select })
 }
 
+function selectAsrType(booted, value) {
+  const select = new FakeSelectElement('settings-asr-type')
+  select.dataset = { settingModel: 'asr', settingField: 'type' }
+  select.value = value
+  booted.listeners.change({ target: select })
+}
+
 function selectTtsVoice(booted, value) {
   const select = new FakeSelectElement('settings-tts-voice')
   select.dataset = { settingModel: 'tts', settingField: 'voice' }
@@ -1406,6 +1413,58 @@ test('TTS provider select lists MIMO first, applies presets, and tests the selec
   })
 })
 
+test('ASR type select defaults to whisper, fills the deployed model name, and subtitles render as [start - end]:', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  clickSettingsSection(booted, 'models')
+  const initial = elements.get('content').innerHTML
+  assert.match(initial, /id="settings-asr-type"/)
+  assert.match(initial, /<label class="field-label" for="settings-asr-type">模型类型<\/label>/)
+  assert.ok(initial.indexOf('value="whisper-large-v3-turbo"') < initial.indexOf('value="MOSS-Transcribe-Diarize"'))
+  assert.match(initial, /value="whisper-large-v3-turbo" selected>whisper-large-v3-turbo/)
+  assert.match(initial, /value="MOSS-Transcribe-Diarize">MOSS-Transcribe-Diarize/)
+  assert.match(initial, /id="settings-asr-model"[^>]*placeholder="whisper-large-v3-turbo"/)
+  // The fixture model "whisper-1" is a custom deployment name, so the type change keeps it.
+  selectAsrType(booted, 'MOSS-Transcribe-Diarize')
+  const moss = elements.get('content').innerHTML
+  assert.match(moss, /value="MOSS-Transcribe-Diarize" selected>/)
+  assert.match(moss, /id="settings-asr-model"[^>]*value="whisper-1"/)
+  assert.match(moss, /id="settings-asr-model"[^>]*placeholder="MOSS-Transcribe-Diarize"/)
+
+  // An empty model is filled with the type, and a model still named after a type follows the selection.
+  setSettingsInput(booted, 'asr', 'model', '')
+  selectAsrType(booted, 'whisper-large-v3-turbo')
+  assert.match(elements.get('content').innerHTML, /id="settings-asr-model"[^>]*value="whisper-large-v3-turbo"/)
+  selectAsrType(booted, 'MOSS-Transcribe-Diarize')
+  assert.match(elements.get('content').innerHTML, /id="settings-asr-model"[^>]*value="MOSS-Transcribe-Diarize"/)
+  // An unknown value is ignored.
+  selectAsrType(booted, 'gpt-4o-transcribe')
+  assert.match(elements.get('content').innerHTML, /value="MOSS-Transcribe-Diarize" selected>/)
+
+  clickDataAction(booted, { action: 'test-settings', model: 'asr' })
+  await settle()
+  const tested = settingsApi.requests.find(request => request.url === '/api/settings/test')
+  assert.equal(tested.body.values.type, 'MOSS-Transcribe-Diarize')
+  assert.equal(tested.body.values.model, 'MOSS-Transcribe-Diarize')
+
+  // The fake API echoes its snapshot on save, so mirror the saved values before submitting.
+  settingsApi.snapshot.models.asr.values.type = 'MOSS-Transcribe-Diarize'
+  settingsApi.snapshot.models.asr.values.model = 'MOSS-Transcribe-Diarize'
+  submitSettings(booted)
+  await settle()
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), {
+    models: { asr: { type: 'MOSS-Transcribe-Diarize', model: 'MOSS-Transcribe-Diarize' } },
+  })
+
+  clickLanguage(booted)
+  const english = elements.get('content').innerHTML
+  assert.match(english, /for="settings-asr-type">Model type<\/label>/)
+  assert.match(english, /selected>MOSS-Transcribe-Diarize \(with speaker labels such as \[S01\]\)/)
+})
+
 test('model settings retry loading and reset overrides directly without confirmation', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs, settingsServer: { getFailures: 1 } })
@@ -1567,7 +1626,9 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   booted.listeners.click({ target: elements.get('player-section-subtitles') })
   assert.match(panel.innerHTML, /data-action="seek-subtitle" data-seconds="4"/)
   assert.match(panel.innerHTML, /Opening &lt;unsafe&gt;/)
-  assert.match(panel.innerHTML, /00:04/)
+  // Subtitle lines use the unified "[start - end]:" layout with at most two decimals.
+  assert.match(panel.innerHTML, /player-subtitle-time">\[0 - 4\]:<\/span><span>Opening &lt;unsafe&gt;/)
+  assert.match(panel.innerHTML, /player-subtitle-time">\[4 - 8\]:<\/span><span>Second point/)
   const media = new FakeMediaElement('player-video')
   media.currentTime = 0
   let playCalls = 0

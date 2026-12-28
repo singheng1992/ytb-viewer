@@ -73,7 +73,7 @@
     download: { autoSync: false, overridden: false, cloudConfigured: false },
     models: {
       asr: {
-        values: { baseUrl: 'https://asr.example/v1', apiKey: '', model: 'whisper-1', responseFormat: '', prompt: '' },
+        values: { type: 'whisper-large-v3-turbo', baseUrl: 'https://asr.example/v1', apiKey: '', model: 'whisper-large-v3-turbo', responseFormat: '', prompt: '' },
         apiKeySet: false, apiKeyStored: false, overridden: [],
       },
       chat: {

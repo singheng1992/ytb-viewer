@@ -773,7 +773,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(chat.model, 'gpt-4o-mini')
     assert.equal(chat.stream, true)
     assert.match(chat.messages[0].content, /视频内容总结助手/)
-    assert.match(chat.messages[1].content, /第一句。第二句。/)
+    assert.match(chat.messages[1].content, /\[0 - 1.4\]: 第一句。\n\[1.4 - 2.8\]: 第二句。/)
     const savedResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)
     assert.equal(savedResponse.status, 200)
     const saved = await savedResponse.json()
@@ -815,7 +815,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.match(requests[2].body.toString('utf8'), /name="prompt"\r\n\r\n术语：DeepSeek\r?\n第二行/)
     const customChat = JSON.parse(requests[3].body.toString('utf8'))
     assert.equal(customChat.messages[0].content, '自定义系统\n提示')
-    assert.equal(customChat.messages[1].content, '标题=Test video\n字幕=第一句。第二句。')
+    assert.equal(customChat.messages[1].content, '标题=Test video\n字幕=[0 - 1.4]: 第一句。\n[1.4 - 2.8]: 第二句。')
     const deleted = await (await fetch(`${app.url}/api/delete`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -825,6 +825,138 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(existsSync(savedFile), false)
     assert.equal((await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)).status, 404)
     assert.deepEqual((await (await fetch(`${app.url}/api/search?q=${encodeURIComponent('第二句')}`)).json()).results, [])
+  } finally {
+    await app.close()
+    await new Promise(resolve => {
+      provider.close(resolve)
+      provider.closeAllConnections?.()
+    })
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
+test('MOSS-Transcribe-Diarize output becomes unified [start - end] lines and speaker labels stay out of dubbing', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-moss-'))
+  const dataDir = path.join(workspace, 'data')
+  mkdirSync(path.join(dataDir, 'videos'), { recursive: true })
+  writeFileSync(path.join(dataDir, 'videos', 'audio-moss.mp3'), 'FAKE-SOURCE')
+  writeFileSync(path.join(dataDir, 'library.json'), JSON.stringify({
+    version: 1,
+    videos: [{
+      id: 'audio-moss', type: 'audio', title: 'Moss clip', channel: 'Demo', duration: 13.22, size: 11, mime: 'audio/mpeg',
+      url: 'https://www.youtube.com/watch?v=audio-moss', filename: 'videos/audio-moss.mp3', createdAt: '2026-12-20T10:00:00.000Z',
+    }],
+  }))
+  const requests = []
+  const provider = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks)
+    requests.push({ url: req.url, headers: req.headers, body })
+    if (req.url === '/v1/audio/transcriptions') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      // The diarization service flattens everything into one text with inline "[0.06][S01]" markers;
+      // only the segments carry clean lines, and each one is prefixed with its speaker label.
+      res.end(JSON.stringify({
+        text: '[0.06][S01]大家好，这里是Soul Sense TW电台[3.04][3.11][S01]今天为大家带来朗诵的选手是[5.82][12.35][S02]大家好[13.22]',
+        language: 'zh',
+        duration: 13.22,
+        segments: [
+          { start: 0.06, end: 3.04, text: '[S01] 大家好，这里是Soul Sense TW电台', speaker_id: 'S01' },
+          { start: 3.11, end: 5.82, text: '[S01] 今天为大家带来朗诵的选手是', speaker_id: 'S01' },
+          { start: 12.35, end: 13.22, text: '[S02] 大家好', speaker_id: 'S02' },
+        ],
+      }))
+      return
+    }
+    if (req.url === '/v1/chat/completions') {
+      const payload = JSON.parse(body.toString('utf8'))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ choices: [{ message: { content: payload.stream
+        ? '内容总结。'
+        : '[1] 大家好，这里是电台。\n[2] 今天为大家带来朗诵的选手是\n[3] 大家好' } }] }))
+      return
+    }
+    if (req.url === '/v1/audio/speech') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' })
+      res.end(Buffer.from('FAKE-SPEECH'))
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`
+  const fakeFfmpeg = writeExecutable(workspace, 'fake-ffmpeg', `#!${process.execPath}
+const { writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
+`)
+  const app = await launch({
+    dataDir,
+    ytDlpPath: writeExecutable(workspace, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+    asrType: 'MOSS-Transcribe-Diarize',
+    asrBaseUrl: baseUrl,
+    asrApiKey: 'asr-secret',
+    asrModel: 'MOSS-Transcribe-Diarize',
+    chatBaseUrl: baseUrl,
+    chatApiKey: 'chat-secret',
+    chatModel: 'gpt-4o-mini',
+    ttsBaseUrl: baseUrl,
+    ttsApiKey: 'tts-secret',
+    ttsModel: 'tts-1',
+    ttsVoice: 'nova',
+  })
+  const readEvents = async response => (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+  const speechRequests = () => requests.filter(request => request.url === '/v1/audio/speech')
+  try {
+    const summary = await fetch(`${app.url}/api/videos/audio-moss/summary`, { method: 'POST' })
+    assert.equal(summary.status, 200)
+    const events = await readEvents(summary)
+    assert.equal(events.at(-1).type, 'done')
+    // The speaker label stays in the transcript; the segments keep their timestamps.
+    assert.deepEqual(events.filter(event => event.type === 'subtitle'), [
+      { type: 'subtitle', start: 0.06, end: 3.04, text: '[S01] 大家好，这里是Soul Sense TW电台' },
+      { type: 'subtitle', start: 3.11, end: 5.82, text: '[S01] 今天为大家带来朗诵的选手是' },
+      { type: 'subtitle', start: 12.35, end: 13.22, text: '[S02] 大家好' },
+    ])
+    assert.equal(requests[0].url, '/v1/audio/transcriptions')
+    const multipart = requests[0].body.toString('utf8')
+    assert.match(multipart, /name="model"\r\n\r\nMOSS-Transcribe-Diarize/)
+    assert.match(multipart, /name="response_format"\r\n\r\njson/)
+    // The chat model receives the unified layout, never the service's flattened text.
+    const chat = JSON.parse(requests[1].body.toString('utf8'))
+    assert.equal(chat.messages[1].content, [
+      '视频标题：Moss clip',
+      '',
+      '字幕内容：',
+      '[0.06 - 3.04]: [S01] 大家好，这里是Soul Sense TW电台',
+      '[3.11 - 5.82]: [S01] 今天为大家带来朗诵的选手是',
+      '[12.35 - 13.22]: [S02] 大家好',
+    ].join('\n'))
+    const saved = await (await fetch(`${app.url}/api/videos/audio-moss/summary`)).json()
+    assert.deepEqual(saved.subtitles, [
+      { start: 0.06, end: 3.04, text: '[S01] 大家好，这里是Soul Sense TW电台' },
+      { start: 3.11, end: 5.82, text: '[S01] 今天为大家带来朗诵的选手是' },
+      { start: 12.35, end: 13.22, text: '[S02] 大家好' },
+    ])
+    assert.equal(saved.asrModel, 'MOSS-Transcribe-Diarize')
+
+    // Dubbing reuses the saved subtitles, so the speaker labels must be stripped before translation and speech.
+    const dub = await fetch(`${app.url}/api/videos/audio-moss/dub`, { method: 'POST' })
+    assert.equal(dub.status, 200)
+    const dubEvents = await readEvents(dub)
+    assert.equal(dubEvents.at(-1).type, 'done')
+    assert.equal(dubEvents.at(-1).audio.id, 'dub-audio-moss')
+    assert.equal(requests.filter(request => request.url === '/v1/audio/transcriptions').length, 1, 'saved subtitles skip ASR')
+    const translation = JSON.parse(requests[2].body.toString('utf8'))
+    assert.equal(translation.messages[1].content, '[1] 大家好，这里是Soul Sense TW电台\n[2] 今天为大家带来朗诵的选手是\n[3] 大家好')
+    const speechInputs = speechRequests().map(request => JSON.parse(request.body.toString('utf8')).input).sort()
+    assert.deepEqual(speechInputs, ['大家好', '大家好，这里是电台。', '今天为大家带来朗诵的选手是'].sort())
+    assert.equal(speechInputs.some(input => input.includes('[S')), false)
+    const dubbedSubtitles = JSON.parse(readFileSync(path.join(dataDir, 'summaries', 'dub-audio-moss.json'), 'utf8'))
+    assert.deepEqual(dubbedSubtitles.subtitles.map(segment => segment.text), ['大家好，这里是电台。', '今天为大家带来朗诵的选手是', '大家好'])
   } finally {
     await app.close()
     await new Promise(resolve => {

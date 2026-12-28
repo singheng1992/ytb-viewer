@@ -67,15 +67,20 @@ const TTS_PROVIDERS = new Set(['mimo', 'openai'])
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
+// The two supported OpenAI-compatible ASR families. The type picks the default
+// response format; the deployed model name is entered by the user.
+const ASR_TYPES = Object.freeze(['whisper-large-v3-turbo', 'MOSS-Transcribe-Diarize'])
+const DEFAULT_ASR_TYPE = ASR_TYPES[0]
+const ASR_DIARIZE_TYPE = ASR_TYPES[1]
 // Model settings saved from the web page override environment variables field by field.
 const MODEL_SETTING_FIELDS = Object.freeze({
-  asr: ['baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
+  asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
   chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
   translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
   tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
 })
 const MODEL_SETTING_LIMITS = {
-  provider: 32, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
+  provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
   prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
   stylePrompt: 8192,
 }
@@ -340,6 +345,7 @@ function resolveOptions(overrides = {}) {
     // Test seams for the channel feed; production uses the module's own fetchers.
     feedFetchText: overrides.feedFetchText ?? null,
     feedFetchResource: overrides.feedFetchResource ?? null,
+    asrType: resolveAsrType(overrides.asrType ?? env.ASR_TYPE),
     asrBaseUrl: overrides.asrBaseUrl ?? env.ASR_BASE_URL ?? DEFAULT_OPENAI_BASE_URL,
     asrApiKey: overrides.asrApiKey ?? env.ASR_API_KEY ?? '',
     asrModel: overrides.asrModel ?? env.ASR_MODEL ?? 'whisper-1',
@@ -434,9 +440,40 @@ function silentWavBuffer(seconds = 0.3) {
   return buffer
 }
 
-function asrResponseFormat(model, configured) {
+function asrResponseFormat(type, model, configured) {
   const format = typeof configured === 'string' ? configured.trim() : ''
-  return format || (model.startsWith('gpt-4o') ? 'json' : 'verbose_json')
+  if (format) return format
+  // Diarization models answer with json; OpenAI's gpt-4o-transcribe family only supports json.
+  if (type === ASR_DIARIZE_TYPE || model.startsWith('gpt-4o')) return 'json'
+  return 'verbose_json'
+}
+
+function resolveAsrType(value) {
+  const type = typeof value === 'string' ? value.trim() : ''
+  return ASR_TYPES.includes(type) ? type : DEFAULT_ASR_TYPE
+}
+
+// Seconds with at most two decimals, matching the ASR services' own output ("0", "3.52", "0.06").
+function formatTimestamp(seconds) {
+  return String(Number(Math.max(0, seconds).toFixed(2)))
+}
+
+// Every ASR family is rendered as "[start - end]: text" so the transcript
+// handed to the chat model does not depend on the provider's own text layout.
+function transcriptLine(segment) {
+  const text = typeof segment?.text === 'string' ? segment.text.trim() : ''
+  if (!Number.isFinite(segment?.start) || !Number.isFinite(segment?.end)) return text
+  return `[${formatTimestamp(segment.start)} - ${formatTimestamp(segment.end)}]: ${text}`
+}
+
+function buildTranscriptText(segments, fallback) {
+  return segments.length > 0 ? segments.map(transcriptLine).join('\n') : fallback
+}
+
+// Diarization models prefix each line with a speaker label such as "[S01]";
+// the label stays in the transcript but must not be translated or spoken.
+function stripSpeakerLabel(text) {
+  return String(text ?? '').replace(/^\s*\[(?:S|SPEAKER_?|说话人)\s*\d+\]\s*/i, '').trim()
 }
 
 function modelOptionKey(model, field) {
@@ -540,6 +577,9 @@ function mergeStoredSettings(current, modelsInput, environmentTtsProvider) {
         if (field === 'provider' && value !== '' && !TTS_PROVIDERS.has(value)) {
           throw new AppError('bad_request', `${label} 必须是 mimo 或 openai`)
         }
+        if (field === 'type' && value !== '' && !ASR_TYPES.includes(value)) {
+          throw new AppError('bad_request', `${label} 必须是 ${ASR_TYPES.join(' 或 ')}`)
+        }
         if (field === 'systemPrompt' || field === 'prompt') {
           merged[field] = value
           continue
@@ -627,6 +667,9 @@ function applyModelOverrides(config, model, values) {
     if (field === 'baseUrl') validateBaseUrl(value, `settings values.${field}`)
     if (field === 'provider' && !TTS_PROVIDERS.has(value)) {
       throw new AppError('bad_request', 'settings values.provider must be mimo or openai')
+    }
+    if (field === 'type' && !ASR_TYPES.includes(value)) {
+      throw new AppError('bad_request', `settings values.type must be one of ${ASR_TYPES.join(', ')}`)
     }
     if (field === 'userPrompt' && !value.includes('{{transcript}}')) {
       throw new AppError('bad_request', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
@@ -2724,7 +2767,7 @@ export function createApp(overrides = {}) {
     const model = typeof config.asrModel === 'string' ? config.asrModel.trim() : ''
     if (model === '') throw new AppError('asr_config')
     const form = new FormData()
-    const responseFormat = asrResponseFormat(model, config.asrResponseFormat)
+    const responseFormat = asrResponseFormat(resolveAsrType(config.asrType), model, config.asrResponseFormat)
     form.append('file', await openAsBlob(audioFile, { type: 'audio/mpeg' }), 'audio.mp3')
     form.append('model', model)
     form.append('response_format', responseFormat)
@@ -2759,9 +2802,9 @@ export function createApp(overrides = {}) {
           text: typeof segment?.text === 'string' ? segment.text.trim() : '',
         })).filter(segment => segment.text)
       : []
-    const text = typeof result.text === 'string' && result.text.trim()
-      ? result.text.trim()
-      : segments.map(segment => segment.text).join('\n')
+    // Diarization services flatten the whole transcript into one text with inline
+    // "[0.06][S01]" markers, so the unified text is always rebuilt from segments.
+    const text = buildTranscriptText(segments, typeof result.text === 'string' ? result.text.trim() : '')
     if (!text) throw new AppError('asr_empty')
     return { text, segments }
   }
@@ -2995,7 +3038,7 @@ export function createApp(overrides = {}) {
       const form = new FormData()
       form.append('file', new Blob([silentWavBuffer()], { type: 'audio/wav' }), 'silence.wav')
       form.append('model', name)
-      form.append('response_format', asrResponseFormat(name, config.asrResponseFormat))
+      form.append('response_format', asrResponseFormat(resolveAsrType(config.asrType), name, config.asrResponseFormat))
       const prompt = decodePrompt(config.asrPrompt).trim()
       if (prompt) form.append('prompt', prompt)
       let response
@@ -3118,9 +3161,10 @@ export function createApp(overrides = {}) {
   async function translateSegments(segments, signal, onTranslated, config = effectiveOptions()) {
     const target = translationTarget(config)
     if (!target.model) throw new AppError('translate_config')
-    const translated = segments.map(segment => segment.text)
+    const source = segments.map(segment => stripSpeakerLabel(segment.text))
+    const translated = [...source]
     for (const batch of translationBatches(segments)) {
-      const userContent = batch.map(index => `[${index + 1}] ${segments[index].text}`).join('\n')
+      const userContent = batch.map(index => `[${index + 1}] ${source[index]}`).join('\n')
       let response
       try {
         response = await fetch(target.endpoint, {

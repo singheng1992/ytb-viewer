@@ -13,11 +13,11 @@
 - **下载**：粘贴 YouTube 或 Bilibili 视频链接，选择「下载视频」或「下载音频」。可分别设置视频分辨率（最高 4K，按不超过所选档位下载最佳可用画质）和 MP3 音频码率（最佳 VBR 或 96–320 kbps）。音频需使用 ffmpeg 转为 MP3，同一链接的视频和音频可分别保存、播放和删除。按回车默认下载视频。有排队或进行中的下载任务时，「下载」页签会显示进行中的数量，在其他页签也能一眼看到。
 - **库存**：分为「视频」和「音频」两个页签，分别按创建时间倒序展示封面、标题、时长、文件大小和创建时间；点击封面或标题即可在页面内播放。已完成识别的音频会在封面右上角标记「已识别」，中文配音音频标记「已配音」，识别过程中显示「识别中…」。
 - **视频转音频**：在视频页签选中一个视频，点击「转为音频」即可提取 MP3 并复用视频封面；已有音频不会重复转换。
-- **内容总结**：在音频页签选中一个音频，使用 OpenAI 兼容 ASR 模型识别带时间戳的字幕，再通过兼容对话模型流式生成内容总结；结果会自动保存，重新选中音频即可查看。
+- **内容总结**：在音频页签选中一个音频，使用 OpenAI 兼容 ASR 模型识别带时间戳的字幕，再通过兼容对话模型流式生成内容总结；识别结果统一为 `[起始秒 - 结束秒]: 文本`，结果会自动保存，重新选中音频即可查看。
 - **播放页识别结果**：音频播放页会展示已保存的内容总结，并根据播放或拖动进度自动滚动字幕，将当前字幕行高亮加粗。
 - **中文配音**：在库存选中一个视频或音频，点击「中文配音」即可复用 ASR 字幕、翻译成中文，再用语音合成模型朗读译文并拼接成中文配音 MP3，自动加入音频库存；同时保存带时间戳的中文字幕 JSON 和 SRT，播放配音时可同步显示；翻译模型留空时沿用对话模型。
 - **搜索**：在「搜索」页按关键词查找视频和音频，范围覆盖标题、已识别的字幕和内容总结；多个关键词用空格分隔，可按全部、视频、音频筛选。结果会高亮命中的片段，点击字幕片段可从对应时间点开始播放。
-- **模型配置**：在「模型」页集中管理语音识别、内容总结、字幕翻译和语音合成服务，可保存修改、逐项测试连接或恢复环境变量配置；语音合成支持小米 MIMO 与 OpenAI 兼容接口，API Key 不会回显。
+- **模型配置**：在「模型」页集中管理语音识别、内容总结、字幕翻译和语音合成服务，可保存修改、逐项测试连接或恢复环境变量配置；语音识别可选择 `whisper-large-v3-turbo` 或 `MOSS-Transcribe-Diarize` 类型并填写实际部署的模型名称，语音合成支持小米 MIMO 与 OpenAI 兼容接口，API Key 不会回显。
 - **多选删除**：支持单条勾选、全选、取消全选；删除前确认，确认后同时移除视频文件、封面和库存记录。
 - **独立部署**：Node.js 服务 + 静态 Web 页面，一条 `docker compose` 命令启动；`yt-dlp`、`ffmpeg` 和可选择代理都在容器内配置。
 - **可选访问保护**：默认仅绑定本机 `127.0.0.1`；开启 `BASIC_AUTH_PASSWORD` 后启用 HTTP Basic Auth。
@@ -109,7 +109,7 @@
 
 ### 12. 模型设置
 
-进入顶部的「设置」，可集中配置语音识别、内容总结、字幕翻译和语音合成。标题栏与「保存更改」按钮会吸顶，长页面编辑时也能随时保存；语音合成可选择小米 MIMO 或 OpenAI 兼容接口，MIMO 支持内置音色和朗读风格。
+进入顶部的「设置」，可集中配置语音识别、内容总结、字幕翻译和语音合成。标题栏与「保存更改」按钮会吸顶，长页面编辑时也能随时保存；语音识别先选模型类型（`whisper-large-v3-turbo` 或 `MOSS-Transcribe-Diarize`）再填实际部署的模型名称，语音合成可选择小米 MIMO 或 OpenAI 兼容接口，MIMO 支持内置音色和朗读风格。
 
 ![模型设置](docs/screenshots/12-model-settings.png)
 
@@ -184,8 +184,9 @@ cp .env.example .env
 | `BASIC_AUTH_PASSWORD` | 空 | 设置后启用 Basic Auth；为空表示关闭 |
 | `ASR_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容 ASR 服务的基础地址，需包含 `/v1` |
 | `ASR_API_KEY` | 空 | ASR API 密钥；本地服务不要求认证时可留空 |
+| `ASR_TYPE` | `whisper-large-v3-turbo` | ASR 模型类型：`whisper-large-v3-turbo` 或 `MOSS-Transcribe-Diarize`，决定默认响应格式 |
 | `ASR_MODEL` | `whisper-1` | 用于 `POST /v1/audio/transcriptions` 的语音识别模型 |
-| `ASR_RESPONSE_FORMAT` | 自动 | ASR 响应格式；`whisper-1` 默认 `verbose_json`，`gpt-4o*` 默认 `json`，可手动覆盖 |
+| `ASR_RESPONSE_FORMAT` | 自动 | ASR 响应格式；按类型自动选择：`whisper-large-v3-turbo` 默认 `verbose_json`（`gpt-4o*` 默认 `json`），`MOSS-Transcribe-Diarize` 默认 `json`，可手动覆盖 |
 | `ASR_PROMPT` | 空 | 可选 ASR 提示词，用于提供音频上下文、专有名词或术语 |
 | `CHAT_BASE_URL` | `https://api.openai.com/v1` | OpenAI 兼容对话服务的基础地址，需包含 `/v1` |
 | `CHAT_API_KEY` | 空 | 对话模型 API 密钥；本地服务不要求认证时可留空 |
@@ -223,6 +224,7 @@ environment:
 ```dotenv
 ASR_BASE_URL=https://api.openai.com/v1
 ASR_API_KEY=your-asr-api-key
+ASR_TYPE=whisper-large-v3-turbo
 ASR_MODEL=whisper-1
 CHAT_BASE_URL=https://api.openai.com/v1
 CHAT_API_KEY=your-chat-api-key
@@ -231,7 +233,16 @@ CHAT_SYSTEM_PROMPT=你是视频内容总结助手。只依据用户提供的字�
 CHAT_USER_PROMPT=视频标题：{{title}}\n\n字幕内容：\n{{transcript}}
 ```
 
-ASR 与对话服务可以使用不同供应商。基础地址不要重复添加接口路径；服务端分别请求 `${ASR_BASE_URL}/audio/transcriptions` 和 `${CHAT_BASE_URL}/chat/completions`。ASR 使用非流式请求，识别完成后页面集中展示带时间戳的字幕分段；对话请求启用 `stream: true`，内容总结仍以 NDJSON 增量展示。使用 `gpt-4o-transcribe` 等模型时会自动改用它们支持的 `json` 响应；服务未返回时间分段时，页面只能显示完整识别文本，需要保留时间戳时应选择支持 `verbose_json` 和分段时间的 ASR 服务。
+ASR 与对话服务可以使用不同供应商。基础地址不要重复添加接口路径；服务端分别请求 `${ASR_BASE_URL}/audio/transcriptions` 和 `${CHAT_BASE_URL}/chat/completions`。ASR 使用非流式请求（OpenAI 兼容的 multipart 表单：`file`、`model`、`response_format`，可选 `prompt`），识别完成后页面集中展示带时间戳的字幕分段；对话请求启用 `stream: true`，内容总结仍以 NDJSON 增量展示。
+
+语音识别设置里先选「模型类型」，再填写实际部署的模型名称（名称由部署方决定，例如 `whisper-large-v3-turbo` 或 `MOSS-Transcribe-Diarize`）。目前支持两种类型的 OpenAI 兼容接口：
+
+| 类型 | 默认响应格式 | 说明 |
+| --- | --- | --- |
+| `whisper-large-v3-turbo` | `verbose_json`（`gpt-4o*` 为 `json`） | Whisper 系列，`segments[]` 只含 `start` / `end` / `text` |
+| `MOSS-Transcribe-Diarize` | `json` | 带说话人分离，`segments[]` 额外带 `speaker_id`，每行文本以 `[S01]` 这类标签开头 |
+
+两种类型的识别结果都会统一重建为 `[起始秒 - 结束秒]: 文本`（秒数最多保留两位小数，例如 `[0.06 - 3.04]: [S01] 大家好`），再交给对话模型总结；MOSS 服务自己拼出的整段 `text`（夹杂 `[0.06][S01]` 标记）不会被使用。说话人标签会保留在字幕里用于展示和搜索，但「中文配音」翻译和朗读前会去掉。响应格式可在「响应格式」里手动覆盖；服务未返回时间分段时，页面只能显示完整识别文本，需要保留时间戳时应选择支持分段时间的 ASR 服务。
 
 提示词均可通过 `.env` 修改。`CHAT_USER_PROMPT` 中的 `{{title}}` 会替换为媒体标题，`{{transcript}}` 会替换为完整字幕；模板必须保留 `{{transcript}}`。提示词中的 `\n` 会转换为换行，`ASR_PROMPT` 留空时不会发送该字段。
 
