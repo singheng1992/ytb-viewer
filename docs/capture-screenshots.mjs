@@ -292,7 +292,7 @@ try {
   socket.addEventListener('message', event => {
     const message = JSON.parse(event.data)
     if (message.method !== 'Fetch.requestPaused') return
-    const isDub = /\/api\/videos\/[^/]+\/dub$/.test(message.params.request.url)
+    const isDub = /\/api\/videos\/[^/]+\/dub(?:\?.*)?$/.test(message.params.request.url)
     void call('Fetch.fulfillRequest', {
       requestId: message.params.requestId,
       responseCode: 200,
@@ -300,7 +300,7 @@ try {
       body: Buffer.from(isDub ? demoDubBody : JSON.stringify({ jobs: activeDemoJobs })).toString('base64'),
     })
   })
-  await call('Fetch.enable', { patterns: [{ urlPattern: '*/api/jobs' }, { urlPattern: '*/api/videos/*/dub' }] })
+  await call('Fetch.enable', { patterns: [{ urlPattern: '*/api/jobs' }, { urlPattern: '*/api/videos/*/dub*' }] })
   await call('Page.navigate', { url: app.url })
   await waitFor(call, 'document.readyState === "complete" && window.YtbI18n && document.getElementById("download-form")')
   await evaluate(call, `

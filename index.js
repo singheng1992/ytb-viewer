@@ -65,6 +65,7 @@ const DEFAULT_MIMO_MODEL = 'mimo-v2.5-tts'
 const DEFAULT_MIMO_STYLE_PROMPT = '自然、清晰、稳定地朗读。'
 const TTS_PROVIDERS = new Set(['mimo', 'openai'])
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
+const DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT = '你是视频章节总结助手。只依据用户提供的字幕，用简体中文按内容脉络划分章节并概括每章要点。每章以“## 章节标题”开头，标题下用简洁的一段文字总结；不要输出前言、结语或总摘要，不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
 // The two supported OpenAI-compatible ASR families. The type picks the default
@@ -75,15 +76,16 @@ const ASR_DIARIZE_TYPE = ASR_TYPES[1]
 // Model settings saved from the web page override environment variables field by field.
 const MODEL_SETTING_FIELDS = Object.freeze({
   asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
+  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt'],
   translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
   tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
 })
 const MODEL_SETTING_LIMITS = {
   provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-  prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
+  prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, userPrompt: 8192,
   stylePrompt: 8192,
 }
+const PROMPT_FIELDS = new Set(['prompt', 'systemPrompt', 'chapterSystemPrompt'])
 const DOWNLOAD_SETTING_FIELDS = Object.freeze(['autoSync', 'retries', 'maxConcurrent', 'metadataTimeoutMs', 'ytDlpArgs'])
 const DOWNLOAD_SETTING_LIMITS = Object.freeze({
   retries: [0, 10],
@@ -355,6 +357,7 @@ function resolveOptions(overrides = {}) {
     chatApiKey: overrides.chatApiKey ?? env.CHAT_API_KEY ?? '',
     chatModel: overrides.chatModel ?? env.CHAT_MODEL ?? 'gpt-4o-mini',
     chatSystemPrompt: overrides.chatSystemPrompt ?? env.CHAT_SYSTEM_PROMPT ?? DEFAULT_CHAT_SYSTEM_PROMPT,
+    chatChapterSystemPrompt: overrides.chatChapterSystemPrompt ?? env.CHAT_CHAPTER_SYSTEM_PROMPT ?? DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT,
     chatUserPrompt: overrides.chatUserPrompt ?? env.CHAT_USER_PROMPT ?? DEFAULT_CHAT_USER_PROMPT,
     // Translation falls back to the chat model per field; speech synthesis must be configured explicitly.
     translateBaseUrl: overrides.translateBaseUrl ?? env.TRANSLATE_BASE_URL ?? '',
@@ -580,7 +583,7 @@ function mergeStoredSettings(current, modelsInput, environmentTtsProvider) {
         if (field === 'type' && value !== '' && !ASR_TYPES.includes(value)) {
           throw new AppError('bad_request', `${label} 必须是 ${ASR_TYPES.join(' 或 ')}`)
         }
-        if (field === 'systemPrompt' || field === 'prompt') {
+        if (PROMPT_FIELDS.has(field)) {
           merged[field] = value
           continue
         }
@@ -663,7 +666,7 @@ function applyModelOverrides(config, model, values) {
       if (value !== '') config[modelOptionKey(model, field)] = value
       continue
     }
-    if (value === '' && field !== 'systemPrompt' && field !== 'prompt') continue
+    if (value === '' && !PROMPT_FIELDS.has(field)) continue
     if (field === 'baseUrl') validateBaseUrl(value, `settings values.${field}`)
     if (field === 'provider' && !TTS_PROVIDERS.has(value)) {
       throw new AppError('bad_request', 'settings values.provider must be mimo or openai')
@@ -1195,13 +1198,14 @@ export function createApp(overrides = {}) {
       id,
       subtitles,
       summary: saved.summary,
+      chapterSummary: typeof saved.chapterSummary === 'string' ? saved.chapterSummary : '',
       updatedAt: typeof saved.updatedAt === 'string' ? saved.updatedAt : null,
       asrModel: typeof saved.asrModel === 'string' ? saved.asrModel : null,
       chatModel: typeof saved.chatModel === 'string' ? saved.chatModel : null,
     }
   }
 
-  function saveRecognitionResult(id, transcript, summary, config = effectiveOptions()) {
+  function saveRecognitionResult(id, transcript, summary, chapterSummary, config = effectiveOptions()) {
     const file = summaryPath(id)
     const temporary = `${file}.${process.pid}.tmp`
     const saved = {
@@ -1211,6 +1215,7 @@ export function createApp(overrides = {}) {
         ? transcript.segments
         : [{ start: null, end: null, text: transcript.text }],
       summary,
+      chapterSummary,
       updatedAt: new Date().toISOString(),
       asrModel: config.asrModel,
       chatModel: config.chatModel,
@@ -2815,13 +2820,13 @@ export function createApp(overrides = {}) {
     return typeof content === 'string' ? content : ''
   }
 
-  async function streamChatSummary(record, transcript, endpoint, signal, onDelta, config = effectiveOptions()) {
+  async function streamChatSummary(record, transcript, endpoint, signal, onDelta, config = effectiveOptions(), systemPromptValue = config.chatSystemPrompt) {
     const model = typeof config.chatModel === 'string' ? config.chatModel.trim() : ''
     if (model === '') throw new AppError('chat_config')
     if (typeof config.chatUserPrompt !== 'string' || !config.chatUserPrompt.includes('{{transcript}}')) {
       throw new AppError('chat_config', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
     }
-    const systemPrompt = decodePrompt(config.chatSystemPrompt).trim()
+    const systemPrompt = decodePrompt(systemPromptValue).trim()
     const userPrompt = renderUserPrompt(config.chatUserPrompt, { title: record.title, transcript }).trim()
     const messages = [
       ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
@@ -2948,7 +2953,13 @@ export function createApp(overrides = {}) {
         summary += delta
         writeSummaryEvent(res, { type: 'summary_delta', delta })
       }, config)
-      const saved = saveRecognitionResult(id, transcript, summary, config)
+      writeSummaryEvent(res, { type: 'status', phase: 'chapters' })
+      let chapterSummary = ''
+      await streamChatSummary(record, transcript.text, chatEndpoint, controller.signal, delta => {
+        chapterSummary += delta
+        writeSummaryEvent(res, { type: 'chapter_delta', delta })
+      }, config, config.chatChapterSystemPrompt)
+      const saved = saveRecognitionResult(id, transcript, summary, chapterSummary, config)
       writeSummaryEvent(res, { type: 'done', updatedAt: saved.updatedAt })
     } catch (error) {
       if (timedOut) {
@@ -3015,7 +3026,7 @@ export function createApp(overrides = {}) {
       }
       for (const field of MODEL_SETTING_FIELDS[model]) {
         if (!Object.hasOwn(values, field) || typeof values[field] !== 'string') continue
-        if (values[field].trim() === '' && !['apiKey', 'systemPrompt', 'prompt'].includes(field)) {
+        if (values[field].trim() === '' && field !== 'apiKey' && !PROMPT_FIELDS.has(field)) {
           config[modelOptionKey(model, field)] = options[modelOptionKey(model, field)] ?? ''
         }
       }
@@ -3343,13 +3354,18 @@ export function createApp(overrides = {}) {
     return output
   }
 
-  async function dubItem(req, res, id) {
-    const record = findVideo(id)
-    if (!record) throw new AppError('not_found', null, 404)
-    const dubId = `dub-${id}`
-    if (activeDubControllers.has(id) || activeDubControllers.has(dubId)) throw new AppError('dub_active', null, 409)
+  async function dubItem(req, res, id, refresh = false) {
+    const requested = findVideo(id)
+    if (!requested) throw new AppError('not_found', null, 404)
+    // Re-dubbing a derived item refreshes that item from its original media instead of
+    // creating a dub-dub-* chain. Orphaned derived items can still be dubbed normally.
+    const original = requested.type === 'audio' && id.startsWith('dub-') ? findVideo(id.slice(4)) : null
+    const record = original ?? requested
+    const dubId = original ? id : `dub-${record.id}`
+    const lockIds = new Set([id, record.id, dubId])
+    if ([...lockIds].some(lockId => activeDubControllers.has(lockId))) throw new AppError('dub_active', null, 409)
     const existing = findVideo(dubId)
-    if (existing) {
+    if (existing && !refresh) {
       sendJson(res, 200, { audio: publicVideo(existing), existing: true })
       return
     }
@@ -3361,8 +3377,7 @@ export function createApp(overrides = {}) {
     const dirs = dirsOf()
     const tmpDir = mkdtempSync(path.join(dirs.tmp, 'dub-'))
     const controller = new AbortController()
-    activeDubControllers.set(id, controller)
-    activeDubControllers.set(dubId, controller)
+    for (const lockId of lockIds) activeDubControllers.set(lockId, controller)
     let timedOut = false
     const timeout = setTimeout(() => {
       timedOut = true
@@ -3381,11 +3396,18 @@ export function createApp(overrides = {}) {
       'x-accel-buffering': 'no',
     })
     res.flushHeaders()
+    const replacedFiles = []
+    const backupExisting = file => {
+      if (!existsSync(file)) return
+      const backup = path.join(tmpDir, `backup-${replacedFiles.length}`)
+      renameSync(file, backup)
+      replacedFiles.push({ file, backup })
+    }
     try {
       writeSummaryEvent(res, { type: 'status', phase: 'transcribing' })
       let segments = null
       try {
-        const savedSummary = readSavedSummary(id)
+        const savedSummary = readSavedSummary(record.id)
         if (savedSummary && savedSummary.subtitles.length > 0) segments = savedSummary.subtitles
       } catch (error) {
         if (!(error instanceof AppError) || error.code !== 'summary_corrupt') throw error
@@ -3420,12 +3442,15 @@ export function createApp(overrides = {}) {
       if (controller.signal.aborted) throw new AppError('summary_aborted')
       const filename = `videos/${dubId}.mp3`
       const target = resolveInside(dirs.root, filename)
-      if (existsSync(target)) throw new AppError('file_exists', null, 409)
+      if (!existing && existsSync(target)) throw new AppError('file_exists', null, 409)
+      if (existing) backupExisting(target)
       await storeTemporaryFile(output, target)
       createdFiles.push(target)
       const thumbnail = await copyThumbnail(record, dubId, createdFiles)
       if (controller.signal.aborted) throw new AppError('summary_aborted')
-      saveChineseDubSubtitles(dubId, id, segments, translated, config, createdFiles)
+      backupExisting(summaryPath(dubId))
+      backupExisting(chineseSubtitlePath(dubId))
+      saveChineseDubSubtitles(dubId, record.id, segments, translated, config, createdFiles)
       const dubRecord = {
         id: dubId,
         type: 'audio',
@@ -3439,13 +3464,19 @@ export function createApp(overrides = {}) {
         thumbnail,
         createdAt: new Date().toISOString(),
       }
-      writeLibrary([...readLibrary(), dubRecord])
+      const library = readLibrary()
+      writeLibrary(existing
+        ? library.map(candidate => candidate.id === dubId ? dubRecord : candidate)
+        : [...library, dubRecord])
       saved = true
       writeSummaryEvent(res, { type: 'done', audio: publicVideo(dubRecord), existing: false })
     } catch (error) {
       if (!saved) {
         for (const file of createdFiles) {
           try { rmSync(file, { force: true }) } catch { /* best effort */ }
+        }
+        for (const { file, backup } of replacedFiles.reverse()) {
+          try { renameSync(backup, file) } catch { /* best effort */ }
         }
       }
       if (timedOut) {
@@ -3457,8 +3488,9 @@ export function createApp(overrides = {}) {
       }
     } finally {
       clearTimeout(timeout)
-      if (activeDubControllers.get(id) === controller) activeDubControllers.delete(id)
-      if (activeDubControllers.get(dubId) === controller) activeDubControllers.delete(dubId)
+      for (const lockId of lockIds) {
+        if (activeDubControllers.get(lockId) === controller) activeDubControllers.delete(lockId)
+      }
       res.off('close', onClose)
       rmSync(tmpDir, { recursive: true, force: true })
       if (!res.destroyed && !res.writableEnded) res.end()
@@ -3608,7 +3640,7 @@ export function createApp(overrides = {}) {
       return
     }
     if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'dub') {
-      await dubItem(req, res, decodeSegment(segments[1]))
+      await dubItem(req, res, decodeSegment(segments[1]), url.searchParams.get('refresh') === '1')
       return
     }
     if ((req.method === 'GET' || req.method === 'HEAD') && segments.length === 3 && segments[0] === 'videos') {

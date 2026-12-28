@@ -318,8 +318,10 @@ test('serves the standalone UI, static assets, health, and CSP', async () => {
     assert.match(css, /\.channel-content\s*\{[^}]*flex-direction:\s*column/)
     assert.match(css, /\.section-layout\s*\{[^}]*grid-template-columns:\s*minmax\(0, 15%\) minmax\(0, 80%\)/)
     assert.match(css, /\.section-layout\s*\{[^}]*column-gap:\s*5%/)
-    assert.match(css, /\.library-workspace\.has-player\s*\{[^}]*grid-template-columns:\s*minmax\(0, 15%\) minmax\(0, 80%\)/)
-    assert.match(css, /\.library-workspace\.has-player\s*\{[^}]*column-gap:\s*5%/)
+    assert.doesNotMatch(css, /\.library-workspace\.has-player/)
+    assert.match(css, /\.player-view\s*\{[^}]*flex-direction:\s*column/)
+    assert.match(css, /\.audio-frame\s*\{[^}]*width:\s*min\(100%, 720px\)[^}]*min-height:\s*0/)
+    assert.match(css, /\.player-section-content \.player-subtitle-output\s*\{[^}]*max-height:\s*320px[^}]*overflow-y:\s*auto[^}]*scrollbar-gutter:\s*stable/)
     assert.match(css, /\.download-actions\s*\{[^}]*flex:\s*0 0 auto[^}]*gap:\s*16px/)
     assert.match(css, /\.download-actions \.download-btn\s*\{[^}]*flex:\s*0 0 136px[^}]*height:\s*38px/)
     const mobileCss = /@media \(max-width: 680px\) \{([\s\S]*?)\n\}/.exec(css)?.[1] || ''
@@ -687,7 +689,7 @@ test('automatic sync failure preserves the local download and reports a separate
   }
 })
 
-test('content summaries return timestamped ASR subtitles and stream chat completion deltas', async () => {
+test('content and chapter summaries share one chat model with different system prompts', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-summary-'))
   const dataDir = path.join(workspace, 'data')
   const requests = []
@@ -708,10 +710,11 @@ test('content summaries return timestamped ASR subtitles and stream chat complet
       return
     }
     if (req.url === '/v1/chat/completions') {
+      const payload = JSON.parse(body.toString('utf8'))
+      const chapters = payload.messages?.[0]?.content.includes('章节')
       res.writeHead(200, { 'content-type': 'text/event-stream' })
-      res.write('data: {"choices":[\n')
-      res.write('data: {"delta":{"content":"这是"}}]}\n\n')
-      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '内容总结。' } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chapters ? '## 第一章\n' : '这是' } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: chapters ? '章节要点。' : '内容总结。' } }] })}\n\n`)
       res.end('data: [DONE]\n\n')
       return
     }
@@ -750,15 +753,16 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.match(response.headers.get('content-type') || '', /application\/x-ndjson/)
     assert.equal(response.headers.get('x-accel-buffering'), 'no')
     const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
-    assert.deepEqual(events.filter(event => event.type === 'status').map(event => event.phase), ['transcribing', 'summarizing'])
+    assert.deepEqual(events.filter(event => event.type === 'status').map(event => event.phase), ['transcribing', 'summarizing', 'chapters'], JSON.stringify(events))
     assert.deepEqual(events.filter(event => event.type === 'subtitle'), [
       { type: 'subtitle', start: 0, end: 1.4, text: '第一句。' },
       { type: 'subtitle', start: 1.4, end: 2.8, text: '第二句。' },
     ])
     assert.equal(events.filter(event => event.type === 'summary_delta').map(event => event.delta).join(''), '这是内容总结。')
+    assert.equal(events.filter(event => event.type === 'chapter_delta').map(event => event.delta).join(''), '## 第一章\n章节要点。')
     assert.equal(events.at(-1).type, 'done')
 
-    assert.equal(requests.length, 2)
+    assert.equal(requests.length, 3)
     assert.equal(requests[0].url, '/v1/audio/transcriptions')
     assert.equal(requests[0].headers.authorization, 'Bearer asr-secret')
     const multipart = requests[0].body.toString('latin1')
@@ -774,11 +778,17 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(chat.stream, true)
     assert.match(chat.messages[0].content, /视频内容总结助手/)
     assert.match(chat.messages[1].content, /\[0 - 1.4\]: 第一句。\n\[1.4 - 2.8\]: 第二句。/)
+    const chapterChat = JSON.parse(requests[2].body.toString('utf8'))
+    assert.equal(chapterChat.model, chat.model)
+    assert.equal(requests[2].headers.authorization, requests[1].headers.authorization)
+    assert.match(chapterChat.messages[0].content, /视频章节总结助手/)
+    assert.equal(chapterChat.messages[1].content, chat.messages[1].content)
     const savedResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`)
     assert.equal(savedResponse.status, 200)
     const saved = await savedResponse.json()
     assert.deepEqual(saved.subtitles.map(segment => segment.text), ['第一句。', '第二句。'])
     assert.equal(saved.summary, '这是内容总结。')
+    assert.equal(saved.chapterSummary, '## 第一章\n章节要点。')
     assert.equal(saved.asrModel, 'whisper-1')
     assert.equal(saved.chatModel, 'gpt-4o-mini')
     assert.equal(typeof saved.updatedAt, 'string')
@@ -797,6 +807,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     app.app.options.asrModel = 'gpt-4o-transcribe'
     app.app.options.asrPrompt = '术语：DeepSeek\\n第二行'
     app.app.options.chatSystemPrompt = '自定义系统\\n提示'
+    app.app.options.chatChapterSystemPrompt = '自定义章节系统\\n提示'
     app.app.options.chatUserPrompt = '标题={{title}}\\n字幕={{transcript}}'
     const gptResponse = await fetch(`${app.url}/api/videos/${TEST_VIDEO_ID}/summary`, { method: 'POST' })
     assert.equal(gptResponse.status, 200)
@@ -807,15 +818,19 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     ])
     assert.equal(gptEvents.filter(event => event.type === 'summary_delta').map(event => event.delta).join(''), '这是内容总结。')
     assert.equal(gptEvents.at(-1).type, 'done')
-    assert.equal(requests.length, 4)
-    const gptMultipart = requests[2].body.toString('latin1')
+    assert.equal(requests.length, 6)
+    const gptMultipart = requests[3].body.toString('latin1')
     assert.match(gptMultipart, /name="model"\r\n\r\ngpt-4o-transcribe/)
     assert.match(gptMultipart, /name="response_format"\r\n\r\njson/)
     assert.doesNotMatch(gptMultipart, /name="stream"/)
-    assert.match(requests[2].body.toString('utf8'), /name="prompt"\r\n\r\n术语：DeepSeek\r?\n第二行/)
-    const customChat = JSON.parse(requests[3].body.toString('utf8'))
+    assert.match(requests[3].body.toString('utf8'), /name="prompt"\r\n\r\n术语：DeepSeek\r?\n第二行/)
+    const customChat = JSON.parse(requests[4].body.toString('utf8'))
     assert.equal(customChat.messages[0].content, '自定义系统\n提示')
     assert.equal(customChat.messages[1].content, '标题=Test video\n字幕=[0 - 1.4]: 第一句。\n[1.4 - 2.8]: 第二句。')
+    const customChapterChat = JSON.parse(requests[5].body.toString('utf8'))
+    assert.equal(customChapterChat.model, customChat.model)
+    assert.equal(customChapterChat.messages[0].content, '自定义章节系统\n提示')
+    assert.equal(customChapterChat.messages[1].content, customChat.messages[1].content)
     const deleted = await (await fetch(`${app.url}/api/delete`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -873,7 +888,7 @@ test('MOSS-Transcribe-Diarize output becomes unified [start - end] lines and spe
       const payload = JSON.parse(body.toString('utf8'))
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ choices: [{ message: { content: payload.stream
-        ? '内容总结。'
+        ? payload.messages?.[0]?.content.includes('章节') ? '## 第一章\nMOSS 章节要点。' : '内容总结。'
         : '[1] 大家好，这里是电台。\n[2] 今天为大家带来朗诵的选手是\n[3] 大家好' } }] }))
       return
     }
@@ -935,6 +950,10 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
       '[3.11 - 5.82]: [S01] 今天为大家带来朗诵的选手是',
       '[12.35 - 13.22]: [S02] 大家好',
     ].join('\n'))
+    const chapterChat = JSON.parse(requests[2].body.toString('utf8'))
+    assert.equal(chapterChat.model, chat.model)
+    assert.match(chapterChat.messages[0].content, /视频章节总结助手/)
+    assert.equal(chapterChat.messages[1].content, chat.messages[1].content)
     const saved = await (await fetch(`${app.url}/api/videos/audio-moss/summary`)).json()
     assert.deepEqual(saved.subtitles, [
       { start: 0.06, end: 3.04, text: '[S01] 大家好，这里是Soul Sense TW电台' },
@@ -942,6 +961,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
       { start: 12.35, end: 13.22, text: '[S02] 大家好' },
     ])
     assert.equal(saved.asrModel, 'MOSS-Transcribe-Diarize')
+    assert.equal(saved.chapterSummary, '## 第一章\nMOSS 章节要点。')
 
     // Dubbing reuses the saved subtitles, so the speaker labels must be stripped before translation and speech.
     const dub = await fetch(`${app.url}/api/videos/audio-moss/dub`, { method: 'POST' })
@@ -950,7 +970,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal(dubEvents.at(-1).type, 'done')
     assert.equal(dubEvents.at(-1).audio.id, 'dub-audio-moss')
     assert.equal(requests.filter(request => request.url === '/v1/audio/transcriptions').length, 1, 'saved subtitles skip ASR')
-    const translation = JSON.parse(requests[2].body.toString('utf8'))
+    const translation = JSON.parse(requests[3].body.toString('utf8'))
     assert.equal(translation.messages[1].content, '[1] 大家好，这里是Soul Sense TW电台\n[2] 今天为大家带来朗诵的选手是\n[3] 大家好')
     const speechInputs = speechRequests().map(request => JSON.parse(request.body.toString('utf8')).input).sort()
     assert.deepEqual(speechInputs, ['大家好', '大家好，这里是电台。', '今天为大家带来朗诵的选手是'].sort())
@@ -1040,7 +1060,12 @@ test('Chinese dubbing reuses ASR subtitles, translates with chat fallback, synth
   }))
 
   const requests = []
-  const translations = ['[1] 你好，世界。\n[2] 这是一个测试。', '[1] 保存的第一句。']
+  const translations = [
+    '[1] 你好，世界。\n[2] 这是一个测试。',
+    '[1] 重新生成的第一句。\n[2] 重新生成的第二句。',
+    '[1] 衍生音频再次生成的第一句。\n[2] 衍生音频再次生成的第二句。',
+    '[1] 保存的第一句。',
+  ]
   const provider = createServer(async (req, res) => {
     const chunks = []
     for await (const chunk of req) chunks.push(chunk)
@@ -1183,6 +1208,33 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     assert.equal((await again.json()).existing, true)
     assert.equal(requests.length, 4)
 
+    // The UI explicitly refreshes an existing dub and replaces it without adding a duplicate record.
+    writeFileSync(dubbedFile, 'OLD-DUB')
+    const refreshedEvents = await readEvents(await fetch(`${app.url}/api/videos/audio-a/dub?refresh=1`, { method: 'POST' }))
+    assert.equal(refreshedEvents.at(-1).type, 'done')
+    assert.equal(refreshedEvents.at(-1).existing, false)
+    assert.equal(refreshedEvents.at(-1).audio.id, 'dub-audio-a')
+    assert.equal(requests.length, 8, 'refreshing runs translation and speech synthesis again')
+    assert.equal(readFileSync(dubbedFile, 'utf8'), 'FAKE-EXTRACTED-MP3')
+    assert.deepEqual(JSON.parse(readFileSync(chineseSummaryFile, 'utf8')).subtitles.map(segment => segment.text), [
+      '重新生成的第一句。', '重新生成的第二句。',
+    ])
+    const refreshedLibrary = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.equal(refreshedLibrary.videos.filter(video => video.id === 'dub-audio-a').length, 1)
+
+    // Refreshing the derived item itself also replaces it from the original source.
+    const derivedEvents = await readEvents(await fetch(`${app.url}/api/videos/dub-audio-a/dub?refresh=1`, { method: 'POST' }))
+    assert.equal(derivedEvents.at(-1).type, 'done')
+    assert.equal(derivedEvents.at(-1).audio.id, 'dub-audio-a')
+    assert.equal(requests.length, 12)
+    const derivedLibrary = await (await fetch(`${app.url}/api/videos`)).json()
+    assert.equal(derivedLibrary.videos.some(video => video.id === 'dub-dub-audio-a'), false)
+    assert.equal(derivedLibrary.videos.filter(video => video.id === 'dub-audio-a').length, 1)
+    assert.equal(JSON.parse(readFileSync(chineseSummaryFile, 'utf8')).sourceId, 'audio-a')
+    assert.deepEqual(JSON.parse(readFileSync(chineseSummaryFile, 'utf8')).subtitles.map(segment => segment.text), [
+      '衍生音频再次生成的第一句。', '衍生音频再次生成的第二句。',
+    ])
+
     app.app.options.translateBaseUrl = baseUrl
     app.app.options.translateApiKey = 'tr-key'
     app.app.options.translateModel = 'translator'
@@ -1190,7 +1242,7 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
     const savedEvents = await readEvents(await fetch(`${app.url}/api/videos/audio-b/dub`, { method: 'POST' }))
     assert.equal(savedEvents.at(-1).type, 'done')
     assert.equal(savedEvents.at(-1).audio.id, 'dub-audio-b')
-    assert.equal(requests.filter(request => request.url === '/v1/audio/transcriptions').length, 1, 'saved subtitles skip ASR')
+    assert.equal(requests.filter(request => request.url === '/v1/audio/transcriptions').length, 3, 'saved subtitles skip ASR after the explicit refreshes')
     const dedicated = requests[requests.length - 3]
     assert.equal(dedicated.url, '/v1/chat/completions')
     assert.equal(dedicated.headers.authorization, 'Bearer tr-key')

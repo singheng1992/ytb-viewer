@@ -21,7 +21,8 @@ services:
       CHAT_BASE_URL: ${CHAT_BASE_URL:-https://api.openai.com/v1}
       CHAT_API_KEY: ${CHAT_API_KEY:-}
       CHAT_MODEL: ${CHAT_MODEL:-gpt-4o-mini}
-      CHAT_SYSTEM_PROMPT: ${CHAT_SYSTEM_PROMPT:-你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。}
+      CHAT_SYSTEM_PROMPT: ${CHAT_SYSTEM_PROMPT-你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。}
+      CHAT_CHAPTER_SYSTEM_PROMPT: ${CHAT_CHAPTER_SYSTEM_PROMPT-你是视频章节总结助手。只依据用户提供的字幕，用简体中文按内容脉络划分章节并概括每章要点。每章以“## 章节标题”开头，标题下用简洁的一段文字总结；不要输出前言、结语或总摘要，不要编造字幕中没有的信息。}
       CHAT_USER_PROMPT: ${CHAT_USER_PROMPT:-视频标题：{{title}}\n\n字幕内容：\n{{transcript}}}
       TRANSLATE_BASE_URL: ${TRANSLATE_BASE_URL:-}
       TRANSLATE_API_KEY: ${TRANSLATE_API_KEY:-}

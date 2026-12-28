@@ -161,6 +161,7 @@ function bootApp(savedLanguage = null, {
   jobs = null,
   videos = null,
   dubEvents = null,
+  summaryEvents = null,
   playerSummary = null,
   settingsServer = {},
 } = {}) {
@@ -202,7 +203,7 @@ function bootApp(savedLanguage = null, {
           apiKeySet: true, apiKeyStored: false, overridden: [],
         },
         chat: {
-          values: { baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini', systemPrompt: '总结字幕', userPrompt: '{{title}}\n{{transcript}}' },
+          values: { baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini', systemPrompt: '总结字幕', chapterSystemPrompt: '按章节总结字幕', userPrompt: '{{title}}\n{{transcript}}' },
           apiKeySet: false, apiKeyStored: false, overridden: [],
         },
         translate: {
@@ -218,6 +219,8 @@ function bootApp(savedLanguage = null, {
   }
   const downloadRequests = []
   const playerSummaryRequests = []
+  const summaryRequests = []
+  const dubRequests = []
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -235,10 +238,11 @@ function bootApp(savedLanguage = null, {
     title: '',
     activeElement: null,
     getElementById(id) { return elements.get(id) || null },
-    querySelector(selector) {
-      if (selector === 'meta[name="description"]') return description
-      return null
-    },
+      querySelector(selector) {
+        if (selector === 'meta[name="description"]') return description
+        if (selector === '[data-action="summarize-current"]') return elements.get('summarize-current-button') || null
+        return null
+      },
     querySelectorAll() { return [] },
     addEventListener(type, handler) { listeners[type] = handler },
   }
@@ -392,29 +396,19 @@ function bootApp(savedLanguage = null, {
         playerSummaryRequests.push(decodeURIComponent(playerSummaryMatch[1]))
         return respond(playerSummary)
       }
+      if (method === 'POST' && playerSummaryMatch && summaryEvents !== null) {
+        summaryRequests.push(decodeURIComponent(playerSummaryMatch[1]))
+        return ndjsonStream(summaryEvents)
+      }
       if (method === 'POST' && /^\/api\/jobs\/[^/]+\/dismiss$/.test(url)) {
         return respond({ dismissed: true })
       }
       if (url === '/api/jobs' && jobs !== null) return respond({ jobs })
       if (url === '/api/videos' && videos !== null) return respond({ videos })
-      if (method === 'POST' && /^\/api\/videos\/[^/]+\/dub$/.test(url) && dubEvents !== null) {
-        // The dubbing endpoint streams NDJSON progress events.
-        const chunks = dubEvents.map(event => new TextEncoder().encode(`${JSON.stringify(event)}\n`))
-        let index = 0
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          headers: { get: name => (name === 'content-type' ? 'application/x-ndjson; charset=utf-8' : null) },
-          body: {
-            getReader: () => ({
-              // One chunk per macrotask, so a test can observe the panel between phases.
-              read: async () => {
-                await new Promise(resolve => setImmediate(resolve))
-                return index < chunks.length ? { done: false, value: chunks[index++] } : { done: true, value: undefined }
-              },
-            }),
-          },
-        })
+      const dubMatch = /^\/api\/videos\/([^/]+)\/dub(\?refresh=1)?$/.exec(url)
+      if (method === 'POST' && dubMatch && dubEvents !== null) {
+        dubRequests.push({ id: decodeURIComponent(dubMatch[1]), refresh: dubMatch[2] === '?refresh=1' })
+        return ndjsonStream(dubEvents)
       }
       return new Promise(() => {})
     },
@@ -433,7 +427,27 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests, summaryRequests, dubRequests }
+}
+
+// The summary and dubbing endpoints stream NDJSON progress events.
+function ndjsonStream(events) {
+  const chunks = events.map(event => new TextEncoder().encode(`${JSON.stringify(event)}\n`))
+  let index = 0
+  return Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: { get: name => (name === 'content-type' ? 'application/x-ndjson; charset=utf-8' : null) },
+    body: {
+      getReader: () => ({
+        // One chunk per macrotask, so a test can observe the panel between phases.
+        read: async () => {
+          await new Promise(resolve => setImmediate(resolve))
+          return index < chunks.length ? { done: false, value: chunks[index++] } : { done: true, value: undefined }
+        },
+      }),
+    },
+  })
 }
 
 async function settle() {
@@ -1505,6 +1519,23 @@ test('translation tests include unsaved chat fallbacks and chat edits invalidate
   assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
 })
 
+test('chapter system prompt is edited and saved independently within the shared chat model settings', async () => {
+  const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs })
+  const { elements, settingsApi } = booted
+  await settle()
+  clickSettingsSection(booted, 'models')
+  assert.match(elements.get('content').innerHTML, /for="settings-chat-chapterSystemPrompt">章节总结系统提示词<\/label>/)
+  assert.match(elements.get('content').innerHTML, /id="settings-chat-chapterSystemPrompt"[^>]*>按章节总结字幕<\/textarea>/)
+  setSettingsInput(booted, 'chat', 'chapterSystemPrompt', '按内容脉络生成独立章节', true)
+  submitSettings(booted)
+  await settle()
+  const saved = settingsApi.requests.find(request => request.method === 'PUT')
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), {
+    models: { chat: { chapterSystemPrompt: '按内容脉络生成独立章节' } },
+  })
+})
+
 test('saving a changed model is not blocked by invalid unchanged provider defaults', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const snapshot = {
@@ -1547,12 +1578,13 @@ test('download tab badge counts only queued and running jobs', async () => {
   assert.equal(idle.elements.get('download-count').textContent, '')
 })
 
-test('library cards badge only recognized audio, or the one being recognized', async () => {
+test('library cards badge recognized audio and video, dubbed audio, or the one being recognized', async () => {
   const video = (id, type, hasSummary) => ({
     id, type, hasSummary, title: `Item ${id}`, createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false,
   })
   const videos = [
     video('v1', 'video', false),
+    video('v2', 'video', true),
     video('a1', 'audio', true),
     video('a2', 'audio', false),
     { ...video('dub-a1', 'audio', true), dubbed: true },
@@ -1571,7 +1603,8 @@ test('library cards badge only recognized audio, or the one being recognized', a
   clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
   const videoHtml = booted.elements.get('content').innerHTML
   assert.match(videoHtml, /id="library-tab-video"[^]*?aria-selected="true"/)
-  assert.doesNotMatch(videoHtml, /cover-badge/)
+  assert.equal(videoHtml.match(/class="cover-badge/g)?.length, 1)
+  assert.match(videoHtml, /cover-badge cover-badge-recognized">[^]*?已识别/)
 
   clickDataAction(booted, { action: 'library-type', libraryType: 'audio' })
   booted.listeners.click({ target: booted.elements.get('language-toggle') })
@@ -1581,10 +1614,72 @@ test('library cards badge only recognized audio, or the one being recognized', a
   assert.match(englishHtml, /data-action="upload-selected"[\s\S]*?Sync to cloud/)
 })
 
-test('library plays inline and switches subtitle, summary, chapter, and mind-map tabs without rebuilding the player', async () => {
+test('recognized videos and audio can regenerate summaries and Chinese dubbing with clock-style timestamps', async () => {
+  for (const [libraryType, id] of [['video', 'v1'], ['audio', 'a1']]) {
+    const videos = [
+      { id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: true },
+      { id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: true },
+    ]
+    const saved = {
+      subtitles: [{ start: 72.06, end: 74.08, text: 'Already recognized' }],
+      summary: 'Saved summary',
+    }
+    const summaryEvents = [
+      { type: 'status', phase: 'transcribing' },
+      { type: 'subtitle', start: 72.06, end: 74.08, text: 'Recognized again' },
+      { type: 'status', phase: 'summarizing' },
+      { type: 'summary_delta', delta: 'Regenerated summary' },
+      { type: 'status', phase: 'chapters' },
+      { type: 'chapter_delta', delta: '## 第一章\n独立章节总结' },
+      { type: 'done', updatedAt: '2026-01-03T00:00:00.000Z' },
+    ]
+    const dubbed = {
+      id: `dub-${id}`, type: 'audio', title: `${id}（中文配音）`, createdAt: '2026-01-03T00:00:00.000Z',
+      size: 2048, hasThumbnail: false, hasSummary: true, dubbed: true,
+    }
+    const dubEvents = [
+      { type: 'status', phase: 'transcribing' },
+      { type: 'subtitle', start: 72.06, end: 74.08, text: 'Already recognized' },
+      { type: 'status', phase: 'translating' },
+      { type: 'translation', index: 0, text: '已重新配音' },
+      { type: 'status', phase: 'synthesizing', total: 1 },
+      { type: 'speech', done: 1, total: 1 },
+      { type: 'status', phase: 'assembling' },
+      { type: 'done', audio: dubbed, existing: false },
+    ]
+    const savedTabs = JSON.stringify({ tab: 'library', libraryType, searchType: 'all' })
+    const booted = bootApp(null, { savedTabs, videos, playerSummary: saved, summaryEvents, dubEvents })
+    await settle()
+    const checkbox = new FakeInputElement()
+    checkbox.dataset = { select: 'video', videoId: id }
+    checkbox.checked = true
+    booted.listeners.change({ target: checkbox })
+    await settle()
+    const selectedHtml = booted.elements.get('content').innerHTML
+    assert.doesNotMatch(selectedHtml, /data-action="summarize-selected"[^>]* disabled/)
+    assert.doesNotMatch(selectedHtml, /data-action="dub-selected"[^>]* disabled/)
+    assert.match(selectedHtml, /subtitle-time">\[00:01:12 - 00:01:14\]:<\/span><span>Already recognized/)
+    assert.doesNotMatch(selectedHtml, /\[72\.06 - 74\.08\]/)
+
+    clickDataAction(booted, { action: 'summarize-selected' })
+    for (let round = 0; round < 12; round += 1) await settle()
+    assert.deepEqual(booted.summaryRequests, [id])
+    assert.match(booted.elements.get('content').innerHTML, /Regenerated summary/)
+    assert.match(booted.elements.get('content').innerHTML, /字幕、内容总结与章节总结已保存/)
+
+    videos.push(dubbed)
+    clickDataAction(booted, { action: 'dub-selected' })
+    for (let round = 0; round < 16; round += 1) await settle()
+    assert.deepEqual(booted.dubRequests, [{ id, refresh: true }])
+    assert.match(booted.elements.get('notice-area').innerHTML, /已生成中文配音/)
+  }
+})
+
+test('library player shows only the playing item with media above the analysis, defaults to subtitles, and switches tabs without rebuilding the player', async () => {
   const videos = [{
     id: 'a1', type: 'audio', title: 'Episode <One>', createdAt: '2026-01-01T00:00:00.000Z',
-    size: 1024, duration: 60, hasThumbnail: false, hasSummary: true,
+    size: 1024, duration: 60, hasThumbnail: true, hasSummary: true,
+    url: 'https://www.youtube.com/watch?v=original-a1',
   }]
   const playerSummary = {
     subtitles: [
@@ -1592,6 +1687,7 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
       { start: 4, end: 8, text: 'Second point' },
     ],
     summary: '## 核心摘要\n- 第一点\n- 第二点\n- 第三点\n- 第四点\n\n## 行动计划\n继续探索。',
+    chapterSummary: '## 独立第一章\n这是单独生成的章节内容。\n\n## 独立第二章\n第二章内容。',
   }
   const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
   const booted = bootApp(null, { savedTabs, videos, playerSummary })
@@ -1599,23 +1695,34 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   await settle()
   assert.match(elements.get('content').innerHTML, /class="library-workspace"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /library-detail-column/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /class="player-view"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
 
   clickDataAction(booted, { action: 'play', videoId: 'a1' })
   const panel = mountPlayerAnalysis(booted)
   const workspaceHtml = elements.get('content').innerHTML
+  // The detail page replaces the list and toolbar: media first, analysis modules underneath.
+  assert.match(workspaceHtml, /class="player-view"/)
+  assert.match(workspaceHtml, /返回库存/)
+  assert.doesNotMatch(workspaceHtml, /class="library-list"/)
+  assert.doesNotMatch(workspaceHtml, /data-action="summarize-selected"/)
   assert.match(workspaceHtml, /<audio[\s\S]*?id="player-video"/)
-  assert.match(workspaceHtml, /library-list[\s\S]*?Episode &lt;One&gt;/)
+  assert.doesNotMatch(workspaceHtml, /class="audio-poster"/)
+  assert.match(workspaceHtml, /原视频链接：<\/span><a href="https:\/\/www\.youtube\.com\/watch\?v=original-a1" target="_blank" rel="noopener noreferrer">https:\/\/www\.youtube\.com\/watch\?v=original-a1<\/a>/)
+  assert.ok(workspaceHtml.indexOf('id="player-video"') < workspaceHtml.indexOf('player-analysis-workspace'))
   assert.match(workspaceHtml, /player-section-subtitles[\s\S]*?时间戳字幕/)
+  assert.match(workspaceHtml, /id="player-section-subtitles"[^>]*aria-selected="true"/, 'timestamped subtitles are the default tab')
+  assert.match(workspaceHtml, /id="player-section-summary"[^>]*aria-selected="false"/)
   await settle()
   assert.deepEqual(playerSummaryRequests, ['a1'])
-  assert.match(panel.innerHTML, /id="player-summary-output"/)
-  assert.match(panel.innerHTML, /核心摘要/)
+  assert.match(panel.innerHTML, /data-action="seek-subtitle" data-seconds="0"/, 'the subtitle list is shown without switching tabs')
+  assert.match(panel.innerHTML, /Opening &lt;unsafe&gt;/)
 
   booted.listeners.click({ target: elements.get('player-section-chapters') })
   assert.match(panel.innerHTML, /class="player-chapters"/)
-  assert.match(panel.innerHTML, /行动计划/)
+  assert.match(panel.innerHTML, /独立第一章/)
+  assert.match(panel.innerHTML, /这是单独生成的章节内容。/)
+  assert.doesNotMatch(panel.innerHTML, /行动计划/)
   assert.equal(elements.get('content').innerHTML, workspaceHtml, 'tab switches do not replace the media element')
 
   booted.listeners.click({ target: elements.get('player-section-mindmap') })
@@ -1626,9 +1733,9 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   booted.listeners.click({ target: elements.get('player-section-subtitles') })
   assert.match(panel.innerHTML, /data-action="seek-subtitle" data-seconds="4"/)
   assert.match(panel.innerHTML, /Opening &lt;unsafe&gt;/)
-  // Subtitle lines use the unified "[start - end]:" layout with at most two decimals.
-  assert.match(panel.innerHTML, /player-subtitle-time">\[0 - 4\]:<\/span><span>Opening &lt;unsafe&gt;/)
-  assert.match(panel.innerHTML, /player-subtitle-time">\[4 - 8\]:<\/span><span>Second point/)
+  // Subtitle lines use hours, minutes, and seconds while retaining precise seek offsets.
+  assert.match(panel.innerHTML, /player-subtitle-time">\[00:00:00 - 00:00:04\]:<\/span><span>Opening &lt;unsafe&gt;/)
+  assert.match(panel.innerHTML, /player-subtitle-time">\[00:00:04 - 00:00:08\]:<\/span><span>Second point/)
   const media = new FakeMediaElement('player-video')
   media.currentTime = 0
   let playCalls = 0
@@ -1642,9 +1749,74 @@ test('library plays inline and switches subtitle, summary, chapter, and mind-map
   assert.match(panel.innerHTML, /id="player-summary-output"/)
   assert.equal(elements.get('player-section-summary').attributes['aria-selected'], 'true')
   clickDataAction(booted, { action: 'back' })
-  assert.doesNotMatch(elements.get('content').innerHTML, /id="player-video"/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /library-detail-column/)
+  const closedHtml = elements.get('content').innerHTML
+  assert.doesNotMatch(closedHtml, /id="player-video"/)
+  assert.doesNotMatch(closedHtml, /player-analysis-workspace/)
+  assert.doesNotMatch(closedHtml, /class="player-view"/)
+  assert.match(closedHtml, /library-list[\s\S]*?Episode &lt;One&gt;/, 'closing the player brings the list back')
+  assert.match(closedHtml, /data-action="summarize-selected"/)
+})
+
+test('library and search player summary failures refresh status and re-enable generation without rebuilding the media', async () => {
+  for (const tab of ['library', 'search']) {
+    const videos = [{
+      id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z',
+      size: 1024, hasThumbnail: false, hasSummary: false,
+    }]
+    const summaryEvents = [
+      { type: 'status', phase: 'transcribing' },
+      { type: 'subtitle', start: 0, end: 1, text: 'Subtitle' },
+      { type: 'status', phase: 'summarizing' },
+      { type: 'summary_delta', delta: 'Partial summary' },
+      { type: 'error', error: { code: 'chat_failed', detail: null } },
+    ]
+    const savedTabs = JSON.stringify({ tab, libraryType: 'audio', searchType: 'all' })
+    const booted = bootApp(null, { savedTabs, videos, summaryEvents })
+    const { elements } = booted
+    await settle()
+    clickDataAction(booted, { action: 'play', videoId: 'a1' })
+    mountPlayerAnalysis(booted)
+    elements.set('player-video', new FakeMediaElement('player-video'))
+    const status = new FakeElement('summary-status')
+    const error = new FakeElement('summary-error')
+    const generate = new FakeElement('summarize-current-button')
+    elements.set(status.id, status)
+    elements.set(error.id, error)
+    elements.set(generate.id, generate)
+    clickDataAction(booted, { action: 'summarize-current' })
+    assert.match(elements.get('content').innerHTML, /class="summary-panel"/)
+    for (let round = 0; round < 10; round += 1) await settle()
+    assert.deepEqual(booted.summaryRequests, ['a1'])
+    assert.match(status.innerHTML, /处理未完成/)
+    assert.doesNotMatch(status.innerHTML, /spinner/)
+    assert.equal(error.hidden, false)
+    assert.match(error.textContent, /内容总结失败/)
+    assert.equal(generate.disabled, false)
+  }
+})
+
+test('subtitle auto-scroll moves the subtitle container to reveal the active line', () => {
+  const functionSource = /function scrollPlayerSubtitle\(container, line\) \{[\s\S]*?\n  \}/.exec(appSource)[0]
+  const scrollPlayerSubtitle = new Function('window', `${functionSource}; return scrollPlayerSubtitle`)({
+    matchMedia: () => ({ matches: false }),
+  })
+  const calls = []
+  const container = {
+    scrollTop: 40,
+    clientHeight: 200,
+    getBoundingClientRect: () => ({ top: 100, bottom: 500 }),
+    scrollTo(options) { calls.push(options); this.scrollTop = options.top },
+  }
+  const activeLine = {
+    getBoundingClientRect: () => ({ top: 520, bottom: 560, height: 40 }),
+  }
+  scrollPlayerSubtitle(container, activeLine)
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)), [{ top: 380, behavior: 'smooth' }])
+  assert.equal(container.scrollTop, 380)
+
+  const visibleLine = { getBoundingClientRect: () => ({ top: 200, bottom: 240, height: 40 }) }
+  scrollPlayerSubtitle(container, visibleLine)
+  assert.equal(calls.length, 1, 'an already visible subtitle does not jump unnecessarily')
 })
 
 test('video and audio lists reveal all detail tabs only after selection, including the search detail page', async () => {
@@ -1664,15 +1836,21 @@ test('video and audio lists reveal all detail tabs only after selection, includi
   assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
 
   clickDataAction(booted, { action: 'play', videoId: 'v1' })
-  mountPlayerAnalysis(booted)
+  const videoPanel = mountPlayerAnalysis(booted)
   await settle()
   const videoHtml = elements.get('content').innerHTML
   assert.match(videoHtml, /<video[\s\S]*?id="player-video"/)
   for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(videoHtml, new RegExp(label))
-  assert.match(videoHtml, /class="library-workspace has-player"/)
+  assert.match(videoHtml, /class="player-view"/)
+  assert.doesNotMatch(videoHtml, /class="library-list"/)
+  assert.match(videoHtml, /id="player-section-subtitles"[^>]*aria-selected="true"/)
+  booted.listeners.click({ target: elements.get('player-section-chapters') })
+  assert.match(videoPanel.innerHTML, /class="player-chapters"/)
+  assert.match(videoPanel.innerHTML, /内容摘要。/, 'legacy summaries still derive chapters when no independent result exists')
 
   clickDataAction(booted, { action: 'back' })
   assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
+  assert.match(elements.get('content').innerHTML, /library-list[\s\S]*?Video one/)
   clickDataAction(booted, { action: 'library-type', libraryType: 'audio' })
   assert.match(elements.get('content').innerHTML, /library-list[\s\S]*?Audio one/)
   assert.doesNotMatch(elements.get('content').innerHTML, /player-analysis-workspace/)
@@ -1682,6 +1860,7 @@ test('video and audio lists reveal all detail tabs only after selection, includi
   const audioHtml = elements.get('content').innerHTML
   assert.match(audioHtml, /<audio[\s\S]*?id="player-video"/)
   for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(audioHtml, new RegExp(label))
+  assert.doesNotMatch(audioHtml, /class="library-list"/)
 
   clickMainTab(booted, 'search')
   clickDataAction(booted, { action: 'play', videoId: 'v1' })

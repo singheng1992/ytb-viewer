@@ -11,7 +11,7 @@
   const PLAYER_SECTION_ORDER = Object.freeze(['subtitles', 'summary', 'chapters', 'mindmap'])
   const SETTINGS_FIELDS = Object.freeze({
     asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'userPrompt'],
+    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt'],
     translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
@@ -28,7 +28,7 @@
   })
   const SETTINGS_FIELD_LIMITS = Object.freeze({
     provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-    prompt: 8192, systemPrompt: 8192, userPrompt: 8192,
+    prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, userPrompt: 8192,
     stylePrompt: 8192,
   })
   const TTS_PROVIDER_PRESETS = Object.freeze({
@@ -181,7 +181,8 @@
     dubRun: 0,
     playerSubtitles: [],
     playerSummaryText: '',
-    playerSection: 'summary',
+    playerChapterSummary: '',
+    playerSection: 'subtitles',
     playerSummaryStatus: 'idle',
     playerSummaryError: null,
     playerSummaryRun: 0,
@@ -476,7 +477,7 @@
   }
 
   function summaryBusy() {
-    return ['loading', 'transcribing', 'summarizing'].includes(state.summary?.phase)
+    return ['loading', 'transcribing', 'summarizing', 'chapters'].includes(state.summary?.phase)
   }
 
   function dubBusy() {
@@ -1432,7 +1433,7 @@
     const id = `settings-${model}-${field}`
     const value = state.settings.drafts[model][field]
     const secret = field === 'apiKey'
-    const multiline = field === 'prompt' || field === 'systemPrompt' || field === 'userPrompt' || field === 'stylePrompt'
+    const multiline = ['prompt', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt', 'stylePrompt'].includes(field)
     const examples = { chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
     const ttsProvider = model === 'tts' ? state.settings.drafts.tts.provider : null
     let placeholder = ''
@@ -2091,7 +2092,22 @@
     }
     const selectedCount = selectedLibraryIds().length
     const playing = items.find(video => video.id === state.playingId) ?? null
-    const summarizing = state.libraryType === 'audio' && summaryBusy()
+    const summaryPanel = state.summary && items.some(video => video.id === state.summary.id && (!playing || video.id === playing.id))
+      ? renderSummaryPanel()
+      : ''
+    const dubPanel = state.dub && items.some(video => video.id === state.dub.id && (!playing || video.id === playing.id))
+      ? renderDubPanel()
+      : ''
+    // The detail page shows only the playing item: media on top, analysis modules below.
+    if (playing) {
+      return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
+        ${errorBanner}
+        ${renderPlayer(playing)}
+        ${summaryPanel}
+        ${dubPanel}
+      `)
+    }
+    const summarizing = summaryBusy()
     const converting = state.libraryType === 'video' && state.convertingId !== null
     const dubbing = dubBusy()
     const confirm = state.confirmDelete
@@ -2152,17 +2168,15 @@
               ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || converting || dubbing ? 'disabled' : ''}
             >${converting ? escapeHtml(t('library.converting')) : escapeHtml(t('library.convert'))}</button>
           ` : ''}
-          ${state.libraryType === 'audio' ? `
-            <button
-              type="button"
-              class="btn btn-secondary btn-small"
-              data-action="summarize-selected"
-              data-focus="summarize-selected"
-              title="${escapeHtml(t('library.recognitionTitle'))}"
-              aria-busy="${summarizing ? 'true' : 'false'}"
-              ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || dubbing ? 'disabled' : ''}
-            >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : escapeHtml(t('library.recognition'))}</button>
-          ` : ''}
+          <button
+            type="button"
+            class="btn btn-secondary btn-small"
+            data-action="summarize-selected"
+            data-focus="summarize-selected"
+            title="${escapeHtml(t('library.recognitionTitle'))}"
+            aria-busy="${summarizing ? 'true' : 'false'}"
+            ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || dubbing ? 'disabled' : ''}
+          >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : state.summary?.phase === 'chapters' ? escapeHtml(t('library.chaptersShort')) : escapeHtml(t('library.recognition'))}</button>
           <button
             type="button"
             class="btn btn-secondary btn-small"
@@ -2182,29 +2196,35 @@
         </div>
       </div>
       ${confirm}
-      <div class="library-workspace${playing ? ' has-player' : ''}">
-        <div class="library-list-column">
-          ${playing ? renderMediaPlayer(playing, true) : ''}
-          <div class="library-list">${items.map(renderVideoCard).join('')}</div>
-        </div>
-        ${playing ? `<aside class="library-detail-column" aria-label="${escapeHtml(t('player.analysisLabel'))}">${renderPlayerAnalysis(playing)}</aside>` : ''}
+      <div class="library-workspace">
+        <div class="library-list">${items.map(renderVideoCard).join('')}</div>
       </div>
-      ${state.summary && items.some(video => video.id === state.summary.id) ? renderSummaryPanel() : ''}
-      ${state.dub && items.some(video => video.id === state.dub.id) ? renderDubPanel() : ''}
+      ${summaryPanel}
+      ${dubPanel}
     `)
   }
 
-  // Same layout as the server transcript, "[start - end]:", with at most two decimals.
+  function subtitleClock(seconds) {
+    if (!Number.isFinite(seconds)) return ''
+    const total = Math.round(Math.max(0, seconds))
+    const hours = Math.floor(total / 3600)
+    const minutes = Math.floor((total % 3600) / 60)
+    const remainder = total % 60
+    return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+  }
+
   function subtitleStamp(start, end) {
     if (!Number.isFinite(start) || !Number.isFinite(end)) return ''
-    const stamp = seconds => String(Number(Math.max(0, seconds).toFixed(2)))
-    return `[${stamp(start)} - ${stamp(end)}]:`
+    return `[${subtitleClock(start)} - ${subtitleClock(end)}]:`
   }
 
   function renderMediaTab() {
     if (state.tab === 'search' && state.playingId !== null) {
       const playing = state.videos.find(video => video.id === state.playingId)
-      if (playing) return renderPlayer(playing)
+      if (playing) {
+        const summaryPanel = state.summary?.id === playing.id ? renderSummaryPanel() : ''
+        return `${renderPlayer(playing)}${summaryPanel}`
+      }
     }
     return state.tab === 'search' ? renderSearchTab() : renderLibraryTab()
   }
@@ -2361,7 +2381,7 @@
   function renderSearchMatch(result, match, index) {
     const id = result.id
     const subtitle = match.field === 'subtitle'
-    const time = subtitle && Number.isFinite(match.start) ? subtitleTime(match.start) : ''
+    const time = subtitle && Number.isFinite(match.start) ? subtitleClock(match.start) : ''
     const action = subtitle ? (time ? t('search.playFrom', { time }) : t('common.play')) : t('search.viewSummary')
     return `
       <li>
@@ -2403,17 +2423,19 @@
     return t('summary.noSummary')
   }
 
+  function summaryStatusText(summary) {
+    if (summary.phase === 'transcribing') return t('summary.statusTranscribing')
+    if (summary.phase === 'summarizing') return t('summary.statusSummarizing')
+    if (summary.phase === 'chapters') return t('summary.statusChapters')
+    if (summary.phase === 'loading') return t('summary.statusLoading')
+    return summary.phase === 'done' ? t('summary.statusDone') : t('summary.statusIncomplete')
+  }
+
   function renderSummaryPanel() {
     const summary = state.summary
-    if (!summary || state.libraryType !== 'audio') return ''
+    if (!summary) return ''
     const busy = summaryBusy()
-    const status = summary.phase === 'transcribing'
-      ? t('summary.statusTranscribing')
-      : summary.phase === 'summarizing'
-        ? t('summary.statusSummarizing')
-        : summary.phase === 'loading'
-          ? t('summary.statusLoading')
-          : summary.phase === 'done' ? t('summary.statusDone') : t('summary.statusIncomplete')
+    const status = summaryStatusText(summary)
     return `
       <section class="summary-panel" data-focus="summary-panel" tabindex="-1" aria-labelledby="summary-panel-title">
         <div class="summary-head">
@@ -2423,11 +2445,11 @@
           </div>
           <button type="button" class="btn btn-ghost btn-small" data-action="close-summary" data-focus="close-summary">${escapeHtml(t('common.close'))}</button>
         </div>
-        <p class="summary-status" role="status">
+        <p class="summary-status" id="summary-status" role="status">
           ${busy ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}
-          <span>${escapeHtml(status)}</span>
+          <span class="summary-status-text">${escapeHtml(status)}</span>
         </p>
-        ${summary.error ? `<p class="inline-error" role="alert">${escapeHtml(errorText(summary.error))}</p>` : ''}
+        <p class="inline-error" id="summary-error" role="alert"${summary.error ? '' : ' hidden'}>${summary.error ? escapeHtml(errorText(summary.error)) : ''}</p>
         <div class="summary-results">
           <section class="summary-result" aria-labelledby="subtitle-title">
             <h3 id="subtitle-title">${escapeHtml(t('summary.subtitleTitle'))}</h3>
@@ -2443,7 +2465,19 @@
   }
 
   function updateSummaryStreamOutput() {
-    if (state.tab !== 'library' || state.libraryType !== 'audio' || !state.summary) return
+    if (!state.summary) return
+    const status = document.getElementById('summary-status')
+    if (status) {
+      const text = summaryStatusText(state.summary)
+      status.innerHTML = `${summaryBusy() ? '<span class="spinner spinner-small" aria-hidden="true"></span>' : ''}<span class="summary-status-text">${escapeHtml(text)}</span>`
+    }
+    const error = document.getElementById('summary-error')
+    if (error) {
+      error.hidden = !state.summary.error
+      error.textContent = state.summary.error ? errorText(state.summary.error) : ''
+    }
+    const generate = document.querySelector('[data-action="summarize-current"]')
+    if (generate) generate.disabled = summaryBusy()
     const subtitles = document.getElementById('subtitle-output')
     if (subtitles) {
       subtitles.innerHTML = renderSubtitles(state.summary)
@@ -2455,6 +2489,11 @@
       output.classList.toggle('summary-placeholder', !state.summary.summary)
       output.scrollTop = output.scrollHeight
     }
+  }
+
+  function updateSummaryView() {
+    if (playerMounted()) updateSummaryStreamOutput()
+    else renderBackground()
   }
 
   function dubStatusText(dub) {
@@ -2545,6 +2584,7 @@
     state.playerSummaryRun += 1
     state.playerSubtitles = []
     state.playerSummaryText = ''
+    state.playerChapterSummary = ''
     state.playerSummaryStatus = 'idle'
     state.playerSummaryError = null
     state.playerActiveSubtitle = -1
@@ -2553,12 +2593,24 @@
 
   function renderPlayerSubtitleContent() {
     if (state.playerSummaryStatus === 'loading') return `<p class="summary-placeholder">${escapeHtml(t('player.subtitleLoading'))}</p>`
-    if (state.playerSummaryStatus === 'empty') return `<p class="summary-placeholder">${escapeHtml(t('player.noSavedSubtitles'))}</p>`
+    if (state.playerSummaryStatus === 'empty') {
+      return `
+        <div class="player-section-empty">
+          <p>${escapeHtml(t('player.noSavedSubtitles'))}</p>
+          ${renderGenerateSummaryButton()}
+        </div>
+      `
+    }
     if (state.playerSummaryStatus === 'error') {
       return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
     }
     if (state.playerSummaryStatus !== 'ready' || state.playerSubtitles.length === 0) {
-      return `<p class="summary-placeholder">${escapeHtml(t('player.noSubtitles'))}</p>`
+      return `
+        <div class="player-section-empty">
+          <p>${escapeHtml(t('player.noSavedSubtitles'))}</p>
+          ${renderGenerateSummaryButton()}
+        </div>
+      `
     }
     return state.playerSubtitles.map((segment, index) => {
       const active = index === state.playerActiveSubtitle
@@ -2588,8 +2640,8 @@
     }).join('\n')
   }
 
-  function playerSummarySections() {
-    const source = state.playerSummaryText.replace(/\r\n?/g, '\n').trim()
+  function playerSummarySections(value = state.playerSummaryText) {
+    const source = value.replace(/\r\n?/g, '\n').trim()
     if (!source) return []
     const lines = source.split('\n')
     if (!lines.some(line => /^#{1,6}\s+\S/.test(line))) {
@@ -2617,20 +2669,25 @@
     return sections
   }
 
-  function renderPlayerSummaryEmpty(video) {
-    const canGenerate = video.type === 'audio'
+  // Both videos and audio can be recognized from the player, so the shortcut is always offered.
+  function renderGenerateSummaryButton() {
+    return `<button type="button" class="btn btn-primary btn-small" data-action="summarize-current" data-focus="summarize-current"${summaryBusy() ? ' disabled' : ''}>${escapeHtml(t('player.generateSummary'))}</button>`
+  }
+
+  function renderPlayerSummaryEmpty() {
     return `
       <div class="player-section-empty">
         <span class="state-icon">${ICONS.summary}</span>
         <h3>${escapeHtml(t('player.noAnalysisTitle'))}</h3>
         <p>${escapeHtml(t('player.noAnalysisBody'))}</p>
-        ${canGenerate ? `<button type="button" class="btn btn-primary btn-small" data-action="summarize-current" data-focus="summarize-current"${summaryBusy() ? ' disabled' : ''}>${escapeHtml(t('player.generateSummary'))}</button>` : ''}
+        ${renderGenerateSummaryButton()}
       </div>
     `
   }
 
   function renderPlayerChapters() {
-    const sections = playerSummarySections()
+    // Older results did not store chapters separately; keep their original derived view.
+    const sections = playerSummarySections(state.playerChapterSummary || state.playerSummaryText)
     return `
       <ol class="player-chapters">
         ${sections.map((section, index) => `
@@ -2683,7 +2740,7 @@
     if (state.playerSummaryStatus === 'error') {
       return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
     }
-    if (!state.playerSummaryText.trim()) return renderPlayerSummaryEmpty(video)
+    if (!state.playerSummaryText.trim()) return renderPlayerSummaryEmpty()
     if (section === 'chapters') return renderPlayerChapters()
     if (section === 'mindmap') return renderPlayerMindMap(video)
     return `<pre class="player-summary-output" id="player-summary-output">${escapeHtml(plainSummaryText(state.playerSummaryText))}</pre>`
@@ -2800,6 +2857,7 @@
           }))
         : []
       state.playerSummaryText = typeof saved.summary === 'string' ? saved.summary : ''
+      state.playerChapterSummary = typeof saved.chapterSummary === 'string' ? saved.chapterSummary : ''
       state.playerSummaryStatus = 'ready'
       updatePlayerSummaryPanel()
       if (state.pendingSummaryFocus) {
@@ -2814,10 +2872,19 @@
     }
   }
 
-  function renderMediaPlayer(video, inline = false) {
+  function renderMediaPlayer(video) {
     const audio = video.type === 'audio'
     const tag = audio ? 'audio' : 'video'
     const created = formatDateTime(video.createdAt)
+    let originalUrl = ''
+    if (audio && typeof video.url === 'string') {
+      try {
+        const parsed = new URL(video.url)
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') originalUrl = parsed.href
+      } catch {
+        // Invalid or missing source URLs are simply not shown.
+      }
+    }
     const poster = video.hasThumbnail
       ? ` poster="${escapeHtml(videoThumbnailUrl(video.id))}"`
       : ''
@@ -2827,14 +2894,8 @@
     if (video.channel) metaParts.push(`<span>${escapeHtml(video.channel)}</span>`)
     if (video.size !== null && video.size !== undefined) metaParts.push(`<span>${escapeHtml(formatBytes(video.size))}</span>`)
     return `
-      <div class="${inline ? 'inline-player' : 'player-media'}">
-        ${inline ? `
-          <button type="button" class="back-btn inline-player-close" data-action="back" data-focus="player-back">
-            ${ICONS.close}<span id="player-back-label">${escapeHtml(t('player.closeLibrary'))}</span>
-          </button>
-        ` : ''}
+      <div class="player-media">
         <div class="${audio ? 'audio-frame' : 'player-frame'}">
-          ${audio && video.hasThumbnail ? `<img class="audio-poster" src="${escapeHtml(videoThumbnailUrl(video.id))}" alt="" loading="lazy" decoding="async">` : ''}
           <${tag}
             id="player-video"
             class="${tag}"
@@ -2852,6 +2913,7 @@
           : ''}
         <h2 class="player-title">${escapeHtml(mediaTitle(video))}</h2>
         <p class="player-meta">${metaParts.join('')}</p>
+        ${originalUrl ? `<p class="player-original-link"><span id="player-original-link-label">${escapeHtml(t('player.originalVideoLink'))}</span><a href="${escapeHtml(originalUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(originalUrl)}</a></p>` : ''}
       </div>
     `
   }
@@ -2860,7 +2922,7 @@
     return `
       <div class="player-view">
         <button type="button" class="back-btn" data-action="back" data-focus="player-back">
-          ${ICONS.back}<span id="player-back-label">${escapeHtml(t('player.backSearch'))}</span>
+          ${ICONS.back}<span id="player-back-label">${escapeHtml(t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.backLibrary'))}</span>
         </button>
         ${renderMediaPlayer(video)}
         ${renderPlayerAnalysis(video)}
@@ -2872,7 +2934,7 @@
     const video = state.videos.find(candidate => candidate.id === state.playingId)
     if (!video) return
     const backLabel = document.getElementById('player-back-label')
-    if (backLabel) backLabel.textContent = t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.closeLibrary')
+    if (backLabel) backLabel.textContent = t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.backLibrary')
     const player = document.getElementById('player-video')
     if (player) player.setAttribute('aria-label', t('player.aria', { title: mediaTitle(video) }))
     const error = document.getElementById('player-error')
@@ -2883,6 +2945,8 @@
       created.textContent = t('media.createdAt', { date: formatted })
       created.title = formatted
     }
+    const originalLinkLabel = document.getElementById('player-original-link-label')
+    if (originalLinkLabel) originalLinkLabel.textContent = t('player.originalVideoLink')
     for (const button of document.querySelectorAll('[data-player-section]')) {
       button.textContent = t(`player.${button.dataset.playerSection}Tab`)
     }
@@ -3230,7 +3294,7 @@
   async function loadSavedSummary(id) {
     const ids = selectedLibraryIds()
     const video = state.videos.find(candidate => candidate.id === id)
-    if (state.libraryType !== 'audio' || summaryBusy() || ids.length !== 1 || ids[0] !== id || !video?.hasSummary) return
+    if (summaryBusy() || ids.length !== 1 || ids[0] !== id || !video?.hasSummary) return
     summaryController?.abort()
     const controller = new AbortController()
     summaryController = controller
@@ -3267,12 +3331,12 @@
 
   function maybeLoadSavedSummary() {
     const ids = selectedLibraryIds()
-    if (state.libraryType === 'audio' && ids.length === 1) void loadSavedSummary(ids[0])
+    if (ids.length === 1) void loadSavedSummary(ids[0])
   }
 
   async function summarizeSelected() {
     const ids = selectedLibraryIds()
-    if (state.libraryType !== 'audio' || summaryBusy() || state.uploadProgress || state.deleting
+    if (summaryBusy() || state.uploadProgress || state.deleting
       || state.confirmDelete || ids.length !== 1) return
     await startSummary(ids[0])
   }
@@ -3310,9 +3374,9 @@
       }
       await readSummaryStream(response, event => {
         if (state.summary?.run !== run || !event || typeof event !== 'object') return
-        if (event.type === 'status' && ['transcribing', 'summarizing'].includes(event.phase)) {
+        if (event.type === 'status' && ['transcribing', 'summarizing', 'chapters'].includes(event.phase)) {
           state.summary.phase = event.phase
-          renderBackground()
+          updateSummaryView()
           return
         }
         if (event.type === 'subtitle' && typeof event.text === 'string' && event.text.trim()) {
@@ -3333,7 +3397,7 @@
           failed = true
           state.summary.phase = 'error'
           state.summary.error = event.error && typeof event.error === 'object' ? event.error : { code: 'unknown' }
-          renderBackground()
+          updateSummaryView()
           return
         }
         if (event.type === 'done') {
@@ -3341,7 +3405,7 @@
           state.summary.phase = 'done'
           state.summary.updatedAt = typeof event.updatedAt === 'string' ? event.updatedAt : null
           state.videos = state.videos.map(video => video.id === id ? { ...video, hasSummary: true } : video)
-          renderBackground()
+          updateSummaryView()
           if (state.playingId === id) void loadPlayerSummary(id)
         }
       })
@@ -3350,7 +3414,7 @@
       if (state.summary?.run === run && !controller.signal.aborted) {
         state.summary.phase = 'error'
         state.summary.error = error && typeof error === 'object' ? error : { code: 'unknown' }
-        renderBackground()
+        updateSummaryView()
       }
     } finally {
       if (summaryController === controller) summaryController = null
@@ -3362,7 +3426,10 @@
     summaryController = null
     state.summaryRun += 1
     state.summary = null
-    render({ key: selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}` })
+    const focusKey = state.playingId !== null
+      ? 'summarize-current'
+      : selectedLibraryIds().length === 1 ? 'summarize-selected' : `library-type-${state.libraryType}`
+    render({ key: focusKey })
   }
 
   async function dubSelected() {
@@ -3388,7 +3455,7 @@
     try {
       let response
       try {
-        response = await fetch(`${API}/videos/${encodeURIComponent(id)}/dub`, {
+        response = await fetch(`${API}/videos/${encodeURIComponent(id)}/dub?refresh=1`, {
           method: 'POST', signal: controller.signal,
         })
       } catch (error) {
@@ -3645,8 +3712,9 @@
     resetPlayerSummary()
     state.pendingSeek = Number.isFinite(seekTo) && seekTo > 0 ? seekTo : null
     state.pendingSummaryFocus = focusSummary
-    state.playerSection = focusSummary || (video.hasSummary && !Number.isFinite(seekTo)) ? 'summary' : 'subtitles'
-    state.playerSummaryStatus = video.type === 'audio' ? 'empty' : 'idle'
+    // Timestamped subtitles are the default landing tab; only a summary search hit jumps to the summary.
+    state.playerSection = focusSummary ? 'summary' : 'subtitles'
+    state.playerSummaryStatus = 'empty'
     state.playingId = videoId
     render({ key: state.tab === 'library' ? 'player-video' : 'player-back' })
     if (video.hasSummary) void loadPlayerSummary(videoId)
@@ -3666,7 +3734,7 @@
 
   function summarizeCurrentPlayer() {
     const video = state.videos.find(candidate => candidate.id === state.playingId)
-    if (!video || video.type !== 'audio' || summaryBusy()) return
+    if (!video || summaryBusy()) return
     state.selected = new Set([video.id])
     void startSummary(video.id)
   }
