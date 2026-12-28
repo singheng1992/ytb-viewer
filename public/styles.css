@@ -430,15 +430,15 @@ button {
 
 .download-actions {
   display: flex;
-  gap: 10px;
-  flex: 1 0 300px;
+  flex: 0 0 auto;
+  gap: 16px;
   max-width: 100%;
 }
 
 .download-actions .download-btn {
-  flex: 1 1 0;
-  height: 42px;
-  padding: 0 10px;
+  flex: 0 0 136px;
+  height: 38px;
+  padding: 0 14px;
 }
 
 .download-options {
@@ -487,13 +487,10 @@ button {
 
 .section-layout {
   display: grid;
-  grid-template-columns: 160px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 15%) minmax(0, 80%);
   align-items: start;
-  gap: 18px;
-}
-
-.section-layout-wide {
-  gap: 32px;
+  row-gap: 18px;
+  column-gap: 5%;
 }
 
 .section-panel {
@@ -721,9 +718,10 @@ button {
 
 .channel-browser {
   display: grid;
-  grid-template-columns: 250px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 15%) minmax(0, 80%);
   align-items: stretch;
-  gap: 32px;
+  row-gap: 18px;
+  column-gap: 5%;
 }
 
 .channel-sidebar {
@@ -2161,7 +2159,8 @@ button {
 }
 
 .library-workspace.has-player {
-  grid-template-columns: minmax(280px, 0.9fr) minmax(0, 1.25fr);
+  grid-template-columns: minmax(0, 15%) minmax(0, 80%);
+  column-gap: 5%;
 }
 
 .library-list-column,
@@ -2544,6 +2543,7 @@ button {
   .library-workspace,
   .library-workspace.has-player {
     grid-template-columns: minmax(0, 1fr);
+    gap: 18px;
   }
 
   .library-detail-column {
@@ -2623,9 +2623,6 @@ button {
 @media (max-width: 800px) {
   .section-layout {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .section-layout-wide {
     gap: 18px;
   }
 
@@ -2680,8 +2677,6 @@ button {
   }
 
   .tabs {
-    grid-column: 1 / -1;
-    grid-row: 2;
     width: 100%;
     min-width: 0;
   }
@@ -2745,6 +2740,14 @@ button {
 
   .card {
     padding: 18px;
+  }
+
+  .download-actions {
+    flex: 1 0 100%;
+  }
+
+  .download-actions .download-btn {
+    flex: 1 1 0;
   }
 
   .download-btn {
