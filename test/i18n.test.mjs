@@ -515,6 +515,17 @@ function mountPlayerAnalysis(booted) {
   return panel
 }
 
+function mountSummaryAnalysis(booted) {
+  const panel = new FakeElement('summary-analysis-panel')
+  booted.elements.set(panel.id, panel)
+  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap']) {
+    const tab = new FakeElement(`summary-section-${section}`)
+    tab.dataset = { action: 'summary-section', summarySection: section, focus: `summary-section-${section}` }
+    booted.elements.set(tab.id, tab)
+  }
+  return panel
+}
+
 function selectTtsProvider(booted, value) {
   const select = new FakeSelectElement('settings-tts-provider')
   select.dataset = { settingModel: 'tts', settingField: 'provider' }
@@ -1658,14 +1669,32 @@ test('recognized videos and audio can regenerate summaries and Chinese dubbing w
     const selectedHtml = booted.elements.get('content').innerHTML
     assert.doesNotMatch(selectedHtml, /data-action="summarize-selected"[^>]* disabled/)
     assert.doesNotMatch(selectedHtml, /data-action="dub-selected"[^>]* disabled/)
+    for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(selectedHtml, new RegExp(label))
+    assert.match(selectedHtml, /id="summary-section-subtitles"[^>]*aria-selected="true"/)
     assert.match(selectedHtml, /subtitle-time">\[00:01:12 - 00:01:14\]:<\/span><span>Already recognized/)
     assert.doesNotMatch(selectedHtml, /\[72\.06 - 74\.08\]/)
+
+    const summaryPanel = mountSummaryAnalysis(booted)
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'summary' })
+    assert.match(summaryPanel.innerHTML, /id="summary-output"/)
+    assert.match(summaryPanel.innerHTML, /Saved summary/)
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'chapters' })
+    assert.match(summaryPanel.innerHTML, /class="player-chapters"/)
+    assert.match(summaryPanel.innerHTML, /Saved summary/, 'legacy results derive chapters from the saved summary')
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'mindmap' })
+    assert.match(summaryPanel.innerHTML, /class="mind-map-root"/)
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'subtitles' })
+    assert.match(summaryPanel.innerHTML, /\[00:01:12 - 00:01:14\]/)
 
     clickDataAction(booted, { action: 'summarize-selected' })
     for (let round = 0; round < 12; round += 1) await settle()
     assert.deepEqual(booted.summaryRequests, [id])
-    assert.match(booted.elements.get('content').innerHTML, /Regenerated summary/)
     assert.match(booted.elements.get('content').innerHTML, /字幕、内容总结与章节总结已保存/)
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'summary' })
+    assert.match(summaryPanel.innerHTML, /Regenerated summary/)
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'chapters' })
+    assert.match(summaryPanel.innerHTML, /独立章节总结/)
+    assert.doesNotMatch(summaryPanel.innerHTML, /Regenerated summary/, 'new chapters come from their own stream')
 
     videos.push(dubbed)
     clickDataAction(booted, { action: 'dub-selected' })

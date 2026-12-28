@@ -2431,6 +2431,76 @@
     return summary.phase === 'done' ? t('summary.statusDone') : t('summary.statusIncomplete')
   }
 
+  function renderSummarySectionContent(summary) {
+    const section = summary.section ?? 'subtitles'
+    if (section === 'subtitles') {
+      return `<div class="player-subtitle-output" id="subtitle-output">${renderSubtitles(summary)}</div>`
+    }
+    if (section === 'summary') {
+      return `<pre class="player-summary-output${summary.summary ? '' : ' summary-placeholder'}" id="summary-output">${escapeHtml(plainSummaryText(summaryOutput(summary)))}</pre>`
+    }
+    if (section === 'chapters') {
+      const source = summary.chapterSummary ?? summary.summary
+      if (!source.trim()) {
+        const text = summary.phase === 'chapters' ? t('summary.waitingChapters') : t('summary.noChapters')
+        return `<p class="summary-placeholder">${escapeHtml(text)}</p>`
+      }
+      return renderChapters(source)
+    }
+    if (!summary.summary.trim()) return `<p class="summary-placeholder">${escapeHtml(summaryOutput(summary))}</p>`
+    return renderMindMap(summary.title, summary.summary)
+  }
+
+  function renderSummaryAnalysis(summary) {
+    const section = summary.section ?? 'subtitles'
+    return `
+      <section class="player-analysis-workspace summary-analysis-workspace">
+        <div class="tabs player-section-tabs" role="tablist" aria-label="${escapeHtml(t('player.analysisLabel'))}">
+          ${PLAYER_SECTION_ORDER.map(item => {
+            const selected = section === item
+            return `
+              <button
+                type="button"
+                class="tab"
+                id="summary-section-${item}"
+                role="tab"
+                aria-selected="${selected ? 'true' : 'false'}"
+                aria-controls="summary-analysis-panel"
+                tabindex="${selected ? '0' : '-1'}"
+                data-action="summary-section"
+                data-summary-section="${item}"
+                data-focus="summary-section-${item}"
+              >${escapeHtml(t(`player.${item}Tab`))}</button>
+            `
+          }).join('')}
+        </div>
+        <div class="player-section-content" id="summary-analysis-panel" role="tabpanel" aria-labelledby="summary-section-${section}">
+          ${renderSummarySectionContent(summary)}
+        </div>
+      </section>
+    `
+  }
+
+  function updateSummaryAnalysisPanel() {
+    if (!state.summary) return
+    const panel = document.getElementById('summary-analysis-panel')
+    if (!panel) return
+    panel.innerHTML = renderSummarySectionContent(state.summary)
+    panel.setAttribute('aria-labelledby', `summary-section-${state.summary.section ?? 'subtitles'}`)
+  }
+
+  function switchSummarySection(next) {
+    if (!state.summary || !PLAYER_SECTION_ORDER.includes(next)) return
+    state.summary.section = next
+    updateSummaryAnalysisPanel()
+    for (const button of document.querySelectorAll('[data-summary-section]')) {
+      const selected = button.dataset.summarySection === next
+      button.setAttribute('aria-selected', selected ? 'true' : 'false')
+      button.tabIndex = selected ? 0 : -1
+    }
+    focusByKey(`summary-section-${next}`)
+  }
+
   function renderSummaryPanel() {
     const summary = state.summary
     if (!summary) return ''
@@ -2450,16 +2520,7 @@
           <span class="summary-status-text">${escapeHtml(status)}</span>
         </p>
         <p class="inline-error" id="summary-error" role="alert"${summary.error ? '' : ' hidden'}>${summary.error ? escapeHtml(errorText(summary.error)) : ''}</p>
-        <div class="summary-results">
-          <section class="summary-result" aria-labelledby="subtitle-title">
-            <h3 id="subtitle-title">${escapeHtml(t('summary.subtitleTitle'))}</h3>
-            <div class="subtitle-output" id="subtitle-output">${renderSubtitles(summary)}</div>
-          </section>
-          <section class="summary-result" aria-labelledby="summary-title">
-            <h3 id="summary-title">${escapeHtml(t('summary.summaryTitle'))}</h3>
-            <pre class="summary-output${summary.summary ? '' : ' summary-placeholder'}" id="summary-output">${escapeHtml(summaryOutput(summary))}</pre>
-          </section>
-        </div>
+        ${renderSummaryAnalysis(summary)}
       </section>
     `
   }
@@ -2478,17 +2539,11 @@
     }
     const generate = document.querySelector('[data-action="summarize-current"]')
     if (generate) generate.disabled = summaryBusy()
+    updateSummaryAnalysisPanel()
     const subtitles = document.getElementById('subtitle-output')
-    if (subtitles) {
-      subtitles.innerHTML = renderSubtitles(state.summary)
-      subtitles.scrollTop = subtitles.scrollHeight
-    }
+    if (subtitles) subtitles.scrollTop = subtitles.scrollHeight
     const output = document.getElementById('summary-output')
-    if (output) {
-      output.textContent = summaryOutput(state.summary)
-      output.classList.toggle('summary-placeholder', !state.summary.summary)
-      output.scrollTop = output.scrollHeight
-    }
+    if (output) output.scrollTop = output.scrollHeight
   }
 
   function updateSummaryView() {
@@ -2685,9 +2740,8 @@
     `
   }
 
-  function renderPlayerChapters() {
-    // Older results did not store chapters separately; keep their original derived view.
-    const sections = playerSummarySections(state.playerChapterSummary || state.playerSummaryText)
+  function renderChapters(source) {
+    const sections = playerSummarySections(source)
     return `
       <ol class="player-chapters">
         ${sections.map((section, index) => `
@@ -2703,11 +2757,16 @@
     `
   }
 
-  function renderPlayerMindMap(video) {
-    const sections = playerSummarySections()
+  function renderPlayerChapters() {
+    // Older results did not store chapters separately; keep their original derived view.
+    return renderChapters(state.playerChapterSummary || state.playerSummaryText)
+  }
+
+  function renderMindMap(title, source) {
+    const sections = playerSummarySections(source)
     return `
       <div class="player-mind-map">
-        <div class="mind-map-root">${ICONS.summary}<strong>${escapeHtml(mediaTitle(video))}</strong></div>
+        <div class="mind-map-root">${ICONS.summary}<strong>${escapeHtml(title)}</strong></div>
         <div class="mind-map-branches">
           ${sections.map((section, index) => {
             const points = section.content.split('\n').map(cleanMarkdown).filter(Boolean)
@@ -2727,6 +2786,10 @@
         </div>
       </div>
     `
+  }
+
+  function renderPlayerMindMap(video) {
+    return renderMindMap(mediaTitle(video), state.playerSummaryText)
   }
 
   function renderPlayerSectionContent(video) {
@@ -3301,7 +3364,8 @@
     const run = state.summaryRun + 1
     state.summaryRun = run
     state.summary = {
-      run, id, title: mediaTitle(video), phase: 'loading', subtitles: [], summary: '', error: null, updatedAt: null,
+      run, id, title: mediaTitle(video), phase: 'loading', section: 'subtitles',
+      subtitles: [], summary: '', chapterSummary: null, error: null, updatedAt: null,
     }
     render({ key: 'summary-panel' })
     try {
@@ -3315,6 +3379,7 @@
           }))
         : []
       state.summary.summary = typeof saved.summary === 'string' ? saved.summary : ''
+      state.summary.chapterSummary = typeof saved.chapterSummary === 'string' ? saved.chapterSummary : null
       state.summary.updatedAt = typeof saved.updatedAt === 'string' ? saved.updatedAt : null
       state.summary.phase = 'done'
       renderBackground()
@@ -3350,7 +3415,8 @@
     const run = state.summaryRun + 1
     state.summaryRun = run
     state.summary = {
-      run, id, title: mediaTitle(video), phase: 'transcribing', subtitles: [], summary: '', error: null,
+      run, id, title: mediaTitle(video), phase: 'transcribing', section: 'subtitles',
+      subtitles: [], summary: '', chapterSummary: '', error: null,
     }
     clearNotice()
     render({ key: 'summary-panel' })
@@ -3390,6 +3456,11 @@
         }
         if (event.type === 'summary_delta' && typeof event.delta === 'string') {
           state.summary.summary += event.delta
+          updateSummaryStreamOutput()
+          return
+        }
+        if (event.type === 'chapter_delta' && typeof event.delta === 'string') {
+          state.summary.chapterSummary = (state.summary.chapterSummary ?? '') + event.delta
           updateSummaryStreamOutput()
           return
         }
@@ -3951,6 +4022,10 @@
       switchPlayerSection(target.dataset.playerSection)
       return
     }
+    if (action === 'summary-section') {
+      switchSummarySection(target.dataset.summarySection)
+      return
+    }
     if (action === 'seek-subtitle') {
       seekPlayerSubtitle(target.dataset.seconds)
       return
@@ -4205,6 +4280,10 @@
       }
       if (tab.dataset.action === 'player-section') {
         switchPlayerSection(cycle(PLAYER_SECTION_ORDER, tab.dataset.playerSection, event.key, step))
+        return
+      }
+      if (tab.dataset.action === 'summary-section') {
+        switchSummarySection(cycle(PLAYER_SECTION_ORDER, tab.dataset.summarySection, event.key, step))
         return
       }
       switchTab(cycle(TAB_ORDER, tab.dataset.tab, event.key, step))
