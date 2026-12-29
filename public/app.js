@@ -3862,7 +3862,8 @@
   }
 
   function playbackCountdown(deadline, now = Date.now()) {
-    return subtitleClock((deadline - now) / 1000)
+    // Compact clock ("29:59", "1:29:59") so two countdowns still fit on one toolbar row.
+    return formatDuration(Math.max(0, (deadline - now) / 1000))
   }
 
   function playbackClockTime(deadline) {
@@ -3904,9 +3905,11 @@
     const playback = state.playback
     const queue = playbackQueue()
     const index = queue.findIndex(video => video.id === state.playingId)
+    const previous = playbackStepTarget(-1, queue)
+    const next = playbackStepTarget(1, queue)
     const position = index < 0
       ? ''
-      : `<span class="playback-position" id="playback-position">${escapeHtml(t('playback.position', { index: index + 1, total: queue.length }))}</span>`
+      : `<span class="playback-position" id="playback-position" aria-label="${escapeHtml(t('playback.positionLabel', { index: index + 1, total: queue.length }))}">${index + 1} / ${queue.length}</span>`
     const stopStatus = playback.stopAt !== null
       ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt) }))}</span>`
       : playback.stopPending
@@ -3918,45 +3921,46 @@
         time: playbackClockTime(playback.startAt),
         remaining: playbackCountdown(playback.startAt),
       }))}</span>`
+    const scheduleButton = playback.startAt === null
+      ? `<button type="button" class="btn btn-secondary btn-small" data-action="playback-schedule" data-focus="playback-schedule">${escapeHtml(t('playback.startSet'))}</button>`
+      : `<button type="button" class="btn btn-ghost btn-small" data-action="playback-cancel-schedule" data-focus="playback-cancel">${escapeHtml(t('playback.startCancel'))}</button>`
+    // One toolbar row on wide screens; the stylesheet stacks the groups when the row would not fit.
     return `
-      <section class="playback-controls" id="playback-panel" role="group" aria-labelledby="playback-title">
-        <h3 class="playback-title" id="playback-title">${escapeHtml(t('playback.label'))}</h3>
-        <div class="playback-row">
-          <button type="button" class="btn btn-secondary btn-small" data-action="playback-step" data-step="-1" data-focus="playback-previous"${playbackStepTarget(-1, queue) ? '' : ' disabled'}>${ICONS.skipBack}${escapeHtml(t('playback.previous'))}</button>
+      <div class="playback-controls" role="group" aria-label="${escapeHtml(t('playback.label'))}">
+        <div class="playback-group playback-steps">
+          <button type="button" class="btn btn-secondary btn-small btn-icon" data-action="playback-step" data-step="-1" data-focus="playback-previous" aria-label="${escapeHtml(t('playback.previous'))}" title="${escapeHtml(t('playback.previous'))}"${previous ? '' : ' disabled'}>${ICONS.skipBack}</button>
           ${position}
-          <button type="button" class="btn btn-secondary btn-small" data-action="playback-step" data-step="1" data-focus="playback-next"${playbackStepTarget(1, queue) ? '' : ' disabled'}>${escapeHtml(t('playback.next'))}${ICONS.skipForward}</button>
+          <button type="button" class="btn btn-secondary btn-small btn-icon" data-action="playback-step" data-step="1" data-focus="playback-next" aria-label="${escapeHtml(t('playback.next'))}" title="${escapeHtml(t('playback.next'))}"${next ? '' : ' disabled'}>${ICONS.skipForward}</button>
         </div>
-        <div class="playback-row">
+        <div class="playback-group playback-timers">
           <label class="playback-field">
-            <span class="field-label">${escapeHtml(t('playback.modeLabel'))}</span>
+            <span class="playback-label">${escapeHtml(t('playback.modeLabel'))}</span>
             <select id="playback-mode" class="settings-input playback-select" data-playback-option="mode" data-focus="playback-mode">
               ${PLAYBACK_QUEUE_MODES.map(([mode, labelKey]) => `<option value="${mode}"${playback.queueMode === mode ? ' selected' : ''}>${escapeHtml(t(labelKey))}</option>`).join('')}
             </select>
           </label>
           <label class="playback-field">
-            <span class="field-label">${escapeHtml(t('playback.stopLabel'))}</span>
+            <span class="playback-label">${escapeHtml(t('playback.stopLabel'))}</span>
             <select id="playback-stop" class="settings-input playback-select" data-playback-option="stop" data-focus="playback-stop">
               <option value="0"${playback.stopMinutes === 0 ? ' selected' : ''}>${escapeHtml(t('playback.stopOff'))}</option>
               ${PLAYBACK_STOP_MINUTES.map(minutes => `<option value="${minutes}"${playback.stopMinutes === minutes ? ' selected' : ''}>${escapeHtml(t('playback.stopMinutes', { minutes }))}</option>`).join('')}
             </select>
           </label>
-          <label class="check-label">
+          <label class="check-label playback-check">
             <input type="checkbox" id="playback-stop-after" class="checkbox" data-playback-option="stopAfter" data-focus="playback-stop-after"${playback.stopAfterItem ? ' checked' : ''}>
             <span>${escapeHtml(t('playback.stopAfterItem'))}</span>
           </label>
           ${stopStatus}
         </div>
-        <div class="playback-row">
+        <div class="playback-group playback-schedule">
           <label class="playback-field">
-            <span class="field-label">${escapeHtml(t('playback.startLabel'))}</span>
-            <input type="time" id="playback-start-time" class="settings-input playback-time" data-focus="playback-start-time" value="${escapeHtml(playback.startInput)}">
+            <input type="time" id="playback-start-time" class="settings-input playback-time" data-focus="playback-start-time" aria-label="${escapeHtml(t('playback.startLabel'))}" value="${escapeHtml(playback.startInput)}">
           </label>
-          <button type="button" class="btn btn-secondary btn-small" data-action="playback-schedule" data-focus="playback-schedule">${escapeHtml(t('playback.startSet'))}</button>
-          <button type="button" class="btn btn-ghost btn-small" data-action="playback-cancel-schedule" data-focus="playback-cancel"${playback.startAt === null ? ' hidden' : ''}>${escapeHtml(t('playback.startCancel'))}</button>
+          ${scheduleButton}
           ${startStatus}
           ${playback.startError ? `<span class="inline-error" id="playback-start-error" role="alert">${escapeHtml(t('playback.startInvalid'))}</span>` : ''}
         </div>
-      </section>
+      </div>
     `
   }
 

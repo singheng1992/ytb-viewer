@@ -2000,8 +2000,8 @@ test('player steps through the list, follows the queue mode on end, and persists
   clickDataAction(booted, { action: 'play', videoId: 'v2' })
   const controls = mountPlaybackControls(booted)
   let html = elements.get('content').innerHTML
-  assert.match(html, /id="playback-controls">\s*<section class="playback-controls"/)
-  assert.match(html, /id="playback-position">第 2 \/ 3 项</)
+  assert.match(html, /id="playback-controls">\s*<div class="playback-controls" role="group" aria-label="播放控制"/)
+  assert.match(html, /id="playback-position" aria-label="播放列表位置：第 2 项，共 3 项">2 \/ 3</)
   assert.match(html, /<option value="off" selected>关闭<\/option>/)
   assert.doesNotMatch(html, /data-step="-1"[^>]* disabled>/)
   assert.doesNotMatch(html, /data-step="1"[^>]* disabled>/)
@@ -2019,7 +2019,7 @@ test('player steps through the list, follows the queue mode on end, and persists
   booted.listeners.ended({ target: media })
   html = elements.get('content').innerHTML
   assert.match(html, /class="player-title">Third</)
-  assert.match(html, /id="playback-position">第 3 \/ 3 项</)
+  assert.match(html, /aria-label="播放列表位置：第 3 项，共 3 项">3 \/ 3</)
   assert.doesNotMatch(html, /data-step="-1"[^>]* disabled>/)
   assert.match(html, /data-step="1"[^>]* disabled>/)
   // Sequential play stops at the end of the list.
@@ -2030,7 +2030,7 @@ test('player steps through the list, follows the queue mode on end, and persists
   booted.listeners.ended({ target: media })
   html = elements.get('content').innerHTML
   assert.match(html, /class="player-title">First</)
-  assert.match(html, /id="playback-position">第 1 \/ 3 项</)
+  assert.match(html, /id="playback-position"[^>]*>1 \/ 3</)
 
   changePlaybackOption(booted, 'mode', 'repeat')
   let plays = 0
@@ -2098,10 +2098,10 @@ test('sleep timer pauses at the deadline, or after the current item when asked',
 
   changePlaybackOption(booted, 'stop', '30')
   assert.match(controls.innerHTML, /<option value="30" selected>/)
-  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 00:30:00</)
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 30:00</)
   clock.advance(1000)
   booted.listeners.timeupdate({ target: media })
-  assert.equal(stopStatus.textContent, '还剩 00:29:59')
+  assert.equal(stopStatus.textContent, '还剩 29:59')
   assert.equal(pauses, 0)
 
   clock.advance(29 * 60_000 + 59_000)
@@ -2167,7 +2167,8 @@ test('scheduled start holds the media until the time, and a manual start cancels
   elements.set('player-video', media)
   const input = new FakeInputElement('playback-start-time')
   elements.set(input.id, input)
-  assert.match(elements.get('content').innerHTML, /data-action="playback-cancel-schedule"[^>]* hidden>/)
+  assert.match(elements.get('content').innerHTML, /data-action="playback-schedule"[^>]*>定时开始</)
+  assert.doesNotMatch(elements.get('content').innerHTML, /data-action="playback-cancel-schedule"/)
 
   // An empty time is an inline error and changes nothing.
   input.value = ''
@@ -2182,13 +2183,14 @@ test('scheduled start holds the media until the time, and a manual start cancels
   assert.equal(autoplayRemoved, 1)
   assert.doesNotMatch(controls.innerHTML, /playback-start-error/)
   assert.match(controls.innerHTML, /value="20:30"/)
-  assert.match(controls.innerHTML, /id="playback-start-status">将在 20:30 开始播放（还剩 10:30:00）</)
-  assert.doesNotMatch(controls.innerHTML, /data-action="playback-cancel-schedule"[^>]* hidden>/)
+  assert.match(controls.innerHTML, /id="playback-start-status">将于 20:30 播放（10:30:00）</)
+  assert.match(controls.innerHTML, /data-action="playback-cancel-schedule"[^>]*>取消</)
+  assert.doesNotMatch(controls.innerHTML, /data-action="playback-schedule"/)
   const startStatus = new FakeElement('playback-start-status')
   elements.set(startStatus.id, startStatus)
   clock.advance(10 * 3_600_000)
   booted.listeners.timeupdate({ target: media })
-  assert.equal(startStatus.textContent, '将在 20:30 开始播放（还剩 00:30:00）')
+  assert.equal(startStatus.textContent, '将于 20:30 播放（30:00）')
   assert.equal(plays, 0)
 
   clock.advance(30 * 60_000)
@@ -2196,7 +2198,7 @@ test('scheduled start holds the media until the time, and a manual start cancels
   assert.equal(plays, 1)
   assert.equal(elements.get('live-status').textContent, '定时开始：开始播放。')
   assert.doesNotMatch(controls.innerHTML, /playback-start-status/)
-  assert.match(controls.innerHTML, /data-action="playback-cancel-schedule"[^>]* hidden>/)
+  assert.match(controls.innerHTML, /data-action="playback-schedule"/)
   clock.advance(60_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(plays, 1, 'the schedule fires once')
@@ -2205,7 +2207,7 @@ test('scheduled start holds the media until the time, and a manual start cancels
   clock.advance(1000)
   input.value = '09:00'
   clickDataAction(booted, { action: 'playback-schedule' })
-  assert.match(controls.innerHTML, /id="playback-start-status">将在 09:00 开始播放（还剩 12:28:59）</)
+  assert.match(controls.innerHTML, /id="playback-start-status">将于 09:00 播放（12:28:59）</)
   clickDataAction(booted, { action: 'playback-cancel-schedule' })
   assert.doesNotMatch(controls.innerHTML, /playback-start-status/)
 
