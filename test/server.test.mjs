@@ -872,6 +872,104 @@ writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
   }
 })
 
+test('question endpoint answers from saved timestamped subtitles with streaming and history', async () => {
+  const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-question-'))
+  const dataDir = path.join(workspace, 'data')
+  mkdirSync(path.join(dataDir, 'videos'), { recursive: true })
+  mkdirSync(path.join(dataDir, 'summaries'), { recursive: true })
+  const id = 'audio-qa'
+  writeFileSync(path.join(dataDir, 'videos', `${id}.mp3`), 'FAKE-SOURCE')
+  writeFileSync(path.join(dataDir, 'library.json'), JSON.stringify({
+    version: 1,
+    videos: [{
+      id, type: 'audio', title: 'QA clip', channel: 'Demo', duration: 3, size: 11, mime: 'audio/mpeg',
+      url: 'https://www.youtube.com/watch?v=audio-qa', filename: `videos/${id}.mp3`, createdAt: '2026-12-20T10:00:00.000Z',
+    }],
+  }))
+  const requests = []
+  const provider = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    const body = Buffer.concat(chunks)
+    requests.push({ url: req.url, headers: req.headers, body })
+    if (req.url === '/v1/chat/completions') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '回答' } }] })}\n\n`)
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '引用 [0 - 1.5]。' } }] })}\n\n`)
+      res.end('data: [DONE]\n\n')
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${provider.address().port}/v1`
+  const app = await launch({
+    dataDir,
+    chatBaseUrl: baseUrl,
+    chatApiKey: 'chat-secret',
+    chatModel: 'gpt-4o-mini',
+  })
+  const ask = body => fetch(`${app.url}/api/videos/${id}/question`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  try {
+    const notReady = await ask({ question: '第一句说了什么？' })
+    assert.equal(notReady.status, 409)
+    assert.equal((await notReady.json()).error.code, 'question_not_ready')
+
+    writeFileSync(path.join(dataDir, 'summaries', `${id}.json`), JSON.stringify({
+      version: 1,
+      id,
+      subtitles: [
+        { start: 0, end: 1.5, text: '第一句。' },
+        { start: 1.5, end: 3, text: '第二句。' },
+      ],
+      summary: 'saved',
+      chapterSummary: '',
+      updatedAt: '2026-12-20T10:00:00.000Z',
+    }))
+    const empty = await ask({ question: '   ' })
+    assert.equal(empty.status, 400)
+    assert.equal((await empty.json()).error.code, 'bad_request')
+
+    const response = await ask({
+      question: '第一句说了什么？',
+      history: [{ question: '前一个问题', answer: '前一个回答' }],
+    })
+    assert.equal(response.status, 200)
+    assert.match(response.headers.get('content-type') || '', /application\/x-ndjson/)
+    const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+    assert.deepEqual(events, [
+      { type: 'question_delta', delta: '回答' },
+      { type: 'question_delta', delta: '引用 [0 - 1.5]。' },
+      { type: 'done' },
+    ])
+    assert.equal(requests.length, 1)
+    assert.equal(requests[0].url, '/v1/chat/completions')
+    assert.equal(requests[0].headers.authorization, 'Bearer chat-secret')
+    const chat = JSON.parse(requests[0].body.toString('utf8'))
+    assert.equal(chat.model, 'gpt-4o-mini')
+    assert.equal(chat.stream, true)
+    assert.match(chat.messages[0].content, /视频与音频内容问答助手/)
+    assert.match(chat.messages[0].content, /时间戳/)
+    const userContent = chat.messages[1].content
+    assert.match(userContent, /视频标题：QA clip/)
+    assert.match(userContent, /\[0 - 1.5\]: 第一句。/)
+    assert.match(userContent, /\[1.5 - 3\]: 第二句。/)
+    assert.match(userContent, /历史对话：\n用户：前一个问题\n助手：前一个回答/)
+    assert.match(userContent, /用户问题：第一句说了什么？/)
+  } finally {
+    await app.close()
+    await new Promise(resolve => {
+      provider.close(resolve)
+      provider.closeAllConnections?.()
+    })
+    rmSync(workspace, { recursive: true, force: true })
+  }
+})
+
 test('MOSS-Transcribe-Diarize output becomes unified [start - end] lines and speaker labels stay out of dubbing', async () => {
   const workspace = mkdtempSync(path.join(os.tmpdir(), 'ytb-moss-'))
   const dataDir = path.join(workspace, 'data')

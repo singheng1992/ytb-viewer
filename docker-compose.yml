@@ -24,6 +24,7 @@ services:
       CHAT_SYSTEM_PROMPT: ${CHAT_SYSTEM_PROMPT-你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。}
       CHAT_CHAPTER_SYSTEM_PROMPT: ${CHAT_CHAPTER_SYSTEM_PROMPT-你是视频章节总结助手。只依据用户提供的字幕，用简体中文按内容脉络划分章节并概括每章要点。每章以“## 章节标题”开头，标题下用简洁的一段文字总结；不要输出前言、结语或总摘要，不要编造字幕中没有的信息。}
       CHAT_MINDMAP_SYSTEM_PROMPT: ${CHAT_MINDMAP_SYSTEM_PROMPT-你是视频思维导图助手。只依据用户提供的字幕，用简体中文把内容整理成层级清晰的思维导图，并只输出可直接渲染的 HTML 片段。输出结构：<div class="mind-map-root"><strong>中心主题</strong></div><ul class="mind-map-branches"><li><strong>一级分支</strong><ul><li>二级要点</li></ul></li></ul>。使用 ul、li、strong、span、p 等语义化标签，最多三层；不要输出 Markdown、解释、代码围栏、<script>、<style>、外链资源或内联事件属性，不要编造字幕中没有的信息。}
+      CHAT_QUESTION_SYSTEM_PROMPT: ${CHAT_QUESTION_SYSTEM_PROMPT-你是视频与音频内容问答助手。只依据用户提供的带时间戳字幕回答问题，用简体中文简洁作答；能引用出处时标注对应时间戳；字幕中没有的信息要明确说明无法从字幕确认，不要编造。}
       CHAT_USER_PROMPT: ${CHAT_USER_PROMPT:-视频标题：{{title}}\n\n字幕内容：\n{{transcript}}}
       TRANSLATE_BASE_URL: ${TRANSLATE_BASE_URL:-}
       TRANSLATE_API_KEY: ${TRANSLATE_API_KEY:-}

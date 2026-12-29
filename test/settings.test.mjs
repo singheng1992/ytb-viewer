@@ -9,9 +9,9 @@ import { startServer } from '../index.js'
 
 const silentLogger = { warn() {}, info() {} }
 
-test('compose defaults preserve explicitly empty summary, chapter, and mindmap system prompts', () => {
+test('compose defaults preserve explicitly empty summary, chapter, mindmap, and question system prompts', () => {
   const compose = readFileSync(new URL('../docker-compose.yml', import.meta.url), 'utf8')
-  for (const name of ['CHAT_SYSTEM_PROMPT', 'CHAT_CHAPTER_SYSTEM_PROMPT', 'CHAT_MINDMAP_SYSTEM_PROMPT']) {
+  for (const name of ['CHAT_SYSTEM_PROMPT', 'CHAT_CHAPTER_SYSTEM_PROMPT', 'CHAT_MINDMAP_SYSTEM_PROMPT', 'CHAT_QUESTION_SYSTEM_PROMPT']) {
     assert.match(compose, new RegExp(`${name}: \\$\\{${name}-`), `${name} defaults only when unset`)
     assert.doesNotMatch(compose, new RegExp(`${name}: \\$\\{${name}:-`), `${name} must not replace an explicit empty value`)
   }
@@ -52,6 +52,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     chatModel: 'environment-chat',
     chatChapterSystemPrompt: '环境章节提示词',
     chatMindmapSystemPrompt: '环境思维导图提示词',
+    chatQuestionSystemPrompt: '环境提问提示词',
     chatUserPrompt: '{{title}}\\n{{transcript}}',
     ttsApiKey: 'environment-tts-key',
   }
@@ -67,6 +68,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(initial.body.models.asr.apiKeyStored, false)
     assert.equal(initial.body.models.chat.values.chapterSystemPrompt, '环境章节提示词')
     assert.equal(initial.body.models.chat.values.mindmapSystemPrompt, '环境思维导图提示词')
+    assert.equal(initial.body.models.chat.values.questionSystemPrompt, '环境提问提示词')
     assert.deepEqual(initial.body.models.asr.overridden, [])
     assert.equal(initial.body.models.tts.values.voice, 'alloy')
     assert.deepEqual(initial.body.download, {
@@ -83,6 +85,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
           systemPrompt: '',
           chapterSystemPrompt: '页面章节提示词',
           mindmapSystemPrompt: '页面思维导图提示词',
+          questionSystemPrompt: '页面提问提示词',
           userPrompt: '字幕：\\n{{transcript}}',
         },
         translate: { systemPrompt: '自定义翻译提示词：保留编号。' },
@@ -99,6 +102,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(saved.body.models.chat.values.systemPrompt, '')
     assert.equal(saved.body.models.chat.values.chapterSystemPrompt, '页面章节提示词')
     assert.equal(saved.body.models.chat.values.mindmapSystemPrompt, '页面思维导图提示词')
+    assert.equal(saved.body.models.chat.values.questionSystemPrompt, '页面提问提示词')
     assert.equal(saved.body.models.chat.values.userPrompt, '字幕：\\n{{transcript}}')
     assert.equal(saved.body.models.translate.values.systemPrompt, '自定义翻译提示词：保留编号。')
     assert.equal(JSON.stringify(saved.body).includes('page-secret'), false)
@@ -148,6 +152,7 @@ test('model settings hide secrets, persist overrides, retain blank keys, and res
     assert.equal(restored.body.models.translate.values.systemPrompt, '自定义翻译提示词：保留编号。')
     assert.equal(restored.body.models.chat.values.chapterSystemPrompt, '页面章节提示词')
     assert.equal(restored.body.models.chat.values.mindmapSystemPrompt, '页面思维导图提示词')
+    assert.equal(restored.body.models.chat.values.questionSystemPrompt, '页面提问提示词')
     assert.equal(restored.body.download.autoSync, true)
     assert.equal(restored.body.download.retries, 5)
     assert.equal(restored.body.download.maxConcurrent, 4)

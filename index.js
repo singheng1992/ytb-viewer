@@ -67,6 +67,7 @@ const TTS_PROVIDERS = new Set(['mimo', 'openai'])
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT = '你是视频章节总结助手。只依据用户提供的字幕，用简体中文按内容脉络划分章节并概括每章要点。每章以“## 章节标题”开头，标题下用简洁的一段文字总结；不要输出前言、结语或总摘要，不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_MINDMAP_SYSTEM_PROMPT = '你是视频思维导图助手。只依据用户提供的字幕，用简体中文把内容整理成层级清晰的思维导图，并只输出可直接渲染的 HTML 片段。输出结构：<div class="mind-map-root"><strong>中心主题</strong></div><ul class="mind-map-branches"><li><strong>一级分支</strong><ul><li>二级要点</li></ul></li></ul>。使用 ul、li、strong、span、p 等语义化标签，最多三层；不要输出 Markdown、解释、代码围栏、<script>、<style>、外链资源或内联事件属性，不要编造字幕中没有的信息。'
+const DEFAULT_CHAT_QUESTION_SYSTEM_PROMPT = '你是视频与音频内容问答助手。只依据用户提供的带时间戳字幕回答问题，用简体中文简洁作答；能引用出处时标注对应时间戳；字幕中没有的信息要明确说明无法从字幕确认，不要编造。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
 // The two supported OpenAI-compatible ASR families. The type picks the default
@@ -77,16 +78,16 @@ const ASR_DIARIZE_TYPE = ASR_TYPES[1]
 // Model settings saved from the web page override environment variables field by field.
 const MODEL_SETTING_FIELDS = Object.freeze({
   asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt'],
+  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'questionSystemPrompt', 'userPrompt'],
   translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
   tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
 })
 const MODEL_SETTING_LIMITS = {
   provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-  prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, userPrompt: 8192,
+  prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, questionSystemPrompt: 8192, userPrompt: 8192,
   stylePrompt: 8192,
 }
-const PROMPT_FIELDS = new Set(['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt'])
+const PROMPT_FIELDS = new Set(['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'questionSystemPrompt'])
 const DOWNLOAD_SETTING_FIELDS = Object.freeze(['autoSync', 'retries', 'maxConcurrent', 'metadataTimeoutMs', 'ytDlpArgs'])
 const DOWNLOAD_SETTING_LIMITS = Object.freeze({
   retries: [0, 10],
@@ -103,6 +104,10 @@ const SPEECH_CHUNK_CHARS = 900
 const SPEECH_CONCURRENCY = 3
 const SPEECH_GAP_SECONDS = 0.3
 const MEDIA_PROCESS_TIMEOUT_MS = 3600000
+const QUESTION_MAX_LENGTH = 2000
+const QUESTION_ANSWER_MAX_LENGTH = 12000
+const QUESTION_HISTORY_MAX_TURNS = 20
+const QUESTION_HISTORY_MAX_CHARS = 24000
 const SEARCH_MAX_QUERY_LENGTH = 100
 const SEARCH_MAX_TERMS = 8
 const SEARCH_MAX_RESULTS = 50
@@ -360,6 +365,7 @@ function resolveOptions(overrides = {}) {
     chatSystemPrompt: overrides.chatSystemPrompt ?? env.CHAT_SYSTEM_PROMPT ?? DEFAULT_CHAT_SYSTEM_PROMPT,
     chatChapterSystemPrompt: overrides.chatChapterSystemPrompt ?? env.CHAT_CHAPTER_SYSTEM_PROMPT ?? DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT,
     chatMindmapSystemPrompt: overrides.chatMindmapSystemPrompt ?? env.CHAT_MINDMAP_SYSTEM_PROMPT ?? DEFAULT_CHAT_MINDMAP_SYSTEM_PROMPT,
+    chatQuestionSystemPrompt: overrides.chatQuestionSystemPrompt ?? env.CHAT_QUESTION_SYSTEM_PROMPT ?? DEFAULT_CHAT_QUESTION_SYSTEM_PROMPT,
     chatUserPrompt: overrides.chatUserPrompt ?? env.CHAT_USER_PROMPT ?? DEFAULT_CHAT_USER_PROMPT,
     // Translation falls back to the chat model per field; speech synthesis must be configured explicitly.
     translateBaseUrl: overrides.translateBaseUrl ?? env.TRANSLATE_BASE_URL ?? '',
@@ -869,6 +875,7 @@ export function createApp(overrides = {}) {
   const activeSummaryControllers = new Map()
   const activeConversionControllers = new Map()
   const activeDubControllers = new Map()
+  const activeQuestionControllers = new Set()
   const searchCache = new Map()
   let searchCacheChars = 0
   const channelFeedCache = new Map()
@@ -2824,14 +2831,20 @@ export function createApp(overrides = {}) {
     return typeof content === 'string' ? content : ''
   }
 
-  async function streamChatSummary(record, transcript, endpoint, signal, onDelta, config = effectiveOptions(), systemPromptValue = config.chatSystemPrompt) {
+  async function streamChatSummary(record, transcript, endpoint, signal, onDelta, config = effectiveOptions(), systemPromptValue = config.chatSystemPrompt, question = null, history = []) {
     const model = typeof config.chatModel === 'string' ? config.chatModel.trim() : ''
     if (model === '') throw new AppError('chat_config')
     if (typeof config.chatUserPrompt !== 'string' || !config.chatUserPrompt.includes('{{transcript}}')) {
       throw new AppError('chat_config', 'CHAT_USER_PROMPT 必须包含 {{transcript}} 占位符')
     }
     const systemPrompt = decodePrompt(systemPromptValue).trim()
-    const userPrompt = renderUserPrompt(config.chatUserPrompt, { title: record.title, transcript }).trim()
+    const promptParts = [renderUserPrompt(config.chatUserPrompt, { title: record.title, transcript }).trim()]
+    if (history.length > 0) {
+      const turns = history.map(turn => `用户：${turn.question}\n助手：${turn.answer}`).join('\n\n')
+      promptParts.push(`历史对话：\n${turns}`)
+    }
+    if (typeof question === 'string') promptParts.push(`用户问题：${question}`)
+    const userPrompt = promptParts.join('\n\n').trim()
     const messages = [
       ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
       { role: 'user', content: userPrompt },
@@ -2984,6 +2997,78 @@ export function createApp(overrides = {}) {
       if (activeSummaryControllers.get(id) === controller) activeSummaryControllers.delete(id)
       res.off('close', onClose)
       rmSync(tmpDir, { recursive: true, force: true })
+      if (!res.destroyed && !res.writableEnded) res.end()
+    }
+  }
+
+  function normalizeQuestionHistory(value) {
+    if (!Array.isArray(value)) return []
+    const turns = []
+    let chars = 0
+    for (const item of value) {
+      if (turns.length >= QUESTION_HISTORY_MAX_TURNS) break
+      if (!item || typeof item !== 'object') continue
+      const question = typeof item.question === 'string' ? item.question.trim() : ''
+      const answer = typeof item.answer === 'string' ? item.answer.trim() : ''
+      if (!question || !answer) continue
+      const clippedQuestion = question.slice(0, QUESTION_MAX_LENGTH)
+      const clippedAnswer = answer.slice(0, QUESTION_ANSWER_MAX_LENGTH)
+      if (chars + clippedQuestion.length + clippedAnswer.length > QUESTION_HISTORY_MAX_CHARS) break
+      chars += clippedQuestion.length + clippedAnswer.length
+      turns.push({ question: clippedQuestion, answer: clippedAnswer })
+    }
+    return turns
+  }
+
+  async function askQuestion(req, res, id) {
+    const record = findVideo(id)
+    if (!record) throw new AppError('not_found', null, 404)
+    const body = await readJsonBody(req)
+    const question = typeof body?.question === 'string' ? body.question.trim() : ''
+    if (question.length === 0 || question.length > QUESTION_MAX_LENGTH) {
+      throw new AppError('bad_request', `question must be 1-${QUESTION_MAX_LENGTH} characters`)
+    }
+    const saved = readSavedSummary(id)
+    const transcript = saved ? buildTranscriptText(saved.subtitles, '') : ''
+    if (!transcript.trim()) throw new AppError('question_not_ready', null, 409)
+    const history = normalizeQuestionHistory(body?.history)
+    const config = effectiveOptions()
+    const chatEndpoint = openAIEndpoint(config.chatBaseUrl, '/chat/completions', 'chat_config')
+    const controller = new AbortController()
+    activeQuestionControllers.add(controller)
+    let timedOut = false
+    const timeout = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, MEDIA_PROCESS_TIMEOUT_MS)
+    const onClose = () => {
+      if (!res.writableEnded) controller.abort()
+    }
+    res.once('close', onClose)
+    res.writeHead(200, {
+      'content-type': 'application/x-ndjson; charset=utf-8',
+      'cache-control': 'no-store',
+      'x-content-type-options': 'nosniff',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders()
+    try {
+      await streamChatSummary(record, transcript, chatEndpoint, controller.signal, delta => {
+        writeSummaryEvent(res, { type: 'question_delta', delta })
+      }, config, config.chatQuestionSystemPrompt, question, history)
+      writeSummaryEvent(res, { type: 'done' })
+    } catch (error) {
+      if (timedOut) {
+        writeSummaryEvent(res, { type: 'error', error: { code: 'question_timeout', detail: null } })
+      } else if (!controller.signal.aborted) {
+        const payload = toErrorPayload(error)
+        logWarning(`question ${id} failed: ${payload.code}${payload.detail ? ` (${payload.detail})` : ''}`)
+        writeSummaryEvent(res, { type: 'error', error: payload })
+      }
+    } finally {
+      clearTimeout(timeout)
+      activeQuestionControllers.delete(controller)
+      res.off('close', onClose)
       if (!res.destroyed && !res.writableEnded) res.end()
     }
   }
@@ -3645,6 +3730,10 @@ export function createApp(overrides = {}) {
       sendJson(res, 200, saved)
       return
     }
+    if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'question') {
+      await askQuestion(req, res, decodeSegment(segments[1]))
+      return
+    }
     if (req.method === 'POST' && segments.length === 3 && segments[0] === 'videos' && segments[2] === 'audio') {
       await convertVideoToAudio(req, res, decodeSegment(segments[1]))
       return
@@ -3718,6 +3807,8 @@ export function createApp(overrides = {}) {
     activeSummaryControllers.clear()
     for (const controller of activeConversionControllers.values()) controller.abort()
     activeConversionControllers.clear()
+    for (const controller of activeQuestionControllers) controller.abort()
+    activeQuestionControllers.clear()
     searchCache.clear()
     searchCacheChars = 0
     channelFeedCache.clear()

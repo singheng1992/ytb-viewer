@@ -163,6 +163,7 @@ function bootApp(savedLanguage = null, {
   videos = null,
   dubEvents = null,
   summaryEvents = null,
+  questionEvents = null,
   playerSummary = null,
   settingsServer = {},
 } = {}) {
@@ -207,7 +208,8 @@ function bootApp(savedLanguage = null, {
           values: {
             baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini',
             systemPrompt: '总结字幕', chapterSystemPrompt: '按章节总结字幕',
-            mindmapSystemPrompt: '按思维导图输出 HTML', userPrompt: '{{title}}\n{{transcript}}',
+            mindmapSystemPrompt: '按思维导图输出 HTML', questionSystemPrompt: '根据时间戳字幕回答问题',
+            userPrompt: '{{title}}\n{{transcript}}',
           },
           apiKeySet: false, apiKeyStored: false, overridden: [],
         },
@@ -226,6 +228,7 @@ function bootApp(savedLanguage = null, {
   const playerSummaryRequests = []
   const summaryRequests = []
   const dubRequests = []
+  const questionRequests = []
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -406,6 +409,11 @@ function bootApp(savedLanguage = null, {
         summaryRequests.push(decodeURIComponent(playerSummaryMatch[1]))
         return ndjsonStream(summaryEvents)
       }
+      const questionMatch = /^\/api\/videos\/([^/]+)\/question$/.exec(url)
+      if (method === 'POST' && questionMatch && questionEvents !== null) {
+        questionRequests.push({ id: decodeURIComponent(questionMatch[1]), body })
+        return ndjsonStream(questionEvents)
+      }
       if (method === 'POST' && /^\/api\/jobs\/[^/]+\/dismiss$/.test(url)) {
         return respond({ dismissed: true })
       }
@@ -433,7 +441,7 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests, summaryRequests, dubRequests }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests, summaryRequests, dubRequests, questionRequests }
 }
 
 // The summary and dubbing endpoints stream NDJSON progress events.
@@ -557,7 +565,7 @@ function clickSettingsSection(booted, section) {
 function mountPlayerAnalysis(booted) {
   const panel = new FakeElement('player-analysis-panel')
   booted.elements.set(panel.id, panel)
-  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap']) {
+  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap', 'question']) {
     const tab = new FakeElement(`player-section-${section}`)
     tab.dataset = { action: 'player-section', playerSection: section, focus: `player-section-${section}` }
     booted.elements.set(tab.id, tab)
@@ -568,7 +576,7 @@ function mountPlayerAnalysis(booted) {
 function mountSummaryAnalysis(booted) {
   const panel = new FakeElement('summary-analysis-panel')
   booted.elements.set(panel.id, panel)
-  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap']) {
+  for (const section of ['subtitles', 'summary', 'chapters', 'mindmap', 'question']) {
     const tab = new FakeElement(`summary-section-${section}`)
     tab.dataset = { action: 'summary-section', summarySection: section, focus: `summary-section-${section}` }
     booted.elements.set(tab.id, tab)
@@ -1580,7 +1588,7 @@ test('translation tests include unsaved chat fallbacks and chat edits invalidate
   assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
 })
 
-test('summary, chapter, and mindmap system prompts are edited and saved independently within the shared chat model settings', async () => {
+test('summary, chapter, mindmap, and question system prompts are edited and saved independently within the shared chat model settings', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
@@ -1592,10 +1600,13 @@ test('summary, chapter, and mindmap system prompts are edited and saved independ
   assert.match(elements.get('content').innerHTML, /id="settings-chat-chapterSystemPrompt"[^>]*>按章节总结字幕<\/textarea>/)
   assert.match(html, /for="settings-chat-mindmapSystemPrompt">思维导图系统提示词<\/label>/)
   assert.match(html, /id="settings-chat-mindmapSystemPrompt"[^>]*>按思维导图输出 HTML<\/textarea>/)
-  assert.match(html, /class="settings-prompt-group"[\s\S]*?总结摘要[\s\S]*?class="settings-prompt-group"[\s\S]*?章节总结[\s\S]*?class="settings-prompt-group"[\s\S]*?思维导图/)
+  assert.match(html, /for="settings-chat-questionSystemPrompt">提问系统提示词<\/label>/)
+  assert.match(html, /id="settings-chat-questionSystemPrompt"[^>]*>根据时间戳字幕回答问题<\/textarea>/)
+  assert.match(html, /class="settings-prompt-group"[\s\S]*?总结摘要[\s\S]*?class="settings-prompt-group"[\s\S]*?章节总结[\s\S]*?class="settings-prompt-group"[\s\S]*?思维导图[\s\S]*?class="settings-prompt-group"[\s\S]*?视频\/音频提问/)
   setSettingsInput(booted, 'chat', 'systemPrompt', '生成总结摘要', true)
   setSettingsInput(booted, 'chat', 'chapterSystemPrompt', '按内容脉络生成独立章节', true)
   setSettingsInput(booted, 'chat', 'mindmapSystemPrompt', '输出层级清晰的 HTML 思维导图', true)
+  setSettingsInput(booted, 'chat', 'questionSystemPrompt', '根据时间戳字幕简洁作答', true)
   submitSettings(booted)
   await settle()
   const saved = settingsApi.requests.find(request => request.method === 'PUT')
@@ -1605,6 +1616,7 @@ test('summary, chapter, and mindmap system prompts are edited and saved independ
         systemPrompt: '生成总结摘要',
         chapterSystemPrompt: '按内容脉络生成独立章节',
         mindmapSystemPrompt: '输出层级清晰的 HTML 思维导图',
+        questionSystemPrompt: '根据时间戳字幕简洁作答',
       },
     },
   })
@@ -1735,6 +1747,7 @@ test('recognized videos and audio can regenerate summaries and Chinese dubbing w
     assert.doesNotMatch(selectedHtml, /data-action="summarize-selected"[^>]* disabled/)
     assert.doesNotMatch(selectedHtml, /data-action="dub-selected"[^>]* disabled/)
     for (const label of ['时间戳字幕', '总结摘要', '章节总结', '思维导图']) assert.match(selectedHtml, new RegExp(label))
+    assert.match(selectedHtml, new RegExp(libraryType === 'audio' ? '音频提问' : '视频提问'))
     assert.match(selectedHtml, /id="summary-section-subtitles"[^>]*aria-selected="true"/)
     assert.match(selectedHtml, /subtitle-time">\[00:01:12 - 00:01:14\]:<\/span><span>Already recognized/)
     assert.doesNotMatch(selectedHtml, /\[72\.06 - 74\.08\]/)
@@ -1898,6 +1911,75 @@ test('library and search player summary failures refresh status and re-enable ge
     assert.match(error.textContent, /内容总结失败/)
     assert.equal(generate.disabled, false)
   }
+})
+
+test('video and audio question tabs stream answers from timestamped subtitles and keep multi-turn history', async () => {
+  const videos = [
+    { id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-02T00:00:00.000Z', size: 2048, hasThumbnail: false, hasSummary: true },
+    { id: 'a1', type: 'audio', title: 'Audio one', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: true },
+  ]
+  const playerSummary = {
+    subtitles: [{ start: 0, end: 2, text: '第一句字幕' }],
+    summary: '## 总结\n内容摘要。',
+    chapterSummary: '## 第一章\n章节内容。',
+    mindmap: '<div class="mind-map-root"><strong>主题</strong></div>',
+  }
+  const questionEvents = [
+    { type: 'question_delta', delta: '根据字幕，' },
+    { type: 'question_delta', delta: '答案是 **42**。' },
+    { type: 'done' },
+  ]
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
+  const booted = bootApp(null, { savedTabs, videos, playerSummary, questionEvents })
+  const { elements, questionRequests } = booted
+  await settle()
+  clickDataAction(booted, { action: 'play', videoId: 'a1' })
+  const panel = mountPlayerAnalysis(booted)
+  await settle()
+  assert.match(elements.get('content').innerHTML, /id="player-section-question"/)
+  assert.match(elements.get('content').innerHTML, /音频提问/)
+  booted.listeners.click({ target: elements.get('player-section-question') })
+  assert.match(panel.innerHTML, /class="question-panel"/)
+  assert.match(panel.innerHTML, /id="player-question-form"/)
+
+  const messages = new FakeElement('player-question-messages')
+  const error = new FakeElement('player-question-error')
+  const button = new FakeElement('player-question-submit')
+  const input = new FakeInputElement('player-question-input')
+  input.dataset = { questionId: 'a1' }
+  for (const element of [messages, error, button, input]) elements.set(element.id, element)
+
+  input.value = '这期讲了什么？'
+  booted.listeners.input({ target: input, isComposing: false })
+  const form = new FakeFormElement('player-question-form')
+  form.dataset = { questionId: 'a1' }
+  booted.listeners.submit({ target: form, preventDefault() {} })
+  for (let round = 0; round < 8; round += 1) await settle()
+  assert.equal(questionRequests.length, 1)
+  assert.equal(questionRequests[0].id, 'a1')
+  assert.equal(questionRequests[0].body.question, '这期讲了什么？')
+  assert.deepEqual(questionRequests[0].body.history, [])
+  assert.match(messages.innerHTML, /根据字幕/)
+  assert.match(messages.innerHTML, /<strong>42<\/strong>/)
+  assert.equal(button.disabled, false)
+  assert.equal(error.hidden, true)
+
+  input.value = '还有呢？'
+  booted.listeners.input({ target: input, isComposing: false })
+  booted.listeners.submit({ target: form, preventDefault() {} })
+  for (let round = 0; round < 8; round += 1) await settle()
+  assert.equal(questionRequests.length, 2)
+  assert.deepEqual(questionRequests[1].body.history, [{
+    question: '这期讲了什么？',
+    answer: '根据字幕，答案是 **42**。',
+  }])
+
+  clickDataAction(booted, { action: 'back' })
+  clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
+  clickDataAction(booted, { action: 'play', videoId: 'v1' })
+  mountPlayerAnalysis(booted)
+  await settle()
+  assert.match(elements.get('content').innerHTML, /视频提问/)
 })
 
 test('subtitle auto-scroll moves the subtitle container to reveal the active line', () => {

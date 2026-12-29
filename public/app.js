@@ -8,10 +8,10 @@
   const TAB_ORDER = ['channels', 'download', 'library', 'search', 'settings']
   const LIBRARY_TYPES = ['video', 'audio']
   const SEARCH_TYPES = [['all', 'search.typeAll'], ['video', 'search.typeVideo'], ['audio', 'search.typeAudio']]
-  const PLAYER_SECTION_ORDER = Object.freeze(['subtitles', 'summary', 'chapters', 'mindmap'])
+  const PLAYER_SECTION_ORDER = Object.freeze(['subtitles', 'summary', 'chapters', 'mindmap', 'question'])
   const SETTINGS_FIELDS = Object.freeze({
     asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt'],
+    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'questionSystemPrompt', 'userPrompt'],
     translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
@@ -28,7 +28,7 @@
   })
   const SETTINGS_FIELD_LIMITS = Object.freeze({
     provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-    prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, userPrompt: 8192,
+    prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, questionSystemPrompt: 8192, userPrompt: 8192,
     stylePrompt: 8192,
   })
   const TTS_PROVIDER_PRESETS = Object.freeze({
@@ -217,6 +217,7 @@
     pollFailed: false,
     summary: null,
     summaryRun: 0,
+    questions: new Map(),
     dub: null,
     dubRun: 0,
     playerSubtitles: [],
@@ -1483,7 +1484,7 @@
     const id = `settings-${model}-${field}`
     const value = state.settings.drafts[model][field]
     const secret = field === 'apiKey'
-    const multiline = ['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt', 'stylePrompt'].includes(field)
+    const multiline = ['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'questionSystemPrompt', 'userPrompt', 'stylePrompt'].includes(field)
     const labelKey = model === 'chat' && field === 'systemPrompt' ? 'settings.summarySystemPrompt' : `settings.${field}`
     const examples = { chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
     const ttsProvider = model === 'tts' ? state.settings.drafts.tts.provider : null
@@ -1564,7 +1565,7 @@
   function renderSettingsCard(model) {
     const busy = settingsBusy()
     const fields = visibleSettingsFields(model)
-    const promptFields = model === 'chat' ? ['systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt'] : []
+    const promptFields = model === 'chat' ? ['systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'questionSystemPrompt'] : []
     const baseFields = fields.filter(field => !promptFields.includes(field))
     return `
       <section class="card settings-card" aria-labelledby="settings-${model}-title">
@@ -2513,8 +2514,12 @@
         const waiting = summary.phase === 'chapters' || summary.phase === 'mindmap'
         const text = waiting ? t('summary.waitingChapters') : t('summary.noChapters')
         return `<p class="summary-placeholder">${escapeHtml(text)}</p>`
-      }
+        }
       return renderChapters(source)
+    }
+    if (section === 'question') {
+      const ready = summary.phase === 'done' && summary.subtitles.length > 0
+      return renderQuestionSection(summary.id, 'summary', ready)
     }
     if (summary.mindmap && summary.mindmap.trim()) return renderMindMapHtml(summary.mindmap)
     if (summary.phase === 'mindmap') {
@@ -2543,7 +2548,7 @@
                 data-action="summary-section"
                 data-summary-section="${item}"
                 data-focus="summary-section-${item}"
-              >${escapeHtml(t(`player.${item}Tab`))}</button>
+              >${escapeHtml(item === 'question' ? questionTabLabel(summary.type) : t(`player.${item}Tab`))}</button>
             `
           }).join('')}
         </div>
@@ -2596,6 +2601,186 @@
         ${renderSummaryAnalysis(summary)}
       </section>
     `
+  }
+
+  function questionSession(id) {
+    let session = state.questions.get(id)
+    if (!session) {
+      session = { id, messages: [], draft: '', status: 'idle', error: null, run: 0, controller: null }
+      state.questions.set(id, session)
+    }
+    return session
+  }
+
+  function resetQuestionSession(id) {
+    const session = state.questions.get(id)
+    if (!session) return
+    session.controller?.abort()
+    state.questions.delete(id)
+  }
+
+  function questionTabLabel(type) {
+    return t(type === 'audio' ? 'player.questionTabAudio' : 'player.questionTabVideo')
+  }
+
+  function renderQuestionMessages(session) {
+    if (session.messages.length === 0) {
+      return `<p class="summary-placeholder">${escapeHtml(t('question.empty'))}</p>`
+    }
+    return session.messages.map((message, index) => {
+      const user = message.role === 'user'
+      const pending = !user && session.status === 'asking' && index === session.messages.length - 1 && !message.content.trim()
+      const content = user
+        ? `<div class="question-content">${escapeHtml(message.content)}</div>`
+        : `<div class="question-content markdown-body">${pending
+            ? `<p class="question-pending"><span class="spinner spinner-small" aria-hidden="true"></span>${escapeHtml(t('question.answering'))}</p>`
+            : renderMarkdown(message.content)}</div>`
+      return `
+        <div class="question-message question-message-${user ? 'user' : 'assistant'}">
+          <span class="question-role">${escapeHtml(t(user ? 'question.you' : 'question.assistant'))}</span>
+          ${content}
+        </div>
+      `
+    }).join('')
+  }
+
+  function renderQuestionSection(id, scope, ready) {
+    if (!ready) {
+      return `<p class="summary-placeholder">${escapeHtml(t('question.waitingSubtitles'))}</p>`
+    }
+    const session = questionSession(id)
+    const asking = session.status === 'asking'
+    const inputId = `${scope}-question-input`
+    const messagesId = `${scope}-question-messages`
+    const errorId = `${scope}-question-error`
+    const submitId = `${scope}-question-submit`
+    return `
+      <section class="question-panel" aria-label="${escapeHtml(t('question.title'))}">
+        <div class="question-messages" id="${messagesId}" role="log" aria-live="polite">${renderQuestionMessages(session)}</div>
+        <p class="inline-error" id="${errorId}" role="alert"${session.error ? '' : ' hidden'}>${session.error ? escapeHtml(errorText(session.error)) : ''}</p>
+        <form class="question-form" id="${scope}-question-form" data-question-id="${escapeHtml(id)}">
+          <label class="field-label" for="${inputId}">${escapeHtml(t('question.inputLabel'))}</label>
+          <div class="question-input-row">
+            <input
+              id="${inputId}"
+              class="settings-input question-input"
+              type="text"
+              data-question-id="${escapeHtml(id)}"
+              data-question-scope="${scope}"
+              data-focus="${inputId}"
+              maxlength="2000"
+              autocomplete="off"
+              placeholder="${escapeHtml(t('question.placeholder'))}"
+              value="${escapeHtml(session.draft)}"
+            >
+            <button type="submit" class="btn btn-primary btn-small question-submit" id="${submitId}" data-focus="${submitId}"${asking ? ' disabled' : ''}>${escapeHtml(t(asking ? 'question.asking' : 'question.send'))}</button>
+          </div>
+        </form>
+      </section>
+    `
+  }
+
+  function updateQuestionScope(scope, session) {
+    const messages = document.getElementById(`${scope}-question-messages`)
+    if (messages) {
+      messages.innerHTML = renderQuestionMessages(session)
+      messages.scrollTop = messages.scrollHeight
+    }
+    const error = document.getElementById(`${scope}-question-error`)
+    if (error) {
+      error.hidden = !session.error
+      error.textContent = session.error ? errorText(session.error) : ''
+    }
+    const button = document.getElementById(`${scope}-question-submit`)
+    const asking = session.status === 'asking'
+    if (button) {
+      button.disabled = asking
+      button.textContent = t(asking ? 'question.asking' : 'question.send')
+    }
+    const input = document.getElementById(`${scope}-question-input`)
+    if (input && input.value !== session.draft) input.value = session.draft
+  }
+
+  function updateQuestionViews(id) {
+    const session = state.questions.get(id)
+    if (!session) return
+    if (state.summary?.id === id) updateQuestionScope('summary', session)
+    if (state.playingId === id) updateQuestionScope('player', session)
+  }
+
+  async function askQuestion(id) {
+    const session = questionSession(id)
+    if (session.status === 'asking') return
+    const question = session.draft.trim()
+    if (!question) return
+    const history = []
+    for (let index = 0; index + 1 < session.messages.length; index += 2) {
+      const user = session.messages[index]
+      const assistant = session.messages[index + 1]
+      if (user?.role === 'user' && assistant?.role === 'assistant' && assistant.content.trim()) {
+        history.push({ question: user.content, answer: assistant.content })
+      }
+    }
+    const run = session.run + 1
+    session.run = run
+    session.error = null
+    session.status = 'asking'
+    session.draft = ''
+    session.messages.push({ role: 'user', content: question })
+    session.messages.push({ role: 'assistant', content: '' })
+    const controller = new AbortController()
+    session.controller = controller
+    updateQuestionViews(id)
+    try {
+      let response
+      try {
+        response = await fetch(`${API}/videos/${encodeURIComponent(id)}/question`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ question, history }),
+          signal: controller.signal,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) throw error
+        throw { code: 'network' }
+      }
+      if (!response.ok) {
+        if (response.status === 401) throw { code: 'unauthorized' }
+        let body = null
+        try { body = await response.json() } catch { /* handled below */ }
+        throw body?.error && typeof body.error === 'object' ? body.error : { code: 'unknown' }
+      }
+      let completed = false
+      await readSummaryStream(response, event => {
+        if (session.run !== run || !event || typeof event !== 'object') return
+        if (event.type === 'question_delta' && typeof event.delta === 'string') {
+          const assistant = session.messages[session.messages.length - 1]
+          assistant.content += event.delta
+          updateQuestionViews(id)
+          return
+        }
+        if (event.type === 'error') {
+          session.error = event.error && typeof event.error === 'object' ? event.error : { code: 'unknown' }
+          session.status = 'error'
+          updateQuestionViews(id)
+          return
+        }
+        if (event.type === 'done') {
+          completed = true
+          session.status = 'idle'
+          updateQuestionViews(id)
+        }
+      })
+      if (!completed && session.status === 'asking') throw { code: 'unknown' }
+    } catch (error) {
+      if (session.run === run && !controller.signal.aborted) {
+        session.error = error && typeof error === 'object' ? error : { code: 'unknown' }
+        session.status = 'error'
+        updateQuestionViews(id)
+      }
+    } finally {
+      if (session.controller === controller) session.controller = null
+    }
   }
 
   function updateSummaryStreamOutput() {
@@ -3204,6 +3389,9 @@
     if (state.playerSummaryStatus === 'error') {
       return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
     }
+    if (section === 'question') {
+      return renderQuestionSection(video.id, 'player', state.playerSubtitles.length > 0)
+    }
     const hasSummaryContent = state.playerSummaryText.trim() || state.playerChapterSummary.trim() || state.playerMindMap.trim()
     if (!hasSummaryContent) return renderPlayerSummaryEmpty()
     if (section === 'chapters') return renderPlayerChapters()
@@ -3232,7 +3420,7 @@
                 data-action="player-section"
                 data-player-section="${section}"
                 data-focus="player-section-${section}"
-              >${escapeHtml(t(`player.${section}Tab`))}</button>
+              >${escapeHtml(section === 'question' ? questionTabLabel(video.type) : t(`player.${section}Tab`))}</button>
             `
           }).join('')}
         </div>
@@ -3418,7 +3606,9 @@
     const originalLinkLabel = document.getElementById('player-original-link-label')
     if (originalLinkLabel) originalLinkLabel.textContent = t('player.originalVideoLink')
     for (const button of document.querySelectorAll('[data-player-section]')) {
-      button.textContent = t(`player.${button.dataset.playerSection}Tab`)
+      button.textContent = button.dataset.playerSection === 'question'
+        ? questionTabLabel(video.type)
+        : t(`player.${button.dataset.playerSection}Tab`)
     }
     const tabs = document.querySelector('.player-section-tabs')
     if (tabs) tabs.setAttribute('aria-label', t('player.analysisLabel'))
@@ -3772,7 +3962,7 @@
     const run = state.summaryRun + 1
     state.summaryRun = run
     state.summary = {
-      run, id, title: mediaTitle(video), phase: 'loading', section: 'subtitles',
+      run, id, type: video.type, title: mediaTitle(video), phase: 'loading', section: 'subtitles',
       subtitles: [], summary: '', chapterSummary: null, mindmap: null, error: null, updatedAt: null,
     }
     render({ key: 'summary-panel' })
@@ -3818,13 +4008,14 @@
   async function startSummary(id) {
     const video = state.videos.find(candidate => candidate.id === id)
     if (!video) return
+    resetQuestionSession(id)
     summaryController?.abort()
     const controller = new AbortController()
     summaryController = controller
     const run = state.summaryRun + 1
     state.summaryRun = run
     state.summary = {
-      run, id, title: mediaTitle(video), phase: 'transcribing', section: 'subtitles',
+      run, id, type: video.type, title: mediaTitle(video), phase: 'transcribing', section: 'subtitles',
       subtitles: [], summary: '', chapterSummary: '', mindmap: '', error: null,
     }
     clearNotice()
@@ -4722,6 +4913,11 @@
   function handleSubmit(event) {
     const form = event.target
     if (!(form instanceof HTMLFormElement)) return
+    if (form.dataset?.questionId) {
+      event.preventDefault()
+      void askQuestion(form.dataset.questionId)
+      return
+    }
     if (form.id === 'channel-form') {
       event.preventDefault()
       addChannel()
@@ -4751,6 +4947,10 @@
   function handleInput(event) {
     const target = event.target
     if (!(target instanceof HTMLInputElement) && !(target instanceof HTMLTextAreaElement)) return
+    if (target.dataset.questionId) {
+      questionSession(target.dataset.questionId).draft = target.value
+      return
+    }
     if (target.dataset.settingModel && target.dataset.settingField) {
       const model = target.dataset.settingModel
       const field = target.dataset.settingField

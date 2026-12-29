@@ -2718,6 +2718,84 @@ button {
   margin-bottom: 0;
 }
 
+.question-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.question-messages {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 120px;
+}
+
+.question-message {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.question-message-user {
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--bg));
+}
+
+.question-role {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 18px;
+}
+
+.question-content {
+  min-width: 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.question-message-user .question-content {
+  white-space: pre-wrap;
+}
+
+.question-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 13px;
+}
+
+.question-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.question-input-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.question-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.question-submit {
+  flex: none;
+  height: 42px;
+}
+
 .mind-map-html {
   font-size: 14px;
   line-height: 1.7;
