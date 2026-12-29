@@ -2519,6 +2519,24 @@ export function createApp(overrides = {}) {
       ...publicVideo(record), ext: path.extname(file), size: statSync(file).size,
       coverExt: cover ? path.extname(cover) : '', coverSize: cover ? statSync(cover).size : 0,
     }
+    // Read the recognition result (subtitles, summary, chapter summary, mindmap) and include it in the metadata.
+    const recognitionFile = summaryPath(id)
+    if (existsSync(recognitionFile)) {
+      try {
+        const recognition = JSON.parse(readFileSync(recognitionFile, 'utf8'))
+        meta.recognition = {
+          subtitles: Array.isArray(recognition.subtitles) ? recognition.subtitles : [],
+          summary: typeof recognition.summary === 'string' ? recognition.summary : '',
+          chapterSummary: typeof recognition.chapterSummary === 'string' ? recognition.chapterSummary : '',
+          mindmap: typeof recognition.mindmap === 'string' ? recognition.mindmap : '',
+          updatedAt: typeof recognition.updatedAt === 'string' ? recognition.updatedAt : null,
+          asrModel: typeof recognition.asrModel === 'string' ? recognition.asrModel : null,
+          chatModel: typeof recognition.chatModel === 'string' ? recognition.chatModel : null,
+        }
+      } catch {
+        // If the recognition file is corrupt, skip it and continue with the media upload.
+      }
+    }
     async function* body() {
       if (cover) yield* createReadStream(cover)
       yield* createReadStream(file)
@@ -2604,6 +2622,30 @@ export function createApp(overrides = {}) {
         title: cleanText(meta.title, 300), channel: cleanText(meta.channel, 200) || null,
         duration: Number.isFinite(meta.duration) ? meta.duration : null, createdAt: new Date().toISOString(),
       }])
+      // Save the recognition result (subtitles, summary, chapter summary, mindmap) if present.
+      if (meta.recognition && typeof meta.recognition === 'object') {
+        const recognition = meta.recognition
+        const savedRecognition = {
+          version: 1,
+          id,
+          subtitles: Array.isArray(recognition.subtitles) ? recognition.subtitles : [],
+          summary: typeof recognition.summary === 'string' ? recognition.summary : '',
+          chapterSummary: typeof recognition.chapterSummary === 'string' ? recognition.chapterSummary : '',
+          mindmap: typeof recognition.mindmap === 'string' ? recognition.mindmap : '',
+          updatedAt: typeof recognition.updatedAt === 'string' ? recognition.updatedAt : new Date().toISOString(),
+          asrModel: typeof recognition.asrModel === 'string' ? recognition.asrModel : null,
+          chatModel: typeof recognition.chatModel === 'string' ? recognition.chatModel : null,
+        }
+        const recognitionFile = summaryPath(id)
+        const temporary = `${recognitionFile}.${process.pid}.tmp`
+        try {
+          writeFileSync(temporary, JSON.stringify(savedRecognition, null, 2), 'utf8')
+          renameSync(temporary, recognitionFile)
+          saved.push(recognitionFile)
+        } finally {
+          rmSync(temporary, { force: true })
+        }
+      }
     } catch (error) {
       for (const file of saved) rmSync(file, { force: true })
       throw error
