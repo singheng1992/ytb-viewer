@@ -49,6 +49,7 @@
   ])
   // Any whole number of minutes is accepted; longer entries are clamped to one day.
   const PLAYBACK_STOP_MAX_MINUTES = 24 * 60
+  const PLAYBACK_DEFAULT_STOP_MINUTES = 30
 
   const els = {
     content: document.getElementById('content'),
@@ -103,7 +104,7 @@
   }
 
   function readPlaybackPreferences() {
-    const preferences = { queueMode: 'off', stopAfterItem: false }
+    const preferences = { queueMode: 'off', stopAfterItem: false, stopMinutes: PLAYBACK_DEFAULT_STOP_MINUTES }
     try {
       const raw = localStorage.getItem(PLAYBACK_STORAGE_KEY)
       if (raw === null) return preferences
@@ -111,6 +112,9 @@
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return preferences
       if (PLAYBACK_QUEUE_MODES.some(([mode]) => mode === saved.queueMode)) preferences.queueMode = saved.queueMode
       if (typeof saved.stopAfterItem === 'boolean') preferences.stopAfterItem = saved.stopAfterItem
+      if (Number.isInteger(saved.stopMinutes) && saved.stopMinutes >= 1 && saved.stopMinutes <= PLAYBACK_STOP_MAX_MINUTES) {
+        preferences.stopMinutes = saved.stopMinutes
+      }
     } catch {
       // Defaults also cover malformed JSON and unavailable storage.
     }
@@ -122,6 +126,7 @@
       localStorage.setItem(PLAYBACK_STORAGE_KEY, JSON.stringify({
         queueMode: state.playback.queueMode,
         stopAfterItem: state.playback.stopAfterItem,
+        stopMinutes: state.playback.stopMinutes,
       }))
     } catch {
       // Playback still works when persistent storage is blocked.
@@ -227,13 +232,10 @@
     playback: {
       queueMode: playbackPreferences.queueMode,
       stopAfterItem: playbackPreferences.stopAfterItem,
-      // Session-only timers; a reloaded page never inherits a stale deadline.
-      stopAt: null,
-      stopMinutes: 0,
+      // The minutes are a saved preference; the running timer is session-only so a reloaded page never inherits a stale deadline.
+      stopMinutes: playbackPreferences.stopMinutes,
       stopPending: false,
-      startAt: null,
-      startInput: '',
-      startError: false,
+      stopAt: null,
     },
     search: {
       query: '',
@@ -3833,9 +3835,6 @@
     state.restoreScroll = 0
     state.videoError = false
     resetPlayerSummary()
-    // A scheduled start belongs to the item it was set on; a new item plays right away.
-    state.playback.startAt = null
-    state.playback.startError = false
     state.pendingSeek = Number.isFinite(seekTo) && seekTo > 0 ? seekTo : null
     state.pendingSummaryFocus = focusSummary
     // Timestamped subtitles are the default landing tab; only a summary search hit jumps to the summary.
@@ -3863,26 +3862,8 @@
   }
 
   function playbackCountdown(deadline, now = Date.now()) {
-    // Compact clock ("29:59", "1:29:59") so two countdowns still fit on one toolbar row.
+    // Compact clock ("29:59", "1:29:59") keeps the toolbar row short.
     return formatDuration(Math.max(0, (deadline - now) / 1000))
-  }
-
-  function playbackClockTime(deadline) {
-    const date = new Date(deadline)
-    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-  }
-
-  function parsePlaybackTime(value, now = Date.now()) {
-    const match = /^(\d{1,2}):(\d{2})$/.exec(typeof value === 'string' ? value.trim() : '')
-    if (!match) return null
-    const hours = Number(match[1])
-    const minutes = Number(match[2])
-    if (hours > 23 || minutes > 59) return null
-    const date = new Date(now)
-    date.setHours(hours, minutes, 0, 0)
-    // A time that already passed today means tomorrow.
-    if (date.getTime() <= now) date.setDate(date.getDate() + 1)
-    return date.getTime()
   }
 
   function currentMedia() {
@@ -3916,15 +3897,8 @@
       : playback.stopPending
         ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopAtEndPending'))}</span>`
         : ''
-    const startStatus = playback.startAt === null
-      ? ''
-      : `<span class="playback-status" id="playback-start-status">${escapeHtml(t('playback.startPending', {
-        time: playbackClockTime(playback.startAt),
-        remaining: playbackCountdown(playback.startAt),
-      }))}</span>`
-    const scheduleButton = playback.startAt === null
-      ? `<button type="button" class="btn btn-secondary btn-small" data-action="playback-schedule" data-focus="playback-schedule">${escapeHtml(t('playback.startSet'))}</button>`
-      : `<button type="button" class="btn btn-ghost btn-small" data-action="playback-cancel-schedule" data-focus="playback-cancel">${escapeHtml(t('playback.startCancel'))}</button>`
+    // The box mirrors the timer: ticking it arms the timer for the minutes shown, clearing it cancels.
+    const stopActive = playback.stopAt !== null || playback.stopPending
     // One toolbar row on wide screens; the stylesheet stacks the groups when the row would not fit.
     return `
       <div class="playback-controls" role="group" aria-label="${escapeHtml(t('playback.label'))}">
@@ -3940,8 +3914,11 @@
               ${PLAYBACK_QUEUE_MODES.map(([mode, labelKey]) => `<option value="${mode}"${playback.queueMode === mode ? ' selected' : ''}>${escapeHtml(t(labelKey))}</option>`).join('')}
             </select>
           </label>
-          <label class="playback-field">
-            <span class="playback-label">${escapeHtml(t('playback.stopLabel'))}</span>
+          <div class="playback-field playback-stop">
+            <label class="check-label">
+              <input type="checkbox" id="playback-stop-toggle" class="checkbox" data-playback-option="stopToggle" data-focus="playback-stop-toggle" aria-describedby="playback-stop-status"${stopActive ? ' checked' : ''}>
+              <span>${escapeHtml(t('playback.stopLabel'))}</span>
+            </label>
             <input
               type="number"
               id="playback-stop"
@@ -3952,27 +3929,16 @@
               min="1"
               max="${PLAYBACK_STOP_MAX_MINUTES}"
               step="1"
-              placeholder="${escapeHtml(t('playback.stopOff'))}"
-              aria-describedby="playback-stop-status"${playback.stopMinutes > 0 ? ` value="${playback.stopMinutes}"` : ''}
+              aria-label="${escapeHtml(t('playback.stopMinutesLabel'))}"
+              value="${playback.stopMinutes}"
             >
             <span class="playback-unit">${escapeHtml(t('playback.stopUnit'))}</span>
-          </label>
+          </div>
           <label class="check-label playback-check">
             <input type="checkbox" id="playback-stop-after" class="checkbox" data-playback-option="stopAfter" data-focus="playback-stop-after"${playback.stopAfterItem ? ' checked' : ''}>
             <span>${escapeHtml(t('playback.stopAfterItem'))}</span>
           </label>
           ${stopStatus}
-          ${playback.stopAt !== null || playback.stopPending
-            ? `<button type="button" class="btn btn-ghost btn-small btn-icon" data-action="playback-stop-clear" data-focus="playback-stop-clear" aria-label="${escapeHtml(t('playback.stopClear'))}" title="${escapeHtml(t('playback.stopClear'))}">${ICONS.close}</button>`
-            : ''}
-        </div>
-        <div class="playback-group playback-schedule">
-          <label class="playback-field">
-            <input type="time" id="playback-start-time" class="settings-input playback-time" data-focus="playback-start-time" aria-label="${escapeHtml(t('playback.startLabel'))}" value="${escapeHtml(playback.startInput)}">
-          </label>
-          ${scheduleButton}
-          ${startStatus}
-          ${playback.startError ? `<span class="inline-error" id="playback-start-error" role="alert">${escapeHtml(t('playback.startInvalid'))}</span>` : ''}
         </div>
       </div>
     `
@@ -3989,32 +3955,18 @@
 
   function updatePlaybackCountdown(now = Date.now()) {
     const playback = state.playback
-    if (playback.stopAt === null && playback.startAt === null) return
+    if (playback.stopAt === null) return
     const stop = document.getElementById('playback-stop-status')
     if (stop && playback.stopAt !== null) stop.textContent = t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt, now) })
-    const start = document.getElementById('playback-start-status')
-    if (start && playback.startAt !== null) {
-      start.textContent = t('playback.startPending', {
-        time: playbackClockTime(playback.startAt),
-        remaining: playbackCountdown(playback.startAt, now),
-      })
-    }
   }
 
   function tickPlaybackTimers(now = Date.now()) {
     if (state.playingId === null) return
     const playback = state.playback
     let rebuilt = false
-    if (playback.startAt !== null && now >= playback.startAt) {
-      playback.startAt = null
-      rebuilt = true
-      const player = currentMedia()
-      if (player) playMedia(player)
-      applyNotice('success', message('playback.startedNotice'))
-    }
     if (playback.stopAt !== null && now >= playback.stopAt) {
+      // The minutes stay as entered; only the running timer ends, which also clears the box.
       playback.stopAt = null
-      playback.stopMinutes = 0
       rebuilt = true
       if (playback.stopAfterItem) {
         playback.stopPending = true
@@ -4069,23 +4021,32 @@
     updatePlaybackControls()
   }
 
-  function setStopTimer(raw) {
-    const minutes = Math.floor(Number(raw))
-    // Empty, zero, negative, or non-numeric input all mean "off".
-    if (raw === '' || !Number.isFinite(minutes) || minutes < 1) {
-      Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false })
-    } else {
-      const clamped = Math.min(minutes, PLAYBACK_STOP_MAX_MINUTES)
-      Object.assign(state.playback, { stopAt: Date.now() + clamped * 60_000, stopMinutes: clamped, stopPending: false })
-    }
+  function stopTimerActive() {
+    return state.playback.stopAt !== null || state.playback.stopPending
+  }
+
+  function setStopEnabled(enabled) {
+    const playback = state.playback
+    if (enabled === stopTimerActive()) return
+    if (enabled) playback.stopAt = Date.now() + playback.stopMinutes * 60_000
+    else playback.stopAt = null
+    playback.stopPending = false
     updatePlaybackControls()
   }
 
-  function clearStopTimer() {
-    Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false })
+  function setStopMinutes(raw) {
+    const minutes = Math.floor(Number(raw))
+    const playback = state.playback
+    // Empty, zero, negative, or non-numeric entries are ignored; the field snaps back to the last valid minutes.
+    if (raw === '' || !Number.isFinite(minutes) || minutes < 1) {
+      updatePlaybackControls()
+      return
+    }
+    playback.stopMinutes = Math.min(minutes, PLAYBACK_STOP_MAX_MINUTES)
+    savePlaybackPreferences()
+    // A running timer follows the new value; an idle one only remembers it.
+    if (playback.stopAt !== null) playback.stopAt = Date.now() + playback.stopMinutes * 60_000
     updatePlaybackControls()
-    // The clear button disappears with the timer, so hand focus back to the minutes field.
-    focusByKey('playback-stop')
   }
 
   function setStopAfterItem(enabled) {
@@ -4095,48 +4056,13 @@
     updatePlaybackControls()
   }
 
-  function schedulePlaybackStart(raw) {
-    const startAt = parsePlaybackTime(raw)
-    const playback = state.playback
-    if (startAt === null) {
-      playback.startError = true
-      updatePlaybackControls()
-      return
-    }
-    playback.startAt = startAt
-    playback.startInput = String(raw).trim()
-    playback.startError = false
-    const player = currentMedia()
-    if (player) {
-      // Hold the media until the scheduled time; autoplay must not start it in the meantime.
-      player.removeAttribute('autoplay')
-      player.pause()
-    }
-    updatePlaybackControls()
-  }
-
-  function cancelScheduledStart() {
-    state.playback.startAt = null
-    updatePlaybackControls()
-  }
-
   function resetPlaybackTimers() {
-    Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false, startAt: null, startError: false })
+    Object.assign(state.playback, { stopAt: null, stopPending: false })
   }
 
   function handleMediaEnded(event) {
     const target = event.target
     if (target instanceof HTMLMediaElement && target.id === 'player-video' && state.playingId !== null) finishPlaybackItem(target)
-  }
-
-  function handleMediaPlay(event) {
-    const target = event.target
-    if (!(target instanceof HTMLMediaElement) || target.id !== 'player-video') return
-    if (state.playback.startAt !== null && !target.paused) {
-      // Playback started by hand before the scheduled time, so the schedule no longer applies.
-      state.playback.startAt = null
-      updatePlaybackControls()
-    }
   }
 
   function handlePlaybackTiming(event) {
@@ -4392,18 +4318,6 @@
       stepPlayback(Number(target.dataset.step))
       return
     }
-    if (action === 'playback-schedule') {
-      schedulePlaybackStart(document.getElementById('playback-start-time')?.value)
-      return
-    }
-    if (action === 'playback-cancel-schedule') {
-      cancelScheduledStart()
-      return
-    }
-    if (action === 'playback-stop-clear') {
-      clearStopTimer()
-      return
-    }
     if (action === 'play') {
       startPlay(target.dataset.videoId, target.dataset.focus)
       return
@@ -4599,8 +4513,12 @@
       return
     }
     if (!(target instanceof HTMLInputElement)) return
+    if (target.dataset.playbackOption === 'stopToggle') {
+      setStopEnabled(target.checked)
+      return
+    }
     if (target.dataset.playbackOption === 'stop') {
-      setStopTimer(target.value)
+      setStopMinutes(target.value)
       return
     }
     if (target.dataset.playbackOption === 'stopAfter') {
@@ -4718,7 +4636,6 @@
   els.content.addEventListener('loadedmetadata', handleSubtitleTiming, true)
   // Media events do not bubble, so the capture phase on document is where they can be observed.
   document.addEventListener('ended', handleMediaEnded, true)
-  document.addEventListener('play', handleMediaPlay, true)
   document.addEventListener('timeupdate', handlePlaybackTiming, true)
 
   applyStaticTranslations()

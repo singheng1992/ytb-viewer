@@ -2137,17 +2137,12 @@ button {
 }
 
 .playback-select,
-.playback-time,
 .playback-minutes {
   width: auto;
   min-width: 96px;
   height: 34px;
   padding: 6px 10px;
   font-size: 13px;
-}
-
-.playback-time {
-  min-width: 104px;
 }
 
 .playback-minutes {
@@ -2193,35 +2188,31 @@ button {
     flex: 1 1 0;
   }
 
-  .playback-timers .playback-field,
-  .playback-timers .check-label,
-  .playback-timers .playback-status,
-  .playback-schedule .playback-status,
-  .playback-schedule .inline-error {
+  .playback-timers > .playback-field,
+  .playback-timers > .playback-stop,
+  .playback-timers > .check-label,
+  .playback-timers > .playback-status {
     flex: 1 0 100%;
   }
 
-  .playback-schedule .playback-field {
-    flex: 1 1 auto;
-  }
-
-  .playback-timers .playback-label {
-    flex: 0 0 56px;
+  /* Line the select and the minutes field up under each other. */
+  .playback-timers .playback-label,
+  .playback-stop .check-label {
+    flex: 0 0 78px;
   }
 
   .playback-timers .playback-select,
-  .playback-timers .playback-minutes,
-  .playback-schedule .playback-time {
+  .playback-timers .playback-minutes {
     flex: 1 1 auto;
     min-width: 0;
   }
 
-  /* The countdown reads as part of the stop timer, so it precedes the checkbox. */
-  .playback-timers .playback-status {
+  /* The countdown reads as part of the stop timer, so it precedes the "after this item" box. */
+  .playback-timers > .playback-status {
     order: 1;
   }
 
-  .playback-timers .check-label {
+  .playback-timers > .check-label {
     order: 2;
   }
 }

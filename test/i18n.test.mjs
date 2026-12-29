@@ -503,6 +503,13 @@ function setStopMinutes(booted, value) {
   booted.listeners.change({ target: input })
 }
 
+function setStopToggle(booted, checked) {
+  const input = new FakeInputElement('playback-stop-toggle')
+  input.dataset = { playbackOption: 'stopToggle' }
+  input.checked = checked
+  booted.listeners.change({ target: input })
+}
+
 // The sandbox clock is replaced so deadlines can be reached without waiting.
 function mockDate(booted, start) {
   const clock = { now: start.getTime() }
@@ -2020,7 +2027,7 @@ test('player steps through the list, follows the queue mode on end, and persists
   assert.equal(elements.get('content').innerHTML, html)
 
   changePlaybackOption(booted, 'mode', 'sequential')
-  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: false })
+  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: false, stopMinutes: 30 })
   assert.equal(booted.writes.filter(([key]) => key === 'ytb-viewer-tabs').length, 0, 'playback preferences never touch tab storage')
   assert.match(controls.innerHTML, /<option value="sequential" selected>/)
   booted.listeners.ended({ target: media })
@@ -2066,23 +2073,31 @@ test('player steps through the list, follows the queue mode on end, and persists
   assert.match(html, /data-step="1"[^>]* disabled>/)
 
   // Saved preferences restore on the next visit; malformed or invalid values fall back to defaults.
-  const restored = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopAfterItem: true }) })
+  const restored = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopAfterItem: true, stopMinutes: 45 }) })
   await settle()
   clickDataAction(restored, { action: 'play', videoId: 'v1' })
   let restoredHtml = restored.elements.get('content').innerHTML
   assert.match(restoredHtml, /<option value="loop" selected>/)
   assert.match(restoredHtml, /id="playback-stop-after"[^>]* checked>/)
-  for (const savedPlayback of ['{not json', JSON.stringify({ queueMode: 'shuffle', stopAfterItem: 'yes' })]) {
+  assert.match(restoredHtml, /id="playback-stop"[^>]*value="45"/)
+  assert.doesNotMatch(restoredHtml, /id="playback-stop-toggle"[^>]* checked/, 'saved minutes never start a timer by themselves')
+  for (const savedPlayback of ['{not json', JSON.stringify({ queueMode: 'shuffle', stopAfterItem: 'yes', stopMinutes: 'x' })]) {
     const fallback = bootApp(null, { savedTabs, videos, savedPlayback })
     await settle()
     clickDataAction(fallback, { action: 'play', videoId: 'v1' })
     restoredHtml = fallback.elements.get('content').innerHTML
     assert.match(restoredHtml, /<option value="off" selected>/)
     assert.doesNotMatch(restoredHtml, /id="playback-stop-after"[^>]* checked>/)
+    assert.match(restoredHtml, /id="playback-stop"[^>]*value="30"/)
   }
+  const outOfRange = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopAfterItem: true, stopMinutes: 5000 }) })
+  await settle()
+  clickDataAction(outOfRange, { action: 'play', videoId: 'v1' })
+  assert.match(outOfRange.elements.get('content').innerHTML, /<option value="loop" selected>/)
+  assert.match(outOfRange.elements.get('content').innerHTML, /id="playback-stop"[^>]*value="30"/, 'minutes above a day fall back to the default')
 })
 
-test('sleep timer pauses at the deadline, or after the current item when asked', async () => {
+test('sleep timer runs only while its box is ticked, for any number of minutes', async () => {
   const videos = [
     { id: 'v1', type: 'video', title: 'First', createdAt: '2026-03-01T00:00:00.000Z', size: 1, hasSummary: false },
     { id: 'v2', type: 'video', title: 'Second', createdAt: '2026-02-01T00:00:00.000Z', size: 1, hasSummary: false },
@@ -2101,52 +2116,65 @@ test('sleep timer pauses at the deadline, or after the current item when asked',
   let pauses = 0
   media.pause = () => { pauses += 1 }
   elements.set('player-video', media)
-  // The minutes field is empty with an "off" placeholder until a timer is set.
-  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*placeholder="关闭"/)
-  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*min="1"[^>]*max="1440"/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop"[^>]*value=/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /data-action="playback-stop-clear"/)
+  // Unticked by default: the field holds the saved minutes and nothing counts down.
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-toggle"[^>]* checked/)
+  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*min="1"[^>]*max="1440"[^>]*value="30"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /playback-schedule|playback-start/, 'scheduled start is gone')
 
+  // Minutes can be prepared without starting anything.
   setStopMinutes(booted, '7')
   assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="7"/)
-  assert.match(controls.innerHTML, /<span class="playback-unit">分钟</)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
+  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: false, stopMinutes: 7 })
+
+  // Ticking the box starts the timer for the shown minutes.
+  setStopToggle(booted, true)
+  assert.match(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.match(controls.innerHTML, /id="playback-stop-status">还剩 7:00</)
-  assert.match(controls.innerHTML, /data-action="playback-stop-clear"[^>]*aria-label="取消定时停止"/)
   clock.advance(1000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(stopStatus.textContent, '还剩 6:59')
   assert.equal(pauses, 0)
-
   clock.advance(6 * 60_000 + 59_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
   assert.equal(elements.get('live-status').textContent, '定时停止：已暂停播放。')
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/)
+  // The finished timer clears the box but keeps the minutes.
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  assert.doesNotMatch(controls.innerHTML, /data-action="playback-stop-clear"/)
+  assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="7"/)
   // An expired timer does not fire twice.
   clock.advance(60_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
 
-  // Any whole number of minutes works: fractions floor, huge values clamp to one day, junk turns the timer off.
+  // Ticking again restarts; new minutes re-arm a running timer.
+  setStopToggle(booted, true)
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 7:00</)
+  setStopMinutes(booted, '90')
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 1:30:00</)
+  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: false, stopMinutes: 90 })
+  // Fractions floor, huge values clamp to one day, junk snaps back to the last valid minutes without touching the timer.
   setStopMinutes(booted, '2.9')
   assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="2"/)
   setStopMinutes(booted, '99999')
   assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="1440"/)
   assert.match(controls.innerHTML, /id="playback-stop-status">还剩 24:00:00</)
-  for (const junk of ['abc', '-5', '0']) {
+  for (const junk of ['abc', '-5', '0', '']) {
     setStopMinutes(booted, junk)
-    assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/, junk)
-    assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/, junk)
+    assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="1440"/, junk)
+    assert.match(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/, junk)
+    assert.match(controls.innerHTML, /id="playback-stop-status">还剩 24:00:00</, junk)
   }
-  setStopMinutes(booted, '45')
-  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 45:00</)
-  // The clear button turns the timer off.
-  clickDataAction(booted, { action: 'playback-stop-clear' })
+
+  // Unticking cancels the timer.
+  setStopToggle(booted, false)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  assert.doesNotMatch(controls.innerHTML, /data-action="playback-stop-clear"/)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/)
+  clock.advance(60_000)
+  booted.listeners.timeupdate({ target: media })
+  assert.equal(pauses, 1)
 
   // With "stop after this item" the item plays to the end and the queue does not advance.
   setStopMinutes(booted, '15')
@@ -2154,111 +2182,27 @@ test('sleep timer pauses at the deadline, or after the current item when asked',
   after.dataset = { playbackOption: 'stopAfter' }
   after.checked = true
   booted.listeners.change({ target: after })
-  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: true })
+  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopAfterItem: true, stopMinutes: 15 })
+  setStopToggle(booted, true)
   clock.advance(15 * 60_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
   assert.equal(elements.get('live-status').textContent, '定时停止：本项播完后停止。')
   assert.match(controls.innerHTML, /id="playback-stop-status">本项播完后停止</)
+  assert.match(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/, 'still ticked while waiting for the end')
   booted.listeners.ended({ target: media })
   assert.match(elements.get('content').innerHTML, /class="player-title">Second</)
   assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   booted.listeners.ended({ target: media })
   assert.match(elements.get('content').innerHTML, /class="player-title">Third</, 'the next end advances again')
 
-  // Emptying the field and leaving the player both clear the timer.
-  setStopMinutes(booted, '45')
-  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 45:00</)
-  setStopMinutes(booted, '')
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  setStopMinutes(booted, '45')
+  // Leaving the player stops the timer but keeps the minutes for next time.
+  setStopToggle(booted, true)
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 15:00</)
   clickDataAction(booted, { action: 'back' })
   clickDataAction(booted, { action: 'play', videoId: 'v1' })
-  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop"[^>]*value=/)
+  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*value="15"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
-})
-
-test('scheduled start holds the media until the time, and a manual start cancels it', async () => {
-  const videos = [
-    { id: 'v1', type: 'video', title: 'First', createdAt: '2026-03-01T00:00:00.000Z', size: 1, hasSummary: false },
-    { id: 'v2', type: 'video', title: 'Second', createdAt: '2026-02-01T00:00:00.000Z', size: 1, hasSummary: false },
-  ]
-  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'video', searchType: 'all' })
-  const booted = bootApp(null, { savedTabs, videos })
-  const { elements } = booted
-  const clock = mockDate(booted, new Date(2026, 0, 1, 10, 0, 0))
-  await settle()
-  clickDataAction(booted, { action: 'play', videoId: 'v1' })
-  const controls = mountPlaybackControls(booted)
-  const media = new FakeMediaElement('player-video')
-  let pauses = 0
-  let plays = 0
-  let autoplayRemoved = 0
-  media.pause = () => { pauses += 1 }
-  media.play = () => { plays += 1 }
-  media.removeAttribute = name => { if (name === 'autoplay') autoplayRemoved += 1 }
-  elements.set('player-video', media)
-  const input = new FakeInputElement('playback-start-time')
-  elements.set(input.id, input)
-  assert.match(elements.get('content').innerHTML, /data-action="playback-schedule"[^>]*>定时开始</)
-  assert.doesNotMatch(elements.get('content').innerHTML, /data-action="playback-cancel-schedule"/)
-
-  // An empty time is an inline error and changes nothing.
-  input.value = ''
-  clickDataAction(booted, { action: 'playback-schedule' })
-  assert.match(controls.innerHTML, /id="playback-start-error" role="alert">请先选择开始时间。</)
-  assert.equal(pauses, 0)
-
-  // 20:30 is ten and a half hours away from the mocked 10:00.
-  input.value = '20:30'
-  clickDataAction(booted, { action: 'playback-schedule' })
-  assert.equal(pauses, 1)
-  assert.equal(autoplayRemoved, 1)
-  assert.doesNotMatch(controls.innerHTML, /playback-start-error/)
-  assert.match(controls.innerHTML, /value="20:30"/)
-  assert.match(controls.innerHTML, /id="playback-start-status">将于 20:30 播放（10:30:00）</)
-  assert.match(controls.innerHTML, /data-action="playback-cancel-schedule"[^>]*>取消</)
-  assert.doesNotMatch(controls.innerHTML, /data-action="playback-schedule"/)
-  const startStatus = new FakeElement('playback-start-status')
-  elements.set(startStatus.id, startStatus)
-  clock.advance(10 * 3_600_000)
-  booted.listeners.timeupdate({ target: media })
-  assert.equal(startStatus.textContent, '将于 20:30 播放（30:00）')
-  assert.equal(plays, 0)
-
-  clock.advance(30 * 60_000)
-  booted.listeners.timeupdate({ target: media })
-  assert.equal(plays, 1)
-  assert.equal(elements.get('live-status').textContent, '定时开始：开始播放。')
-  assert.doesNotMatch(controls.innerHTML, /playback-start-status/)
-  assert.match(controls.innerHTML, /data-action="playback-schedule"/)
-  clock.advance(60_000)
-  booted.listeners.timeupdate({ target: media })
-  assert.equal(plays, 1, 'the schedule fires once')
-
-  // A time that already passed today means tomorrow.
-  clock.advance(1000)
-  input.value = '09:00'
-  clickDataAction(booted, { action: 'playback-schedule' })
-  assert.match(controls.innerHTML, /id="playback-start-status">将于 09:00 播放（12:28:59）</)
-  clickDataAction(booted, { action: 'playback-cancel-schedule' })
-  assert.doesNotMatch(controls.innerHTML, /playback-start-status/)
-
-  // Starting by hand before the time drops the schedule; a stale autoplay event does not.
-  input.value = '22:00'
-  clickDataAction(booted, { action: 'playback-schedule' })
-  assert.match(controls.innerHTML, /playback-start-status/)
-  media.paused = true
-  booted.listeners.play({ target: media })
-  assert.match(controls.innerHTML, /playback-start-status/)
-  media.paused = false
-  booted.listeners.play({ target: media })
-  assert.doesNotMatch(controls.innerHTML, /playback-start-status/)
-
-  // Moving to another item plays it right away, so the schedule is dropped.
-  clickDataAction(booted, { action: 'playback-schedule' })
-  assert.match(controls.innerHTML, /playback-start-status/)
-  clickDataAction(booted, { action: 'playback-step', step: '1' })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Second</)
-  assert.doesNotMatch(elements.get('content').innerHTML, /playback-start-status/)
 })
