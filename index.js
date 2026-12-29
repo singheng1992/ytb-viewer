@@ -66,6 +66,7 @@ const DEFAULT_MIMO_STYLE_PROMPT = '自然、清晰、稳定地朗读。'
 const TTS_PROVIDERS = new Set(['mimo', 'openai'])
 const DEFAULT_CHAT_SYSTEM_PROMPT = '你是视频内容总结助手。只依据用户提供的字幕，用简体中文输出准确、结构清晰的总结。先概括主题，再列出核心要点；不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT = '你是视频章节总结助手。只依据用户提供的字幕，用简体中文按内容脉络划分章节并概括每章要点。每章以“## 章节标题”开头，标题下用简洁的一段文字总结；不要输出前言、结语或总摘要，不要编造字幕中没有的信息。'
+const DEFAULT_CHAT_MINDMAP_SYSTEM_PROMPT = '你是视频思维导图助手。只依据用户提供的字幕，用简体中文把内容整理成层级清晰的思维导图，并只输出可直接渲染的 HTML 片段。输出结构：<div class="mind-map-root"><strong>中心主题</strong></div><ul class="mind-map-branches"><li><strong>一级分支</strong><ul><li>二级要点</li></ul></li></ul>。使用 ul、li、strong、span、p 等语义化标签，最多三层；不要输出 Markdown、解释、代码围栏、<script>、<style>、外链资源或内联事件属性，不要编造字幕中没有的信息。'
 const DEFAULT_CHAT_USER_PROMPT = '视频标题：{{title}}\\n\\n字幕内容：\\n{{transcript}}'
 const DEFAULT_TRANSLATE_SYSTEM_PROMPT = '你是专业的字幕翻译。把用户给出的字幕逐条翻译成简体中文：严格保留 [编号] 开头的行格式和行数，每行只输出对应编号的译文；不要解释，不要合并或拆分行，不要添加引号或 Markdown。专有名词和产品名保留原文。'
 // The two supported OpenAI-compatible ASR families. The type picks the default
@@ -76,16 +77,16 @@ const ASR_DIARIZE_TYPE = ASR_TYPES[1]
 // Model settings saved from the web page override environment variables field by field.
 const MODEL_SETTING_FIELDS = Object.freeze({
   asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt'],
+  chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt'],
   translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
   tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
 })
 const MODEL_SETTING_LIMITS = {
   provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-  prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, userPrompt: 8192,
+  prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, userPrompt: 8192,
   stylePrompt: 8192,
 }
-const PROMPT_FIELDS = new Set(['prompt', 'systemPrompt', 'chapterSystemPrompt'])
+const PROMPT_FIELDS = new Set(['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt'])
 const DOWNLOAD_SETTING_FIELDS = Object.freeze(['autoSync', 'retries', 'maxConcurrent', 'metadataTimeoutMs', 'ytDlpArgs'])
 const DOWNLOAD_SETTING_LIMITS = Object.freeze({
   retries: [0, 10],
@@ -358,6 +359,7 @@ function resolveOptions(overrides = {}) {
     chatModel: overrides.chatModel ?? env.CHAT_MODEL ?? 'gpt-4o-mini',
     chatSystemPrompt: overrides.chatSystemPrompt ?? env.CHAT_SYSTEM_PROMPT ?? DEFAULT_CHAT_SYSTEM_PROMPT,
     chatChapterSystemPrompt: overrides.chatChapterSystemPrompt ?? env.CHAT_CHAPTER_SYSTEM_PROMPT ?? DEFAULT_CHAT_CHAPTER_SYSTEM_PROMPT,
+    chatMindmapSystemPrompt: overrides.chatMindmapSystemPrompt ?? env.CHAT_MINDMAP_SYSTEM_PROMPT ?? DEFAULT_CHAT_MINDMAP_SYSTEM_PROMPT,
     chatUserPrompt: overrides.chatUserPrompt ?? env.CHAT_USER_PROMPT ?? DEFAULT_CHAT_USER_PROMPT,
     // Translation falls back to the chat model per field; speech synthesis must be configured explicitly.
     translateBaseUrl: overrides.translateBaseUrl ?? env.TRANSLATE_BASE_URL ?? '',
@@ -1199,13 +1201,14 @@ export function createApp(overrides = {}) {
       subtitles,
       summary: saved.summary,
       chapterSummary: typeof saved.chapterSummary === 'string' ? saved.chapterSummary : '',
+      mindmap: typeof saved.mindmap === 'string' ? saved.mindmap : '',
       updatedAt: typeof saved.updatedAt === 'string' ? saved.updatedAt : null,
       asrModel: typeof saved.asrModel === 'string' ? saved.asrModel : null,
       chatModel: typeof saved.chatModel === 'string' ? saved.chatModel : null,
     }
   }
 
-  function saveRecognitionResult(id, transcript, summary, chapterSummary, config = effectiveOptions()) {
+  function saveRecognitionResult(id, transcript, summary, chapterSummary, mindmap, config = effectiveOptions()) {
     const file = summaryPath(id)
     const temporary = `${file}.${process.pid}.tmp`
     const saved = {
@@ -1216,6 +1219,7 @@ export function createApp(overrides = {}) {
         : [{ start: null, end: null, text: transcript.text }],
       summary,
       chapterSummary,
+      mindmap,
       updatedAt: new Date().toISOString(),
       asrModel: config.asrModel,
       chatModel: config.chatModel,
@@ -2959,7 +2963,13 @@ export function createApp(overrides = {}) {
         chapterSummary += delta
         writeSummaryEvent(res, { type: 'chapter_delta', delta })
       }, config, config.chatChapterSystemPrompt)
-      const saved = saveRecognitionResult(id, transcript, summary, chapterSummary, config)
+      writeSummaryEvent(res, { type: 'status', phase: 'mindmap' })
+      let mindmap = ''
+      await streamChatSummary(record, transcript.text, chatEndpoint, controller.signal, delta => {
+        mindmap += delta
+        writeSummaryEvent(res, { type: 'mindmap_delta', delta })
+      }, config, config.chatMindmapSystemPrompt)
+      const saved = saveRecognitionResult(id, transcript, summary, chapterSummary, mindmap, config)
       writeSummaryEvent(res, { type: 'done', updatedAt: saved.updatedAt })
     } catch (error) {
       if (timedOut) {

@@ -204,7 +204,11 @@ function bootApp(savedLanguage = null, {
           apiKeySet: true, apiKeyStored: false, overridden: [],
         },
         chat: {
-          values: { baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini', systemPrompt: '总结字幕', chapterSystemPrompt: '按章节总结字幕', userPrompt: '{{title}}\n{{transcript}}' },
+          values: {
+            baseUrl: 'https://chat.example/v1', apiKey: '', model: 'gpt-4o-mini',
+            systemPrompt: '总结字幕', chapterSystemPrompt: '按章节总结字幕',
+            mindmapSystemPrompt: '按思维导图输出 HTML', userPrompt: '{{title}}\n{{transcript}}',
+          },
           apiKeySet: false, apiKeyStored: false, overridden: [],
         },
         translate: {
@@ -1576,20 +1580,33 @@ test('translation tests include unsaved chat fallbacks and chat edits invalidate
   assert.equal(settingsApi.requests.some(request => request.method === 'PUT'), false)
 })
 
-test('chapter system prompt is edited and saved independently within the shared chat model settings', async () => {
+test('summary, chapter, and mindmap system prompts are edited and saved independently within the shared chat model settings', async () => {
   const savedTabs = JSON.stringify({ tab: 'settings', libraryType: 'video', searchType: 'all' })
   const booted = bootApp(null, { savedTabs })
   const { elements, settingsApi } = booted
   await settle()
   clickSettingsSection(booted, 'models')
+  const html = elements.get('content').innerHTML
+  assert.match(html, /for="settings-chat-systemPrompt">总结摘要系统提示词<\/label>/)
   assert.match(elements.get('content').innerHTML, /for="settings-chat-chapterSystemPrompt">章节总结系统提示词<\/label>/)
   assert.match(elements.get('content').innerHTML, /id="settings-chat-chapterSystemPrompt"[^>]*>按章节总结字幕<\/textarea>/)
+  assert.match(html, /for="settings-chat-mindmapSystemPrompt">思维导图系统提示词<\/label>/)
+  assert.match(html, /id="settings-chat-mindmapSystemPrompt"[^>]*>按思维导图输出 HTML<\/textarea>/)
+  assert.match(html, /class="settings-prompt-group"[\s\S]*?总结摘要[\s\S]*?class="settings-prompt-group"[\s\S]*?章节总结[\s\S]*?class="settings-prompt-group"[\s\S]*?思维导图/)
+  setSettingsInput(booted, 'chat', 'systemPrompt', '生成总结摘要', true)
   setSettingsInput(booted, 'chat', 'chapterSystemPrompt', '按内容脉络生成独立章节', true)
+  setSettingsInput(booted, 'chat', 'mindmapSystemPrompt', '输出层级清晰的 HTML 思维导图', true)
   submitSettings(booted)
   await settle()
   const saved = settingsApi.requests.find(request => request.method === 'PUT')
   assert.deepEqual(JSON.parse(JSON.stringify(saved.body)), {
-    models: { chat: { chapterSystemPrompt: '按内容脉络生成独立章节' } },
+    models: {
+      chat: {
+        systemPrompt: '生成总结摘要',
+        chapterSystemPrompt: '按内容脉络生成独立章节',
+        mindmapSystemPrompt: '输出层级清晰的 HTML 思维导图',
+      },
+    },
   })
 })
 
@@ -1688,6 +1705,8 @@ test('recognized videos and audio can regenerate summaries and Chinese dubbing w
       { type: 'summary_delta', delta: 'Regenerated summary' },
       { type: 'status', phase: 'chapters' },
       { type: 'chapter_delta', delta: '## 第一章\n独立章节总结' },
+      { type: 'status', phase: 'mindmap' },
+      { type: 'mindmap_delta', delta: '<div class="mind-map-root"><strong>主题</strong></div><script>alert(1)</script><ul class="mind-map-branches"><li><strong>分支</strong><ul><li>要点</li></ul></li></ul>' },
       { type: 'done', updatedAt: '2026-01-03T00:00:00.000Z' },
     ]
     const dubbed = {
@@ -1724,6 +1743,7 @@ test('recognized videos and audio can regenerate summaries and Chinese dubbing w
     clickDataAction(booted, { action: 'summary-section', summarySection: 'summary' })
     assert.match(summaryPanel.innerHTML, /id="summary-output"/)
     assert.match(summaryPanel.innerHTML, /Saved summary/)
+    assert.match(summaryPanel.innerHTML, /class="player-summary-output markdown-body" id="summary-output"><p>Saved summary<\/p>/)
     clickDataAction(booted, { action: 'summary-section', summarySection: 'chapters' })
     assert.match(summaryPanel.innerHTML, /class="player-chapters"/)
     assert.match(summaryPanel.innerHTML, /Saved summary/, 'legacy results derive chapters from the saved summary')
@@ -1735,12 +1755,17 @@ test('recognized videos and audio can regenerate summaries and Chinese dubbing w
     clickDataAction(booted, { action: 'summarize-selected' })
     for (let round = 0; round < 12; round += 1) await settle()
     assert.deepEqual(booted.summaryRequests, [id])
-    assert.match(booted.elements.get('content').innerHTML, /字幕、内容总结与章节总结已保存/)
+    assert.match(booted.elements.get('content').innerHTML, /字幕、总结摘要、章节总结与思维导图已保存/)
     clickDataAction(booted, { action: 'summary-section', summarySection: 'summary' })
     assert.match(summaryPanel.innerHTML, /Regenerated summary/)
     clickDataAction(booted, { action: 'summary-section', summarySection: 'chapters' })
     assert.match(summaryPanel.innerHTML, /独立章节总结/)
     assert.doesNotMatch(summaryPanel.innerHTML, /Regenerated summary/, 'new chapters come from their own stream')
+    clickDataAction(booted, { action: 'summary-section', summarySection: 'mindmap' })
+    assert.match(summaryPanel.innerHTML, /class="mind-map-html"/)
+    assert.match(summaryPanel.innerHTML, /class="mind-map-root"><strong>主题<\/strong>/)
+    assert.match(summaryPanel.innerHTML, /class="mind-map-branches"><li><strong>分支<\/strong><ul><li>要点<\/li><\/ul><\/li><\/ul>/)
+    assert.doesNotMatch(summaryPanel.innerHTML, /<script|alert\(1\)/)
 
     videos.push(dubbed)
     clickDataAction(booted, { action: 'dub-selected' })
@@ -1763,6 +1788,7 @@ test('library player shows only the playing item with media above the analysis, 
     ],
     summary: '## 核心摘要\n- 第一点\n- 第二点\n- 第三点\n- 第四点\n\n## 行动计划\n继续探索。',
     chapterSummary: '## 独立第一章\n这是单独生成的章节内容。\n\n## 独立第二章\n第二章内容。',
+    mindmap: '<div class="mind-map-root"><strong>思维主题</strong></div><ul class="mind-map-branches"><li><strong>分支一</strong><ul><li>要点一</li></ul></li></ul>',
   }
   const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'audio', searchType: 'all' })
   const booted = bootApp(null, { savedTabs, videos, playerSummary })
@@ -1797,13 +1823,15 @@ test('library player shows only the playing item with media above the analysis, 
   assert.match(panel.innerHTML, /class="player-chapters"/)
   assert.match(panel.innerHTML, /独立第一章/)
   assert.match(panel.innerHTML, /这是单独生成的章节内容。/)
+  assert.match(panel.innerHTML, /class="player-chapter-content markdown-body"><p>这是单独生成的章节内容。<\/p>/)
   assert.doesNotMatch(panel.innerHTML, /行动计划/)
   assert.equal(elements.get('content').innerHTML, workspaceHtml, 'tab switches do not replace the media element')
 
   booted.listeners.click({ target: elements.get('player-section-mindmap') })
-  assert.match(panel.innerHTML, /class="mind-map-root"/)
-  assert.match(panel.innerHTML, /<details class="mind-map-branch" open>/)
-  assert.match(panel.innerHTML, /另有 1 个要点/)
+  assert.match(panel.innerHTML, /class="mind-map-html"/)
+  assert.match(panel.innerHTML, /class="mind-map-root"><strong>思维主题<\/strong>/)
+  assert.match(panel.innerHTML, /class="mind-map-branches"><li><strong>分支一<\/strong><ul><li>要点一<\/li><\/ul><\/li><\/ul>/)
+  assert.doesNotMatch(panel.innerHTML, /<details class="mind-map-branch"/)
 
   booted.listeners.click({ target: elements.get('player-section-subtitles') })
   assert.match(panel.innerHTML, /data-action="seek-subtitle" data-seconds="4"/)
@@ -1822,6 +1850,8 @@ test('library player shows only the playing item with media above the analysis, 
 
   booted.listeners.keydown({ target: elements.get('player-section-subtitles'), key: 'ArrowRight', preventDefault() {} })
   assert.match(panel.innerHTML, /id="player-summary-output"/)
+  assert.match(panel.innerHTML, /<h2>核心摘要<\/h2>/)
+  assert.match(panel.innerHTML, /<ul><li>第一点<\/li><li>第二点<\/li>/)
   assert.equal(elements.get('player-section-summary').attributes['aria-selected'], 'true')
   clickDataAction(booted, { action: 'back' })
   const closedHtml = elements.get('content').innerHTML

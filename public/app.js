@@ -11,7 +11,7 @@
   const PLAYER_SECTION_ORDER = Object.freeze(['subtitles', 'summary', 'chapters', 'mindmap'])
   const SETTINGS_FIELDS = Object.freeze({
     asr: ['type', 'baseUrl', 'apiKey', 'model', 'responseFormat', 'prompt'],
-    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt'],
+    chat: ['baseUrl', 'apiKey', 'model', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt'],
     translate: ['baseUrl', 'apiKey', 'model', 'systemPrompt'],
     tts: ['provider', 'baseUrl', 'apiKey', 'model', 'voice', 'stylePrompt'],
   })
@@ -28,7 +28,7 @@
   })
   const SETTINGS_FIELD_LIMITS = Object.freeze({
     provider: 32, type: 64, baseUrl: 2048, apiKey: 4096, model: 256, voice: 128, responseFormat: 64,
-    prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, userPrompt: 8192,
+    prompt: 8192, systemPrompt: 8192, chapterSystemPrompt: 8192, mindmapSystemPrompt: 8192, userPrompt: 8192,
     stylePrompt: 8192,
   })
   const TTS_PROVIDER_PRESETS = Object.freeze({
@@ -222,6 +222,7 @@
     playerSubtitles: [],
     playerSummaryText: '',
     playerChapterSummary: '',
+    playerMindMap: '',
     playerSection: 'subtitles',
     playerSummaryStatus: 'idle',
     playerSummaryError: null,
@@ -526,7 +527,7 @@
   }
 
   function summaryBusy() {
-    return ['loading', 'transcribing', 'summarizing', 'chapters'].includes(state.summary?.phase)
+    return ['loading', 'transcribing', 'summarizing', 'chapters', 'mindmap'].includes(state.summary?.phase)
   }
 
   function dubBusy() {
@@ -1482,7 +1483,8 @@
     const id = `settings-${model}-${field}`
     const value = state.settings.drafts[model][field]
     const secret = field === 'apiKey'
-    const multiline = ['prompt', 'systemPrompt', 'chapterSystemPrompt', 'userPrompt', 'stylePrompt'].includes(field)
+    const multiline = ['prompt', 'systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt', 'userPrompt', 'stylePrompt'].includes(field)
+    const labelKey = model === 'chat' && field === 'systemPrompt' ? 'settings.summarySystemPrompt' : `settings.${field}`
     const examples = { chat: 'gpt-4o-mini', translate: 'gpt-4o-mini', tts: 'tts-1' }
     const ttsProvider = model === 'tts' ? state.settings.drafts.tts.provider : null
     let placeholder = ''
@@ -1530,7 +1532,7 @@
       : `<input ${shared} type="${secret ? 'password' : field === 'baseUrl' ? 'url' : 'text'}"${field === 'baseUrl' ? ' inputmode="url"' : ''} autocomplete="${secret ? 'new-password' : 'off'}" autocapitalize="none" value="${escapeHtml(value)}">`
     return `
       <div class="settings-field settings-field-${field}">
-        <label class="field-label" for="${id}">${escapeHtml(t(`settings.${field}`))}</label>
+        <label class="field-label" for="${id}">${escapeHtml(t(labelKey))}</label>
         ${control}
       </div>
     `
@@ -1561,6 +1563,9 @@
 
   function renderSettingsCard(model) {
     const busy = settingsBusy()
+    const fields = visibleSettingsFields(model)
+    const promptFields = model === 'chat' ? ['systemPrompt', 'chapterSystemPrompt', 'mindmapSystemPrompt'] : []
+    const baseFields = fields.filter(field => !promptFields.includes(field))
     return `
       <section class="card settings-card" aria-labelledby="settings-${model}-title">
         <div class="settings-card-head">
@@ -1573,8 +1578,18 @@
         </div>
         <fieldset class="settings-fields"${busy ? ' disabled' : ''}>
           <div class="settings-grid">
-            ${visibleSettingsFields(model).map(field => renderSettingsField(model, field)).join('')}
+            ${baseFields.map(field => renderSettingsField(model, field)).join('')}
           </div>
+          ${promptFields.length > 0 ? `
+            <div class="settings-prompt-groups">
+              ${promptFields.map(field => `
+                <section class="settings-prompt-group" aria-labelledby="settings-prompt-group-${field}">
+                  <h3 class="settings-prompt-heading" id="settings-prompt-group-${field}">${escapeHtml(t(`settings.promptGroup.${field}`))}</h3>
+                  ${renderSettingsField(model, field)}
+                </section>
+              `).join('')}
+            </div>
+          ` : ''}
           <div class="settings-card-footer">
             <button type="button" class="btn btn-secondary" data-action="test-settings" data-model="${model}" data-focus="settings-test-${model}"${busy ? ' disabled' : ''}>
               ${escapeHtml(state.settings.testing === model ? t('settings.testing') : t('settings.test'))}
@@ -2225,7 +2240,7 @@
             title="${escapeHtml(t('library.recognitionTitle'))}"
             aria-busy="${summarizing ? 'true' : 'false'}"
             ${selectedCount !== 1 || state.uploadProgress || state.deleting || state.confirmDelete || summarizing || dubbing ? 'disabled' : ''}
-          >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : state.summary?.phase === 'chapters' ? escapeHtml(t('library.chaptersShort')) : escapeHtml(t('library.recognition'))}</button>
+          >${state.summary?.phase === 'loading' ? escapeHtml(t('library.loadingShort')) : state.summary?.phase === 'transcribing' ? escapeHtml(t('library.transcribingShort')) : state.summary?.phase === 'summarizing' ? escapeHtml(t('library.summarizingShort')) : state.summary?.phase === 'chapters' ? escapeHtml(t('library.chaptersShort')) : state.summary?.phase === 'mindmap' ? escapeHtml(t('library.mindmapShort')) : escapeHtml(t('library.recognition'))}</button>
           <button
             type="button"
             class="btn btn-secondary btn-small"
@@ -2476,6 +2491,7 @@
     if (summary.phase === 'transcribing') return t('summary.statusTranscribing')
     if (summary.phase === 'summarizing') return t('summary.statusSummarizing')
     if (summary.phase === 'chapters') return t('summary.statusChapters')
+    if (summary.phase === 'mindmap') return t('summary.statusMindmap')
     if (summary.phase === 'loading') return t('summary.statusLoading')
     return summary.phase === 'done' ? t('summary.statusDone') : t('summary.statusIncomplete')
   }
@@ -2486,18 +2502,26 @@
       return `<div class="player-subtitle-output" id="subtitle-output">${renderSubtitles(summary)}</div>`
     }
     if (section === 'summary') {
-      return `<pre class="player-summary-output${summary.summary ? '' : ' summary-placeholder'}" id="summary-output">${escapeHtml(plainSummaryText(summaryOutput(summary)))}</pre>`
+      if (!summary.summary.trim()) {
+        return `<p class="summary-placeholder">${escapeHtml(summaryOutput(summary))}</p>`
+      }
+      return `<div class="player-summary-output markdown-body" id="summary-output">${renderMarkdown(summary.summary)}</div>`
     }
     if (section === 'chapters') {
-      const source = summary.chapterSummary ?? summary.summary
+      const source = summary.chapterSummary ?? (summary.phase === 'done' ? summary.summary : '')
       if (!source.trim()) {
-        const text = summary.phase === 'chapters' ? t('summary.waitingChapters') : t('summary.noChapters')
+        const waiting = summary.phase === 'chapters' || summary.phase === 'mindmap'
+        const text = waiting ? t('summary.waitingChapters') : t('summary.noChapters')
         return `<p class="summary-placeholder">${escapeHtml(text)}</p>`
       }
       return renderChapters(source)
     }
-    if (!summary.summary.trim()) return `<p class="summary-placeholder">${escapeHtml(summaryOutput(summary))}</p>`
-    return renderMindMap(summary.title, summary.summary)
+    if (summary.mindmap && summary.mindmap.trim()) return renderMindMapHtml(summary.mindmap)
+    if (summary.phase === 'mindmap') {
+      return `<p class="summary-placeholder">${escapeHtml(t('summary.waitingMindmap'))}</p>`
+    }
+    if (summary.phase === 'done' && summary.summary.trim()) return renderMindMap(summary.title, summary.summary)
+    return `<p class="summary-placeholder">${escapeHtml(t('summary.noMindmap'))}</p>`
   }
 
   function renderSummaryAnalysis(summary) {
@@ -2593,6 +2617,8 @@
     if (subtitles) subtitles.scrollTop = subtitles.scrollHeight
     const output = document.getElementById('summary-output')
     if (output) output.scrollTop = output.scrollHeight
+    const mindmap = document.getElementById('mindmap-output')
+    if (mindmap) mindmap.scrollTop = mindmap.scrollHeight
   }
 
   function updateSummaryView() {
@@ -2689,6 +2715,7 @@
     state.playerSubtitles = []
     state.playerSummaryText = ''
     state.playerChapterSummary = ''
+    state.playerMindMap = ''
     state.playerSummaryStatus = 'idle'
     state.playerSummaryError = null
     state.playerActiveSubtitle = -1
@@ -2744,6 +2771,330 @@
     }).join('\n')
   }
 
+  const MARKDOWN_LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/
+  const MARKDOWN_FENCE = /^\s*(`{3,}|~{3,})\s*([\w-]*)\s*$/
+  const MARKDOWN_HEADING = /^\s{0,3}(#{1,6})\s+(.*?)\s*#*\s*$/
+  const MARKDOWN_HR = /^\s{0,3}([-*_])(?:\s*\1){2,}\s*$/
+  const MARKDOWN_QUOTE = /^\s{0,3}>\s?/
+
+  function safeMarkdownUrl(raw) {
+    const value = String(raw ?? '').trim()
+    if (!value) return ''
+    if (/^(?:https?:|mailto:)/i.test(value)) return value
+    if (value.startsWith('#') || (value.startsWith('/') && !value.startsWith('//'))) return value
+    return ''
+  }
+
+  function renderInlineMarkdown(value) {
+    const stash = []
+    const hold = html => {
+      stash.push(html)
+      return `\u0000${stash.length - 1}\u0000`
+    }
+    let text = String(value ?? '')
+    text = text.replace(/(`+)([^`]*?)\1/g, (match, ticks, code) => hold(`<code>${escapeHtml(code.trim())}</code>`))
+    text = text.replace(/(!?)\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g, (match, bang, label, url) => {
+      const href = safeMarkdownUrl(url)
+      if (!href) return hold(escapeHtml(label))
+      return hold(`<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(label.trim() || href)}</a>`)
+    })
+    text = escapeHtml(text)
+    text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+    text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>')
+    text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>')
+    text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+    text = text.replace(/(^|[^_])_([^_\n]+)_/g, '$1<em>$2</em>')
+    text = text.replace(/\n/g, '<br>')
+    return text.replace(/\u0000(\d+)\u0000/g, (match, index) => stash[Number(index)])
+  }
+
+  function isMarkdownBlockStart(line) {
+    return MARKDOWN_FENCE.test(line) || MARKDOWN_HEADING.test(line) || MARKDOWN_HR.test(line)
+      || MARKDOWN_QUOTE.test(line) || MARKDOWN_LIST.test(line)
+  }
+
+  function splitMarkdownTableRow(line) {
+    let value = line.trim()
+    if (value.startsWith('|')) value = value.slice(1)
+    if (value.endsWith('|')) value = value.slice(0, -1)
+    return value.split('|').map(cell => cell.trim())
+  }
+
+  function isMarkdownTableStart(lines, index) {
+    if (index + 1 >= lines.length) return false
+    if (!lines[index].includes('|') || !lines[index + 1].includes('-')) return false
+    const separator = splitMarkdownTableRow(lines[index + 1])
+    if (separator.length < 2) return false
+    if (!separator.every(cell => /^:?-{3,}:?$/.test(cell))) return false
+    return splitMarkdownTableRow(lines[index]).length === separator.length
+  }
+
+  function renderMarkdownList(lines, start) {
+    const first = MARKDOWN_LIST.exec(lines[start])
+    const indent = first[1].length
+    const ordered = /\d/.test(first[2])
+    const items = []
+    let index = start
+    while (index < lines.length) {
+      const match = MARKDOWN_LIST.exec(lines[index])
+      if (!match || match[1].length !== indent || /\d/.test(match[2]) !== ordered) break
+      const content = [renderInlineMarkdown(match[3].trim())]
+      const nested = []
+      index += 1
+      while (index < lines.length) {
+        const line = lines[index]
+        if (!line.trim()) {
+          if (index + 1 < lines.length && /^\s+/.test(lines[index + 1])) {
+            nested.push('')
+            index += 1
+            continue
+          }
+          break
+        }
+        const nestedMatch = MARKDOWN_LIST.exec(line)
+        if (nestedMatch) {
+          if (nestedMatch[1].length > indent) {
+            nested.push(line.slice(Math.min(line.length, indent + 2)))
+            index += 1
+            continue
+          }
+          break
+        }
+        if (/^\s+/.test(line)) {
+          nested.push(line.slice(Math.min(line.length, indent + 2)))
+          index += 1
+          continue
+        }
+        if (isMarkdownBlockStart(line)) break
+        content.push(renderInlineMarkdown(line.trim()))
+        index += 1
+      }
+      let inner = content.join('<br>')
+      if (nested.some(part => part.trim())) inner += renderMarkdownBlocks(nested)
+      items.push(`<li>${inner}</li>`)
+      if (index < lines.length && !lines[index].trim()) {
+        let look = index
+        while (look < lines.length && !lines[look].trim()) look += 1
+        const nextMatch = look < lines.length ? MARKDOWN_LIST.exec(lines[look]) : null
+        if (nextMatch && nextMatch[1].length === indent && /\d/.test(nextMatch[2]) === ordered) {
+          index = look
+          continue
+        }
+      }
+    }
+    return { html: ordered ? `<ol>${items.join('')}</ol>` : `<ul>${items.join('')}</ul>`, next: index }
+  }
+
+  function renderMarkdownBlocks(lines) {
+    let html = ''
+    let index = 0
+    while (index < lines.length) {
+      const line = lines[index]
+      if (!line.trim()) {
+        index += 1
+        continue
+      }
+      const fence = MARKDOWN_FENCE.exec(line)
+      if (fence) {
+        const marker = fence[1]
+        const language = fence[2] ? ` class="language-${escapeHtml(fence[2])}"` : ''
+        const code = []
+        const closing = new RegExp(`^\\s*${marker[0] === '`' ? '`' : '~'}{${marker.length},}\\s*$`)
+        index += 1
+        while (index < lines.length && !closing.test(lines[index])) {
+          code.push(lines[index])
+          index += 1
+        }
+        if (index < lines.length) index += 1
+        html += `<pre><code${language}>${escapeHtml(code.join('\n'))}</code></pre>`
+        continue
+      }
+      const heading = MARKDOWN_HEADING.exec(line)
+      if (heading) {
+        const level = heading[1].length
+        html += `<h${level}>${renderInlineMarkdown(heading[2])}</h${level}>`
+        index += 1
+        continue
+      }
+      if (MARKDOWN_HR.test(line)) {
+        html += '<hr>'
+        index += 1
+        continue
+      }
+      if (MARKDOWN_QUOTE.test(line)) {
+        const quoted = []
+        while (index < lines.length && MARKDOWN_QUOTE.test(lines[index])) {
+          quoted.push(lines[index].replace(MARKDOWN_QUOTE, ''))
+          index += 1
+        }
+        html += `<blockquote>${renderMarkdownBlocks(quoted)}</blockquote>`
+        continue
+      }
+      if (MARKDOWN_LIST.test(line)) {
+        const parsed = renderMarkdownList(lines, index)
+        html += parsed.html
+        index = parsed.next
+        continue
+      }
+      if (isMarkdownTableStart(lines, index)) {
+        const header = splitMarkdownTableRow(lines[index])
+        index += 2
+        const rows = []
+        while (index < lines.length && lines[index].trim() && lines[index].includes('|')) {
+          rows.push(splitMarkdownTableRow(lines[index]))
+          index += 1
+        }
+        html += `<table><thead><tr>${header.map(cell => `<th>${renderInlineMarkdown(cell)}</th>`).join('')}</tr></thead>`
+        if (rows.length > 0) {
+          html += `<tbody>${rows.map(row => `<tr>${header.map((cell, cellIndex) => `<td>${renderInlineMarkdown(row[cellIndex] ?? '')}</td>`).join('')}</tr>`).join('')}</tbody>`
+        }
+        html += '</table>'
+        continue
+      }
+      const paragraph = []
+      while (index < lines.length && lines[index].trim()
+        && (paragraph.length === 0 || (!isMarkdownBlockStart(lines[index]) && !isMarkdownTableStart(lines, index)))) {
+        paragraph.push(lines[index].trim())
+        index += 1
+      }
+      html += `<p>${renderInlineMarkdown(paragraph.join('\n'))}</p>`
+    }
+    return html
+  }
+
+  function renderMarkdown(source) {
+    const lines = String(source ?? '').replace(/\r\n?/g, '\n').split('\n')
+    return renderMarkdownBlocks(lines).trim()
+  }
+
+  const MINDMAP_ALLOWED_TAGS = new Set([
+    'div', 'section', 'article', 'header', 'footer', 'main', 'nav', 'aside',
+    'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p',
+    'strong', 'b', 'em', 'i', 'u', 's', 'span', 'a', 'br', 'hr',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td', 'code', 'pre', 'blockquote',
+    'details', 'summary', 'figure', 'figcaption', 'mark', 'small', 'sub', 'sup', 'dl', 'dt', 'dd',
+  ])
+  const MINDMAP_VOID_TAGS = new Set(['br', 'hr'])
+  const MINDMAP_ALLOWED_ATTRS = new Set([
+    'class', 'title', 'aria-label', 'role', 'href', 'target', 'rel', 'open',
+    'colspan', 'rowspan', 'start',
+  ])
+
+  function escapeHtmlText(value) {
+    return String(value ?? '')
+      .replace(/&(?!(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]+);)/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+  }
+
+  function safeHtmlUrl(raw) {
+    const value = String(raw ?? '')
+      .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/[\u0000-\u001f\u007f]/g, '')
+      .trim()
+    if (/^(?:https?:|mailto:)/i.test(value)) return value
+    if (value.startsWith('#') || (value.startsWith('/') && !value.startsWith('//'))) return value
+    return ''
+  }
+
+  function sanitizeHtmlAttributes(tag, raw) {
+    const output = []
+    const pattern = /([a-zA-Z_:][-a-zA-Z0-9_:.]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g
+    let match
+    while ((match = pattern.exec(raw))) {
+      const name = match[1].toLowerCase()
+      const value = match[2] ?? match[3] ?? match[4]
+      if (name.startsWith('on') || !MINDMAP_ALLOWED_ATTRS.has(name)) continue
+      if (name === 'open') {
+        if (tag === 'details') output.push('open')
+        continue
+      }
+      if (value === undefined) continue
+      if (name === 'href') {
+        const href = safeHtmlUrl(value)
+        if (!href) continue
+        output.push(`href="${escapeHtml(href)}"`)
+        if (tag === 'a') output.push('target="_blank"', 'rel="noopener noreferrer"')
+        continue
+      }
+      if (name === 'class') {
+        const names = value.replace(/[^A-Za-z0-9 _-]/g, ' ').trim()
+        if (names) output.push(`class="${escapeHtml(names)}"`)
+        continue
+      }
+      if (name === 'colspan' || name === 'rowspan' || name === 'start') {
+        if (/^\d{1,3}$/.test(value.trim())) output.push(`${name}="${value.trim()}"`)
+        continue
+      }
+      if (name === 'target' || name === 'rel') continue
+      output.push(`${name}="${escapeHtml(value)}"`)
+    }
+    return output.join(' ')
+  }
+
+  function sanitizeHtml(html) {
+    let source = String(html ?? '')
+    source = source.replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+    source = source.replace(/<(script|style|iframe|object|embed|svg|math|template|noscript|textarea|select|form|button|input|link|meta)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi, '')
+    source = source.replace(/<(?:\/?)(?:script|style|iframe|object|embed|svg|math|template|noscript|textarea|select|form|button|input|link|meta)\b[^>]*>/gi, '')
+    let output = ''
+    let index = 0
+    while (index < source.length) {
+      const lt = source.indexOf('<', index)
+      if (lt < 0) {
+        output += escapeHtmlText(source.slice(index))
+        break
+      }
+      if (lt > index) output += escapeHtmlText(source.slice(index, lt))
+      let end = -1
+      let quote = null
+      for (let cursor = lt + 1; cursor < source.length; cursor += 1) {
+        const char = source[cursor]
+        if (quote) {
+          if (char === quote) quote = null
+          continue
+        }
+        if (char === '"' || char === "'") {
+          quote = char
+          continue
+        }
+        if (char === '>') {
+          end = cursor
+          break
+        }
+      }
+      if (end < 0) {
+        if (!/^\/?[A-Za-z!]/.test(source.slice(lt + 1))) {
+          output += '&lt;'
+          index = lt + 1
+          continue
+        }
+        break
+      }
+      const raw = source.slice(lt + 1, end)
+      index = end + 1
+      if (raw.startsWith('!')) continue
+      const closing = raw.startsWith('/')
+      const match = /^\/?\s*([A-Za-z][A-Za-z0-9-]*)([\s\S]*)$/.exec(raw)
+      if (!match) continue
+      const tag = match[1].toLowerCase()
+      if (!MINDMAP_ALLOWED_TAGS.has(tag)) continue
+      if (closing) {
+        if (!MINDMAP_VOID_TAGS.has(tag)) output += `</${tag}>`
+        continue
+      }
+      const attrsRaw = match[2] ?? ''
+      const attrs = sanitizeHtmlAttributes(tag, attrsRaw)
+      output += `<${tag}${attrs ? ` ${attrs}` : ''}>`
+    }
+    return output
+  }
+
+  function renderMindMapHtml(value) {
+    return `<div class="mind-map-html" id="mindmap-output">${sanitizeHtml(value)}</div>`
+  }
+
   function playerSummarySections(value = state.playerSummaryText) {
     const source = value.replace(/\r\n?/g, '\n').trim()
     if (!source) return []
@@ -2796,9 +3147,9 @@
         ${sections.map((section, index) => `
           <li class="player-chapter">
             <span class="player-chapter-number" aria-hidden="true">${String(index + 1).padStart(2, '0')}</span>
-            <div>
+            <div class="player-chapter-body">
               <h3>${escapeHtml(section.title || t('player.introduction'))}</h3>
-              ${section.content ? `<p>${escapeHtml(plainSummaryText(section.content))}</p>` : ''}
+              ${section.content ? `<div class="player-chapter-content markdown-body">${renderMarkdown(section.content)}</div>` : ''}
             </div>
           </li>
         `).join('')}
@@ -2838,6 +3189,7 @@
   }
 
   function renderPlayerMindMap(video) {
+    if (state.playerMindMap.trim()) return renderMindMapHtml(state.playerMindMap)
     return renderMindMap(mediaTitle(video), state.playerSummaryText)
   }
 
@@ -2852,10 +3204,14 @@
     if (state.playerSummaryStatus === 'error') {
       return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
     }
-    if (!state.playerSummaryText.trim()) return renderPlayerSummaryEmpty()
+    const hasSummaryContent = state.playerSummaryText.trim() || state.playerChapterSummary.trim() || state.playerMindMap.trim()
+    if (!hasSummaryContent) return renderPlayerSummaryEmpty()
     if (section === 'chapters') return renderPlayerChapters()
     if (section === 'mindmap') return renderPlayerMindMap(video)
-    return `<pre class="player-summary-output" id="player-summary-output">${escapeHtml(plainSummaryText(state.playerSummaryText))}</pre>`
+    if (!state.playerSummaryText.trim()) {
+      return `<p class="summary-placeholder">${escapeHtml(t('player.noSummary'))}</p>`
+    }
+    return `<div class="player-summary-output markdown-body" id="player-summary-output">${renderMarkdown(state.playerSummaryText)}</div>`
   }
 
   function renderPlayerAnalysis(video) {
@@ -2970,6 +3326,7 @@
         : []
       state.playerSummaryText = typeof saved.summary === 'string' ? saved.summary : ''
       state.playerChapterSummary = typeof saved.chapterSummary === 'string' ? saved.chapterSummary : ''
+      state.playerMindMap = typeof saved.mindmap === 'string' ? saved.mindmap : ''
       state.playerSummaryStatus = 'ready'
       updatePlayerSummaryPanel()
       if (state.pendingSummaryFocus) {
@@ -3416,7 +3773,7 @@
     state.summaryRun = run
     state.summary = {
       run, id, title: mediaTitle(video), phase: 'loading', section: 'subtitles',
-      subtitles: [], summary: '', chapterSummary: null, error: null, updatedAt: null,
+      subtitles: [], summary: '', chapterSummary: null, mindmap: null, error: null, updatedAt: null,
     }
     render({ key: 'summary-panel' })
     try {
@@ -3431,6 +3788,7 @@
         : []
       state.summary.summary = typeof saved.summary === 'string' ? saved.summary : ''
       state.summary.chapterSummary = typeof saved.chapterSummary === 'string' ? saved.chapterSummary : null
+      state.summary.mindmap = typeof saved.mindmap === 'string' ? saved.mindmap : null
       state.summary.updatedAt = typeof saved.updatedAt === 'string' ? saved.updatedAt : null
       state.summary.phase = 'done'
       renderBackground()
@@ -3467,7 +3825,7 @@
     state.summaryRun = run
     state.summary = {
       run, id, title: mediaTitle(video), phase: 'transcribing', section: 'subtitles',
-      subtitles: [], summary: '', chapterSummary: '', error: null,
+      subtitles: [], summary: '', chapterSummary: '', mindmap: '', error: null,
     }
     clearNotice()
     render({ key: 'summary-panel' })
@@ -3491,7 +3849,7 @@
       }
       await readSummaryStream(response, event => {
         if (state.summary?.run !== run || !event || typeof event !== 'object') return
-        if (event.type === 'status' && ['transcribing', 'summarizing', 'chapters'].includes(event.phase)) {
+        if (event.type === 'status' && ['transcribing', 'summarizing', 'chapters', 'mindmap'].includes(event.phase)) {
           state.summary.phase = event.phase
           updateSummaryView()
           return
@@ -3512,6 +3870,11 @@
         }
         if (event.type === 'chapter_delta' && typeof event.delta === 'string') {
           state.summary.chapterSummary = (state.summary.chapterSummary ?? '') + event.delta
+          updateSummaryStreamOutput()
+          return
+        }
+        if (event.type === 'mindmap_delta' && typeof event.delta === 'string') {
+          state.summary.mindmap = (state.summary.mindmap ?? '') + event.delta
           updateSummaryStreamOutput()
           return
         }
