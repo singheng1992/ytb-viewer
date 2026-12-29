@@ -496,6 +496,13 @@ function changePlaybackOption(booted, option, value) {
   booted.listeners.change({ target: select })
 }
 
+function setStopMinutes(booted, value) {
+  const input = new FakeInputElement('playback-stop')
+  input.dataset = { playbackOption: 'stop' }
+  input.value = value
+  booted.listeners.change({ target: input })
+}
+
 // The sandbox clock is replaced so deadlines can be reached without waiting.
 function mockDate(booted, start) {
   const clock = { now: start.getTime() }
@@ -2094,29 +2101,55 @@ test('sleep timer pauses at the deadline, or after the current item when asked',
   let pauses = 0
   media.pause = () => { pauses += 1 }
   elements.set('player-video', media)
-  assert.match(elements.get('content').innerHTML, /<option value="0" selected>关闭<\/option>/)
+  // The minutes field is empty with an "off" placeholder until a timer is set.
+  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*placeholder="关闭"/)
+  assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*min="1"[^>]*max="1440"/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop"[^>]*value=/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /data-action="playback-stop-clear"/)
 
-  changePlaybackOption(booted, 'stop', '30')
-  assert.match(controls.innerHTML, /<option value="30" selected>/)
-  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 30:00</)
+  setStopMinutes(booted, '7')
+  assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="7"/)
+  assert.match(controls.innerHTML, /<span class="playback-unit">分钟</)
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 7:00</)
+  assert.match(controls.innerHTML, /data-action="playback-stop-clear"[^>]*aria-label="取消定时停止"/)
   clock.advance(1000)
   booted.listeners.timeupdate({ target: media })
-  assert.equal(stopStatus.textContent, '还剩 29:59')
+  assert.equal(stopStatus.textContent, '还剩 6:59')
   assert.equal(pauses, 0)
 
-  clock.advance(29 * 60_000 + 59_000)
+  clock.advance(6 * 60_000 + 59_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
   assert.equal(elements.get('live-status').textContent, '定时停止：已暂停播放。')
-  assert.match(controls.innerHTML, /<option value="0" selected>/)
-  assert.doesNotMatch(controls.innerHTML, /playback-stop-status/)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
+  assert.doesNotMatch(controls.innerHTML, /data-action="playback-stop-clear"/)
   // An expired timer does not fire twice.
   clock.advance(60_000)
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
 
+  // Any whole number of minutes works: fractions floor, huge values clamp to one day, junk turns the timer off.
+  setStopMinutes(booted, '2.9')
+  assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="2"/)
+  setStopMinutes(booted, '99999')
+  assert.match(controls.innerHTML, /id="playback-stop"[^>]*value="1440"/)
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 24:00:00</)
+  for (const junk of ['abc', '-5', '0']) {
+    setStopMinutes(booted, junk)
+    assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/, junk)
+    assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/, junk)
+  }
+  setStopMinutes(booted, '45')
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 45:00</)
+  // The clear button turns the timer off.
+  clickDataAction(booted, { action: 'playback-stop-clear' })
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
+  assert.doesNotMatch(controls.innerHTML, /data-action="playback-stop-clear"/)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop"[^>]*value=/)
+
   // With "stop after this item" the item plays to the end and the queue does not advance.
-  changePlaybackOption(booted, 'stop', '15')
+  setStopMinutes(booted, '15')
   const after = new FakeInputElement('playback-stop-after')
   after.dataset = { playbackOption: 'stopAfter' }
   after.checked = true
@@ -2126,23 +2159,23 @@ test('sleep timer pauses at the deadline, or after the current item when asked',
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
   assert.equal(elements.get('live-status').textContent, '定时停止：本项播完后停止。')
-  assert.match(controls.innerHTML, /playback-stop-status">本项播完后停止</)
+  assert.match(controls.innerHTML, /id="playback-stop-status">本项播完后停止</)
   booted.listeners.ended({ target: media })
   assert.match(elements.get('content').innerHTML, /class="player-title">Second</)
-  assert.doesNotMatch(controls.innerHTML, /playback-stop-status/)
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
   booted.listeners.ended({ target: media })
   assert.match(elements.get('content').innerHTML, /class="player-title">Third</, 'the next end advances again')
 
-  // Turning the timer off and leaving the player both clear it.
-  changePlaybackOption(booted, 'stop', '45')
-  assert.match(controls.innerHTML, /<option value="45" selected>/)
-  changePlaybackOption(booted, 'stop', '0')
-  assert.doesNotMatch(controls.innerHTML, /playback-stop-status/)
-  changePlaybackOption(booted, 'stop', '45')
+  // Emptying the field and leaving the player both clear the timer.
+  setStopMinutes(booted, '45')
+  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 45:00</)
+  setStopMinutes(booted, '')
+  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
+  setStopMinutes(booted, '45')
   clickDataAction(booted, { action: 'back' })
   clickDataAction(booted, { action: 'play', videoId: 'v1' })
-  assert.match(elements.get('content').innerHTML, /<option value="0" selected>/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /playback-stop-status/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop"[^>]*value=/)
+  assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
 })
 
 test('scheduled start holds the media until the time, and a manual start cancels it', async () => {

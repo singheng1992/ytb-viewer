@@ -2137,7 +2137,8 @@ button {
 }
 
 .playback-select,
-.playback-time {
+.playback-time,
+.playback-minutes {
   width: auto;
   min-width: 96px;
   height: 34px;
@@ -2147,6 +2148,18 @@ button {
 
 .playback-time {
   min-width: 104px;
+}
+
+.playback-minutes {
+  width: 84px;
+  min-width: 84px;
+}
+
+.playback-unit {
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 20px;
+  white-space: nowrap;
 }
 
 .playback-controls .check-label {
@@ -2197,6 +2210,7 @@ button {
   }
 
   .playback-timers .playback-select,
+  .playback-timers .playback-minutes,
   .playback-schedule .playback-time {
     flex: 1 1 auto;
     min-width: 0;

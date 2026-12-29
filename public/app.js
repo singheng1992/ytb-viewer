@@ -47,7 +47,8 @@
     ['loop', 'playback.modeLoop'],
     ['repeat', 'playback.modeRepeat'],
   ])
-  const PLAYBACK_STOP_MINUTES = Object.freeze([15, 30, 45, 60, 90])
+  // Any whole number of minutes is accepted; longer entries are clamped to one day.
+  const PLAYBACK_STOP_MAX_MINUTES = 24 * 60
 
   const els = {
     content: document.getElementById('content'),
@@ -3941,16 +3942,29 @@
           </label>
           <label class="playback-field">
             <span class="playback-label">${escapeHtml(t('playback.stopLabel'))}</span>
-            <select id="playback-stop" class="settings-input playback-select" data-playback-option="stop" data-focus="playback-stop">
-              <option value="0"${playback.stopMinutes === 0 ? ' selected' : ''}>${escapeHtml(t('playback.stopOff'))}</option>
-              ${PLAYBACK_STOP_MINUTES.map(minutes => `<option value="${minutes}"${playback.stopMinutes === minutes ? ' selected' : ''}>${escapeHtml(t('playback.stopMinutes', { minutes }))}</option>`).join('')}
-            </select>
+            <input
+              type="number"
+              id="playback-stop"
+              class="settings-input playback-minutes"
+              data-playback-option="stop"
+              data-focus="playback-stop"
+              inputmode="numeric"
+              min="1"
+              max="${PLAYBACK_STOP_MAX_MINUTES}"
+              step="1"
+              placeholder="${escapeHtml(t('playback.stopOff'))}"
+              aria-describedby="playback-stop-status"${playback.stopMinutes > 0 ? ` value="${playback.stopMinutes}"` : ''}
+            >
+            <span class="playback-unit">${escapeHtml(t('playback.stopUnit'))}</span>
           </label>
           <label class="check-label playback-check">
             <input type="checkbox" id="playback-stop-after" class="checkbox" data-playback-option="stopAfter" data-focus="playback-stop-after"${playback.stopAfterItem ? ' checked' : ''}>
             <span>${escapeHtml(t('playback.stopAfterItem'))}</span>
           </label>
           ${stopStatus}
+          ${playback.stopAt !== null || playback.stopPending
+            ? `<button type="button" class="btn btn-ghost btn-small btn-icon" data-action="playback-stop-clear" data-focus="playback-stop-clear" aria-label="${escapeHtml(t('playback.stopClear'))}" title="${escapeHtml(t('playback.stopClear'))}">${ICONS.close}</button>`
+            : ''}
         </div>
         <div class="playback-group playback-schedule">
           <label class="playback-field">
@@ -4055,14 +4069,23 @@
     updatePlaybackControls()
   }
 
-  function setStopTimer(minutes) {
-    if (minutes === 0) {
+  function setStopTimer(raw) {
+    const minutes = Math.floor(Number(raw))
+    // Empty, zero, negative, or non-numeric input all mean "off".
+    if (raw === '' || !Number.isFinite(minutes) || minutes < 1) {
       Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false })
     } else {
-      if (!PLAYBACK_STOP_MINUTES.includes(minutes)) return
-      Object.assign(state.playback, { stopAt: Date.now() + minutes * 60_000, stopMinutes: minutes, stopPending: false })
+      const clamped = Math.min(minutes, PLAYBACK_STOP_MAX_MINUTES)
+      Object.assign(state.playback, { stopAt: Date.now() + clamped * 60_000, stopMinutes: clamped, stopPending: false })
     }
     updatePlaybackControls()
+  }
+
+  function clearStopTimer() {
+    Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false })
+    updatePlaybackControls()
+    // The clear button disappears with the timer, so hand focus back to the minutes field.
+    focusByKey('playback-stop')
   }
 
   function setStopAfterItem(enabled) {
@@ -4377,6 +4400,10 @@
       cancelScheduledStart()
       return
     }
+    if (action === 'playback-stop-clear') {
+      clearStopTimer()
+      return
+    }
     if (action === 'play') {
       startPlay(target.dataset.videoId, target.dataset.focus)
       return
@@ -4549,10 +4576,6 @@
         setQueueMode(target.value)
         return
       }
-      if (target.dataset.playbackOption === 'stop') {
-        setStopTimer(Number(target.value))
-        return
-      }
       if (target.dataset.downloadOption === 'resolution') {
         if (DOWNLOAD_VIDEO_RESOLUTIONS.includes(target.value)) state.videoResolution = target.value
         return
@@ -4576,6 +4599,10 @@
       return
     }
     if (!(target instanceof HTMLInputElement)) return
+    if (target.dataset.playbackOption === 'stop') {
+      setStopTimer(target.value)
+      return
+    }
     if (target.dataset.playbackOption === 'stopAfter') {
       setStopAfterItem(target.checked)
       return
