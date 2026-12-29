@@ -39,6 +39,15 @@
   const TAB_STORAGE_KEY = 'ytb-viewer-tabs'
   const LEGACY_CHANNELS_STORAGE_KEY = 'ytb-viewer-favorite-channels'
   const THEME_STORAGE_KEY = 'ytb-viewer-theme'
+  const PLAYBACK_STORAGE_KEY = 'ytb-viewer-playback'
+  // What happens when the playing item ends; "loop" wraps the list and "repeat" replays one item.
+  const PLAYBACK_QUEUE_MODES = Object.freeze([
+    ['off', 'playback.modeOff'],
+    ['sequential', 'playback.modeSequential'],
+    ['loop', 'playback.modeLoop'],
+    ['repeat', 'playback.modeRepeat'],
+  ])
+  const PLAYBACK_STOP_MINUTES = Object.freeze([15, 30, 45, 60, 90])
 
   const els = {
     content: document.getElementById('content'),
@@ -92,6 +101,32 @@
     return preferences
   }
 
+  function readPlaybackPreferences() {
+    const preferences = { queueMode: 'off', stopAfterItem: false }
+    try {
+      const raw = localStorage.getItem(PLAYBACK_STORAGE_KEY)
+      if (raw === null) return preferences
+      const saved = JSON.parse(raw)
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return preferences
+      if (PLAYBACK_QUEUE_MODES.some(([mode]) => mode === saved.queueMode)) preferences.queueMode = saved.queueMode
+      if (typeof saved.stopAfterItem === 'boolean') preferences.stopAfterItem = saved.stopAfterItem
+    } catch {
+      // Defaults also cover malformed JSON and unavailable storage.
+    }
+    return preferences
+  }
+
+  function savePlaybackPreferences() {
+    try {
+      localStorage.setItem(PLAYBACK_STORAGE_KEY, JSON.stringify({
+        queueMode: state.playback.queueMode,
+        stopAfterItem: state.playback.stopAfterItem,
+      }))
+    } catch {
+      // Playback still works when persistent storage is blocked.
+    }
+  }
+
   function readLegacyChannels() {
     let raw
     try {
@@ -122,6 +157,7 @@
   }
 
   const tabPreferences = readTabPreferences()
+  const playbackPreferences = readPlaybackPreferences()
   const state = {
     tab: tabPreferences.tab,
     favoriteChannels: [],
@@ -187,6 +223,17 @@
     playerSummaryError: null,
     playerSummaryRun: 0,
     playerActiveSubtitle: -1,
+    playback: {
+      queueMode: playbackPreferences.queueMode,
+      stopAfterItem: playbackPreferences.stopAfterItem,
+      // Session-only timers; a reloaded page never inherits a stale deadline.
+      stopAt: null,
+      stopMinutes: 0,
+      stopPending: false,
+      startAt: null,
+      startInput: '',
+      startError: false,
+    },
     search: {
       query: '',
       submitted: '',
@@ -253,6 +300,8 @@
     search: '<svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L20 20"/></svg>',
     chevron: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6"/></svg>',
     summary: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M5 6h14M5 12h14M5 18h8"/></svg>',
+    skipBack: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M6 5h2v14H6zM20 5v14L9.5 12z"/></svg>',
+    skipForward: '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" focusable="false"><path d="M16 5h2v14h-2zM4 5v14l10.5-7z"/></svg>',
   }
 
   function escapeHtml(value) {
@@ -2988,6 +3037,7 @@
           ${ICONS.back}<span id="player-back-label">${escapeHtml(t(state.playingFrom === 'search' ? 'player.backSearch' : 'player.backLibrary'))}</span>
         </button>
         ${renderMediaPlayer(video)}
+        <div id="playback-controls">${renderPlaybackControls()}</div>
         ${renderPlayerAnalysis(video)}
       </div>
     `
@@ -3016,6 +3066,7 @@
     const tabs = document.querySelector('.player-section-tabs')
     if (tabs) tabs.setAttribute('aria-label', t('player.analysisLabel'))
     updatePlayerSummaryPanel()
+    updatePlaybackControls()
   }
 
   function renderVideoCard(video) {
@@ -3781,6 +3832,9 @@
     state.restoreScroll = 0
     state.videoError = false
     resetPlayerSummary()
+    // A scheduled start belongs to the item it was set on; a new item plays right away.
+    state.playback.startAt = null
+    state.playback.startError = false
     state.pendingSeek = Number.isFinite(seekTo) && seekTo > 0 ? seekTo : null
     state.pendingSummaryFocus = focusSummary
     // Timestamped subtitles are the default landing tab; only a summary search hit jumps to the summary.
@@ -3790,6 +3844,276 @@
     render({ key: state.tab === 'library' ? 'player-video' : 'player-back' })
     if (video.hasSummary) void loadPlayerSummary(videoId)
     applyPendingSeek()
+  }
+
+  // The queue is the list the user started from, in display order: the library tab or the search results.
+  function playbackQueue() {
+    if (state.playingFrom === 'search') return Array.isArray(state.search.results) ? state.search.results : []
+    return libraryVideos()
+  }
+
+  function playbackStepTarget(step, queue = playbackQueue()) {
+    const index = queue.findIndex(video => video.id === state.playingId)
+    return index < 0 ? null : queue[index + step] ?? null
+  }
+
+  function playbackFocusKey(videoId) {
+    return state.playingFrom === 'search' ? `search-title-${videoId}` : `video-title-${videoId}`
+  }
+
+  function playbackCountdown(deadline, now = Date.now()) {
+    return subtitleClock((deadline - now) / 1000)
+  }
+
+  function playbackClockTime(deadline) {
+    const date = new Date(deadline)
+    return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+  }
+
+  function parsePlaybackTime(value, now = Date.now()) {
+    const match = /^(\d{1,2}):(\d{2})$/.exec(typeof value === 'string' ? value.trim() : '')
+    if (!match) return null
+    const hours = Number(match[1])
+    const minutes = Number(match[2])
+    if (hours > 23 || minutes > 59) return null
+    const date = new Date(now)
+    date.setHours(hours, minutes, 0, 0)
+    // A time that already passed today means tomorrow.
+    if (date.getTime() <= now) date.setDate(date.getDate() + 1)
+    return date.getTime()
+  }
+
+  function currentMedia() {
+    const player = document.getElementById('player-video')
+    return player instanceof HTMLMediaElement ? player : null
+  }
+
+  function playMedia(player) {
+    const playing = player.play()
+    if (playing && typeof playing.catch === 'function') playing.catch(() => {})
+  }
+
+  function restartMedia(player) {
+    try { player.currentTime = 0 } catch {
+      // Seeking can fail before metadata loads; the next play still restarts.
+    }
+    playMedia(player)
+  }
+
+  function renderPlaybackControls() {
+    const playback = state.playback
+    const queue = playbackQueue()
+    const index = queue.findIndex(video => video.id === state.playingId)
+    const position = index < 0
+      ? ''
+      : `<span class="playback-position" id="playback-position">${escapeHtml(t('playback.position', { index: index + 1, total: queue.length }))}</span>`
+    const stopStatus = playback.stopAt !== null
+      ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt) }))}</span>`
+      : playback.stopPending
+        ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopAtEndPending'))}</span>`
+        : ''
+    const startStatus = playback.startAt === null
+      ? ''
+      : `<span class="playback-status" id="playback-start-status">${escapeHtml(t('playback.startPending', {
+        time: playbackClockTime(playback.startAt),
+        remaining: playbackCountdown(playback.startAt),
+      }))}</span>`
+    return `
+      <section class="playback-controls" id="playback-panel" role="group" aria-labelledby="playback-title">
+        <h3 class="playback-title" id="playback-title">${escapeHtml(t('playback.label'))}</h3>
+        <div class="playback-row">
+          <button type="button" class="btn btn-secondary btn-small" data-action="playback-step" data-step="-1" data-focus="playback-previous"${playbackStepTarget(-1, queue) ? '' : ' disabled'}>${ICONS.skipBack}${escapeHtml(t('playback.previous'))}</button>
+          ${position}
+          <button type="button" class="btn btn-secondary btn-small" data-action="playback-step" data-step="1" data-focus="playback-next"${playbackStepTarget(1, queue) ? '' : ' disabled'}>${escapeHtml(t('playback.next'))}${ICONS.skipForward}</button>
+        </div>
+        <div class="playback-row">
+          <label class="playback-field">
+            <span class="field-label">${escapeHtml(t('playback.modeLabel'))}</span>
+            <select id="playback-mode" class="settings-input playback-select" data-playback-option="mode" data-focus="playback-mode">
+              ${PLAYBACK_QUEUE_MODES.map(([mode, labelKey]) => `<option value="${mode}"${playback.queueMode === mode ? ' selected' : ''}>${escapeHtml(t(labelKey))}</option>`).join('')}
+            </select>
+          </label>
+          <label class="playback-field">
+            <span class="field-label">${escapeHtml(t('playback.stopLabel'))}</span>
+            <select id="playback-stop" class="settings-input playback-select" data-playback-option="stop" data-focus="playback-stop">
+              <option value="0"${playback.stopMinutes === 0 ? ' selected' : ''}>${escapeHtml(t('playback.stopOff'))}</option>
+              ${PLAYBACK_STOP_MINUTES.map(minutes => `<option value="${minutes}"${playback.stopMinutes === minutes ? ' selected' : ''}>${escapeHtml(t('playback.stopMinutes', { minutes }))}</option>`).join('')}
+            </select>
+          </label>
+          <label class="check-label">
+            <input type="checkbox" id="playback-stop-after" class="checkbox" data-playback-option="stopAfter" data-focus="playback-stop-after"${playback.stopAfterItem ? ' checked' : ''}>
+            <span>${escapeHtml(t('playback.stopAfterItem'))}</span>
+          </label>
+          ${stopStatus}
+        </div>
+        <div class="playback-row">
+          <label class="playback-field">
+            <span class="field-label">${escapeHtml(t('playback.startLabel'))}</span>
+            <input type="time" id="playback-start-time" class="settings-input playback-time" data-focus="playback-start-time" value="${escapeHtml(playback.startInput)}">
+          </label>
+          <button type="button" class="btn btn-secondary btn-small" data-action="playback-schedule" data-focus="playback-schedule">${escapeHtml(t('playback.startSet'))}</button>
+          <button type="button" class="btn btn-ghost btn-small" data-action="playback-cancel-schedule" data-focus="playback-cancel"${playback.startAt === null ? ' hidden' : ''}>${escapeHtml(t('playback.startCancel'))}</button>
+          ${startStatus}
+          ${playback.startError ? `<span class="inline-error" id="playback-start-error" role="alert">${escapeHtml(t('playback.startInvalid'))}</span>` : ''}
+        </div>
+      </section>
+    `
+  }
+
+  // Patch only the controls: a full render would rebuild the media element and restart the item.
+  function updatePlaybackControls() {
+    const container = document.getElementById('playback-controls')
+    if (!container) return
+    const focusInfo = captureFocus()
+    container.innerHTML = renderPlaybackControls()
+    restoreFocus(focusInfo)
+  }
+
+  function updatePlaybackCountdown(now = Date.now()) {
+    const playback = state.playback
+    if (playback.stopAt === null && playback.startAt === null) return
+    const stop = document.getElementById('playback-stop-status')
+    if (stop && playback.stopAt !== null) stop.textContent = t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt, now) })
+    const start = document.getElementById('playback-start-status')
+    if (start && playback.startAt !== null) {
+      start.textContent = t('playback.startPending', {
+        time: playbackClockTime(playback.startAt),
+        remaining: playbackCountdown(playback.startAt, now),
+      })
+    }
+  }
+
+  function tickPlaybackTimers(now = Date.now()) {
+    if (state.playingId === null) return
+    const playback = state.playback
+    let rebuilt = false
+    if (playback.startAt !== null && now >= playback.startAt) {
+      playback.startAt = null
+      rebuilt = true
+      const player = currentMedia()
+      if (player) playMedia(player)
+      applyNotice('success', message('playback.startedNotice'))
+    }
+    if (playback.stopAt !== null && now >= playback.stopAt) {
+      playback.stopAt = null
+      playback.stopMinutes = 0
+      rebuilt = true
+      if (playback.stopAfterItem) {
+        playback.stopPending = true
+        applyNotice('success', message('playback.stopAtEndNotice'))
+      } else {
+        const player = currentMedia()
+        if (player) player.pause()
+        applyNotice('success', message('playback.stoppedNotice'))
+      }
+    }
+    if (!rebuilt) {
+      updatePlaybackCountdown(now)
+      return
+    }
+    renderChrome()
+    updatePlaybackControls()
+  }
+
+  function finishPlaybackItem(player) {
+    const playback = state.playback
+    if (playback.stopPending) {
+      // The sleep timer ran out during this item, so playback ends here instead of advancing.
+      playback.stopPending = false
+      updatePlaybackControls()
+      return
+    }
+    if (playback.queueMode === 'off') return
+    if (playback.queueMode === 'repeat') {
+      restartMedia(player)
+      return
+    }
+    const queue = playbackQueue()
+    const next = playbackStepTarget(1, queue) ?? (playback.queueMode === 'loop' ? queue[0] ?? null : null)
+    if (!next) return
+    if (next.id === state.playingId) {
+      restartMedia(player)
+      return
+    }
+    startPlay(next.id, playbackFocusKey(next.id))
+  }
+
+  function stepPlayback(step) {
+    const target = playbackStepTarget(step)
+    if (!target || state.playingId === null) return
+    startPlay(target.id, playbackFocusKey(target.id))
+  }
+
+  function setQueueMode(mode) {
+    if (!PLAYBACK_QUEUE_MODES.some(([value]) => value === mode) || mode === state.playback.queueMode) return
+    state.playback.queueMode = mode
+    savePlaybackPreferences()
+    updatePlaybackControls()
+  }
+
+  function setStopTimer(minutes) {
+    if (minutes === 0) {
+      Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false })
+    } else {
+      if (!PLAYBACK_STOP_MINUTES.includes(minutes)) return
+      Object.assign(state.playback, { stopAt: Date.now() + minutes * 60_000, stopMinutes: minutes, stopPending: false })
+    }
+    updatePlaybackControls()
+  }
+
+  function setStopAfterItem(enabled) {
+    if (enabled === state.playback.stopAfterItem) return
+    state.playback.stopAfterItem = enabled === true
+    savePlaybackPreferences()
+    updatePlaybackControls()
+  }
+
+  function schedulePlaybackStart(raw) {
+    const startAt = parsePlaybackTime(raw)
+    const playback = state.playback
+    if (startAt === null) {
+      playback.startError = true
+      updatePlaybackControls()
+      return
+    }
+    playback.startAt = startAt
+    playback.startInput = String(raw).trim()
+    playback.startError = false
+    const player = currentMedia()
+    if (player) {
+      // Hold the media until the scheduled time; autoplay must not start it in the meantime.
+      player.removeAttribute('autoplay')
+      player.pause()
+    }
+    updatePlaybackControls()
+  }
+
+  function cancelScheduledStart() {
+    state.playback.startAt = null
+    updatePlaybackControls()
+  }
+
+  function resetPlaybackTimers() {
+    Object.assign(state.playback, { stopAt: null, stopMinutes: 0, stopPending: false, startAt: null, startError: false })
+  }
+
+  function handleMediaEnded(event) {
+    const target = event.target
+    if (target instanceof HTMLMediaElement && target.id === 'player-video' && state.playingId !== null) finishPlaybackItem(target)
+  }
+
+  function handleMediaPlay(event) {
+    const target = event.target
+    if (!(target instanceof HTMLMediaElement) || target.id !== 'player-video') return
+    if (state.playback.startAt !== null && !target.paused) {
+      // Playback started by hand before the scheduled time, so the schedule no longer applies.
+      state.playback.startAt = null
+      updatePlaybackControls()
+    }
+  }
+
+  function handlePlaybackTiming(event) {
+    if (event.target instanceof HTMLMediaElement && event.target.id === 'player-video') tickPlaybackTimers()
   }
 
   function seekPlayerSubtitle(rawSeconds) {
@@ -3815,6 +4139,7 @@
     state.tab = state.playingFrom
     saveTabPreferences()
     state.playingId = null
+    resetPlaybackTimers()
     state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
@@ -3829,6 +4154,7 @@
     state.selected = new Set()
     state.confirmDelete = false
     state.playingId = null
+    resetPlaybackTimers()
     state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
@@ -3841,6 +4167,7 @@
     state.tab = next
     saveTabPreferences()
     state.playingId = null
+    resetPlaybackTimers()
     state.pendingSeek = null
     resetPlayerSummary()
     state.videoError = false
@@ -4034,6 +4361,18 @@
       summarizeCurrentPlayer()
       return
     }
+    if (action === 'playback-step') {
+      stepPlayback(Number(target.dataset.step))
+      return
+    }
+    if (action === 'playback-schedule') {
+      schedulePlaybackStart(document.getElementById('playback-start-time')?.value)
+      return
+    }
+    if (action === 'playback-cancel-schedule') {
+      cancelScheduledStart()
+      return
+    }
     if (action === 'play') {
       startPlay(target.dataset.videoId, target.dataset.focus)
       return
@@ -4202,6 +4541,14 @@
   function handleChange(event) {
     const target = event.target
     if (target instanceof HTMLSelectElement) {
+      if (target.dataset.playbackOption === 'mode') {
+        setQueueMode(target.value)
+        return
+      }
+      if (target.dataset.playbackOption === 'stop') {
+        setStopTimer(Number(target.value))
+        return
+      }
       if (target.dataset.downloadOption === 'resolution') {
         if (DOWNLOAD_VIDEO_RESOLUTIONS.includes(target.value)) state.videoResolution = target.value
         return
@@ -4225,6 +4572,10 @@
       return
     }
     if (!(target instanceof HTMLInputElement)) return
+    if (target.dataset.playbackOption === 'stopAfter') {
+      setStopAfterItem(target.checked)
+      return
+    }
     if (target.id === 'download-auto-sync') {
       if (!state.settings.download || settingsBusy()) return
       state.settings.downloadDraft.autoSync = target.checked
@@ -4334,9 +4685,15 @@
   els.content.addEventListener('timeupdate', handleSubtitleTiming, true)
   els.content.addEventListener('seeked', handleSubtitleTiming, true)
   els.content.addEventListener('loadedmetadata', handleSubtitleTiming, true)
+  // Media events do not bubble, so the capture phase on document is where they can be observed.
+  document.addEventListener('ended', handleMediaEnded, true)
+  document.addEventListener('play', handleMediaPlay, true)
+  document.addEventListener('timeupdate', handlePlaybackTiming, true)
 
   applyStaticTranslations()
   window.setInterval(syncAutomaticTheme, 60_000)
+  // timeupdate drives the countdowns while playing; this tick also covers a paused player.
+  window.setInterval(() => tickPlaybackTimers(), 1000)
 
   // Let the initial fetch paint the loading state and the tab controls.
   void loadVideos(true)
