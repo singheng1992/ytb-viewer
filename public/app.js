@@ -2169,7 +2169,6 @@
       return renderSectionLayout(renderLibraryTypeTabs(), 'library-panel', `library-tab-${state.libraryType}`, `
         ${errorBanner}
         ${renderPlayer(playing)}
-        ${summaryPanel}
         ${dubPanel}
       `)
     }
@@ -2288,8 +2287,7 @@
     if (state.tab === 'search' && state.playingId !== null) {
       const playing = state.videos.find(video => video.id === state.playingId)
       if (playing) {
-        const summaryPanel = state.summary?.id === playing.id ? renderSummaryPanel() : ''
-        return `${renderPlayer(playing)}${summaryPanel}`
+        return renderPlayer(playing)
       }
     }
     return state.tab === 'search' ? renderSearchTab() : renderLibraryTab()
@@ -2808,7 +2806,10 @@
   }
 
   function updateSummaryView() {
-    if (playerMounted()) updateSummaryStreamOutput()
+    if (playerMounted()) {
+      updateSummaryStreamOutput()
+      if (state.summary && state.summary.id === state.playingId) updatePlayerSummaryPanel()
+    }
     else renderBackground()
   }
 
@@ -2908,9 +2909,40 @@
     state.pendingSummaryFocus = false
   }
 
-  function renderPlayerSubtitleContent() {
-    if (state.playerSummaryStatus === 'loading') return `<p class="summary-placeholder">${escapeHtml(t('player.subtitleLoading'))}</p>`
-    if (state.playerSummaryStatus === 'empty') {
+  // 详情页的识别结果直接读取当前内容的 state.summary，避免在库列表面板之外再渲染第二个区域。
+  function playerSummaryView() {
+    const live = state.summary && state.summary.id === state.playingId ? state.summary : null
+    if (live) {
+      return {
+        live,
+        phase: live.phase,
+        status: live.phase === 'loading' ? 'loading' : live.phase === 'error' ? 'error' : 'ready',
+        error: live.error,
+        subtitles: Array.isArray(live.subtitles) ? live.subtitles : [],
+        summary: typeof live.summary === 'string' ? live.summary : '',
+        chapterSummary: typeof live.chapterSummary === 'string' ? live.chapterSummary : '',
+        mindmap: typeof live.mindmap === 'string' ? live.mindmap : '',
+      }
+    }
+    return {
+      live: null,
+      phase: null,
+      status: state.playerSummaryStatus,
+      error: state.playerSummaryError,
+      subtitles: state.playerSubtitles,
+      summary: state.playerSummaryText,
+      chapterSummary: state.playerChapterSummary,
+      mindmap: state.playerMindMap,
+    }
+  }
+
+  function playerIsStreaming(view) {
+    return Boolean(view.live) && ['loading', 'transcribing', 'summarizing', 'chapters', 'mindmap'].includes(view.phase)
+  }
+
+  function renderPlayerSubtitleContent(view = playerSummaryView()) {
+    if (view.status === 'loading') return `<p class="summary-placeholder">${escapeHtml(t('player.subtitleLoading'))}</p>`
+    if (view.status === 'empty') {
       return `
         <div class="player-section-empty">
           <p>${escapeHtml(t('player.noSavedSubtitles'))}</p>
@@ -2918,10 +2950,13 @@
         </div>
       `
     }
-    if (state.playerSummaryStatus === 'error') {
-      return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
+    if (view.status === 'error') {
+      return `<div class="player-section-error"><p class="inline-error" role="alert">${escapeHtml(errorText(view.error))}</p>${renderGenerateSummaryButton()}</div>`
     }
-    if (state.playerSummaryStatus !== 'ready' || state.playerSubtitles.length === 0) {
+    if (view.subtitles.length === 0) {
+      if (playerIsStreaming(view) && view.phase === 'transcribing') {
+        return `<p class="summary-placeholder">${escapeHtml(t('summary.waitingTranscript'))}</p>`
+      }
       return `
         <div class="player-section-empty">
           <p>${escapeHtml(t('player.noSavedSubtitles'))}</p>
@@ -2929,7 +2964,7 @@
         </div>
       `
     }
-    return state.playerSubtitles.map((segment, index) => {
+    return view.subtitles.map((segment, index) => {
       const active = index === state.playerActiveSubtitle
       const stamp = subtitleStamp(segment.start, segment.end)
       const content = `${stamp ? `<span class="player-subtitle-time">${stamp}</span>` : ''}<span>${escapeHtml(segment.text)}</span>`
@@ -3343,11 +3378,6 @@
     `
   }
 
-  function renderPlayerChapters() {
-    // Older results did not store chapters separately; keep their original derived view.
-    return renderChapters(state.playerChapterSummary || state.playerSummaryText)
-  }
-
   function renderMindMap(title, source) {
     const sections = playerSummarySections(source)
     return `
@@ -3374,33 +3404,62 @@
     `
   }
 
-  function renderPlayerMindMap(video) {
-    if (state.playerMindMap.trim()) return renderMindMapHtml(state.playerMindMap)
-    return renderMindMap(mediaTitle(video), state.playerSummaryText)
+  function renderPlayerMindMap(video, view = playerSummaryView()) {
+    if (view.mindmap.trim()) return renderMindMapHtml(view.mindmap)
+    return renderMindMap(mediaTitle(video), view.summary)
   }
 
   function renderPlayerSectionContent(video) {
     const section = state.playerSection
+    const view = playerSummaryView()
+    const live = view.live
+    const streaming = playerIsStreaming(view)
+    const statusLine = streaming && live && live.phase !== 'loading'
+      ? `<p class="summary-status player-summary-status" role="status"><span class="spinner spinner-small" aria-hidden="true"></span><span class="summary-status-text">${escapeHtml(summaryStatusText(live))}</span></p>`
+      : ''
     if (section === 'subtitles') {
-      return `<div class="player-subtitle-output" id="player-subtitle-output">${renderPlayerSubtitleContent()}</div>`
+      return `${statusLine}<div class="player-subtitle-output" id="player-subtitle-output">${renderPlayerSubtitleContent(view)}</div>`
     }
-    if (state.playerSummaryStatus === 'loading') {
+    if (view.status === 'loading') {
       return `<p class="player-section-loading" role="status"><span class="spinner spinner-small" aria-hidden="true"></span>${escapeHtml(t('player.summaryLoading'))}</p>`
     }
-    if (state.playerSummaryStatus === 'error') {
-      return `<p class="inline-error" role="alert">${escapeHtml(errorText(state.playerSummaryError))}</p>`
+    if (view.status === 'error') {
+      return `<div class="player-section-error"><p class="inline-error" role="alert">${escapeHtml(errorText(view.error))}</p>${renderGenerateSummaryButton()}</div>`
     }
     if (section === 'question') {
-      return renderQuestionSection(video.id, 'player', state.playerSubtitles.length > 0)
+      const ready = live ? live.phase === 'done' && view.subtitles.length > 0 : view.subtitles.length > 0
+      return renderQuestionSection(video.id, 'player', ready)
     }
-    const hasSummaryContent = state.playerSummaryText.trim() || state.playerChapterSummary.trim() || state.playerMindMap.trim()
-    if (!hasSummaryContent) return renderPlayerSummaryEmpty()
-    if (section === 'chapters') return renderPlayerChapters()
-    if (section === 'mindmap') return renderPlayerMindMap(video)
-    if (!state.playerSummaryText.trim()) {
-      return `<p class="summary-placeholder">${escapeHtml(t('player.noSummary'))}</p>`
+    const hasSummaryContent = view.summary.trim() || view.chapterSummary.trim() || view.mindmap.trim()
+    if (!hasSummaryContent && (!live || live.phase === 'done')) return renderPlayerSummaryEmpty()
+    if (section === 'chapters') {
+      const source = view.chapterSummary || ((!live || live.phase === 'done') ? view.summary : '')
+      if (!source.trim()) {
+        const waiting = live && ['chapters', 'mindmap'].includes(live.phase)
+        return `${statusLine}<p class="summary-placeholder">${escapeHtml(waiting ? t('summary.waitingChapters') : t('summary.noChapters'))}</p>`
+      }
+      return `${statusLine}${renderChapters(source)}`
     }
-    return `<div class="player-summary-output markdown-body" id="player-summary-output">${renderMarkdown(state.playerSummaryText)}</div>`
+    if (section === 'mindmap') {
+      if (view.mindmap.trim()) return `${statusLine}${renderMindMapHtml(view.mindmap)}`
+      if (live && live.phase === 'mindmap') {
+        return `${statusLine}<p class="summary-placeholder">${escapeHtml(t('summary.waitingMindmap'))}</p>`
+      }
+      if ((!live || live.phase === 'done') && view.summary.trim()) {
+        return `${statusLine}${renderMindMap(mediaTitle(video), view.summary)}`
+      }
+      return `${statusLine}<p class="summary-placeholder">${escapeHtml(t('summary.noMindmap'))}</p>`
+    }
+    if (!view.summary.trim()) {
+      if (live && live.phase === 'transcribing') {
+        return `${statusLine}<p class="summary-placeholder">${escapeHtml(t('summary.afterTranscribing'))}</p>`
+      }
+      if (live && live.phase === 'summarizing') {
+        return `${statusLine}<p class="summary-placeholder">${escapeHtml(t('summary.waitingOutput'))}</p>`
+      }
+      return `${statusLine}<p class="summary-placeholder">${escapeHtml(t('player.noSummary'))}</p>`
+    }
+    return `${statusLine}<div class="player-summary-output markdown-body" id="player-summary-output">${renderMarkdown(view.summary)}</div>`
   }
 
   function renderPlayerAnalysis(video) {
@@ -3432,16 +3491,16 @@
     `
   }
 
-  function playerSubtitleIndex(seconds) {
+  function playerSubtitleIndex(seconds, subtitles = playerSummaryView().subtitles) {
     if (!Number.isFinite(seconds)) return -1
     let active = -1
-    for (const [index, segment] of state.playerSubtitles.entries()) {
+    for (const [index, segment] of subtitles.entries()) {
       if (!Number.isFinite(segment.start)) continue
       if (segment.start > seconds) break
       active = index
     }
     if (active < 0) return -1
-    const end = state.playerSubtitles[active].end
+    const end = subtitles[active].end
     return Number.isFinite(end) && seconds > end ? -1 : active
   }
 
@@ -3459,7 +3518,8 @@
   function syncPlayerSubtitles(seconds) {
     const container = document.getElementById('player-subtitle-output')
     if (!container) return
-    const active = state.playerSummaryStatus === 'ready' ? playerSubtitleIndex(seconds) : -1
+    const view = playerSummaryView()
+    const active = view.status === 'ready' ? playerSubtitleIndex(seconds, view.subtitles) : -1
     if (active === state.playerActiveSubtitle) return
     state.playerActiveSubtitle = active
     for (const line of container.querySelectorAll('[data-subtitle-index]')) {

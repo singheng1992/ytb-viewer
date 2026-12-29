@@ -2649,6 +2649,17 @@ button {
   color: var(--text-muted);
 }
 
+.player-section-error {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.player-section-error .inline-error {
+  margin: 0;
+}
+
 .player-section-empty {
   min-height: 320px;
   border: 0;
