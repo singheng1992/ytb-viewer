@@ -104,14 +104,13 @@
   }
 
   function readPlaybackPreferences() {
-    const preferences = { queueMode: 'off', stopAfterItem: false, stopMinutes: PLAYBACK_DEFAULT_STOP_MINUTES }
+    const preferences = { queueMode: 'off', stopMinutes: PLAYBACK_DEFAULT_STOP_MINUTES }
     try {
       const raw = localStorage.getItem(PLAYBACK_STORAGE_KEY)
       if (raw === null) return preferences
       const saved = JSON.parse(raw)
       if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return preferences
       if (PLAYBACK_QUEUE_MODES.some(([mode]) => mode === saved.queueMode)) preferences.queueMode = saved.queueMode
-      if (typeof saved.stopAfterItem === 'boolean') preferences.stopAfterItem = saved.stopAfterItem
       if (Number.isInteger(saved.stopMinutes) && saved.stopMinutes >= 1 && saved.stopMinutes <= PLAYBACK_STOP_MAX_MINUTES) {
         preferences.stopMinutes = saved.stopMinutes
       }
@@ -125,7 +124,6 @@
     try {
       localStorage.setItem(PLAYBACK_STORAGE_KEY, JSON.stringify({
         queueMode: state.playback.queueMode,
-        stopAfterItem: state.playback.stopAfterItem,
         stopMinutes: state.playback.stopMinutes,
       }))
     } catch {
@@ -231,10 +229,10 @@
     playerActiveSubtitle: -1,
     playback: {
       queueMode: playbackPreferences.queueMode,
-      stopAfterItem: playbackPreferences.stopAfterItem,
       // The minutes are a saved preference; the running timer is session-only so a reloaded page never inherits a stale deadline.
       stopMinutes: playbackPreferences.stopMinutes,
-      stopPending: false,
+      // "Stop after this item" is a one-off for the current item, never restored from storage.
+      stopAfterItem: false,
       stopAt: null,
     },
     search: {
@@ -3894,11 +3892,11 @@
       : `<span class="playback-position" id="playback-position" aria-label="${escapeHtml(t('playback.positionLabel', { index: index + 1, total: queue.length }))}">${index + 1} / ${queue.length}</span>`
     const stopStatus = playback.stopAt !== null
       ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt) }))}</span>`
-      : playback.stopPending
+      : stopPending()
         ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopAtEndPending'))}</span>`
         : ''
-    // The box mirrors the timer: ticking it arms the timer for the minutes shown, clearing it cancels.
-    const stopActive = playback.stopAt !== null || playback.stopPending
+    // The timer box mirrors the running timer: ticking it arms the timer for the minutes shown, clearing it cancels.
+    const stopActive = playback.stopAt !== null
     // One toolbar row on wide screens; the stylesheet stacks the groups when the row would not fit.
     return `
       <div class="playback-controls" role="group" aria-label="${escapeHtml(t('playback.label'))}">
@@ -3965,11 +3963,10 @@
     const playback = state.playback
     let rebuilt = false
     if (playback.stopAt !== null && now >= playback.stopAt) {
-      // The minutes stay as entered; only the running timer ends, which also clears the box.
+      // The minutes stay as entered; only the running timer ends, which also clears the timer box.
       playback.stopAt = null
       rebuilt = true
       if (playback.stopAfterItem) {
-        playback.stopPending = true
         applyNotice('success', message('playback.stopAtEndNotice'))
       } else {
         const player = currentMedia()
@@ -3987,9 +3984,9 @@
 
   function finishPlaybackItem(player) {
     const playback = state.playback
-    if (playback.stopPending) {
-      // The sleep timer ran out during this item, so playback ends here instead of advancing.
-      playback.stopPending = false
+    if (stopPending()) {
+      // The sleep timer ran out during this item or the box was ticked on its own: playback ends here instead of advancing.
+      playback.stopAfterItem = false
       updatePlaybackControls()
       return
     }
@@ -4021,16 +4018,15 @@
     updatePlaybackControls()
   }
 
-  function stopTimerActive() {
-    return state.playback.stopAt !== null || state.playback.stopPending
+  // Playback stops when this item ends: the box was ticked on its own, or the timer ran out with it ticked.
+  function stopPending() {
+    return state.playback.stopAfterItem && state.playback.stopAt === null
   }
 
   function setStopEnabled(enabled) {
     const playback = state.playback
-    if (enabled === stopTimerActive()) return
-    if (enabled) playback.stopAt = Date.now() + playback.stopMinutes * 60_000
-    else playback.stopAt = null
-    playback.stopPending = false
+    if (enabled === (playback.stopAt !== null)) return
+    playback.stopAt = enabled ? Date.now() + playback.stopMinutes * 60_000 : null
     updatePlaybackControls()
   }
 
@@ -4050,14 +4046,14 @@
   }
 
   function setStopAfterItem(enabled) {
-    if (enabled === state.playback.stopAfterItem) return
-    state.playback.stopAfterItem = enabled === true
-    savePlaybackPreferences()
+    const playback = state.playback
+    if (enabled === playback.stopAfterItem) return
+    playback.stopAfterItem = enabled
     updatePlaybackControls()
   }
 
   function resetPlaybackTimers() {
-    Object.assign(state.playback, { stopAt: null, stopPending: false })
+    Object.assign(state.playback, { stopAt: null, stopAfterItem: false })
   }
 
   function handleMediaEnded(event) {
