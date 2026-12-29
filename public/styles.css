@@ -2190,7 +2190,6 @@ button {
 
   .playback-timers > .playback-field,
   .playback-timers > .playback-stop,
-  .playback-timers > .check-label,
   .playback-timers > .playback-status {
     flex: 1 0 100%;
   }
@@ -2207,14 +2206,6 @@ button {
     min-width: 0;
   }
 
-  /* The countdown reads as part of the stop timer, so it precedes the "after this item" box. */
-  .playback-timers > .playback-status {
-    order: 1;
-  }
-
-  .playback-timers > .check-label {
-    order: 2;
-  }
 }
 
 .player-analysis {

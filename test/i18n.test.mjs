@@ -503,13 +503,6 @@ function setStopMinutes(booted, value) {
   booted.listeners.change({ target: input })
 }
 
-function setStopAfter(booted, checked) {
-  const input = new FakeInputElement('playback-stop-after')
-  input.dataset = { playbackOption: 'stopAfter' }
-  input.checked = checked
-  booted.listeners.change({ target: input })
-}
-
 function setStopToggle(booted, checked) {
   const input = new FakeInputElement('playback-stop-toggle')
   input.dataset = { playbackOption: 'stopToggle' }
@@ -2080,24 +2073,22 @@ test('player steps through the list, follows the queue mode on end, and persists
   assert.match(html, /data-step="1"[^>]* disabled>/)
 
   // Saved preferences restore on the next visit; malformed or invalid values fall back to defaults.
-  const restored = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopAfterItem: true, stopMinutes: 45 }) })
+  const restored = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopMinutes: 45 }) })
   await settle()
   clickDataAction(restored, { action: 'play', videoId: 'v1' })
   let restoredHtml = restored.elements.get('content').innerHTML
   assert.match(restoredHtml, /<option value="loop" selected>/)
-  assert.doesNotMatch(restoredHtml, /id="playback-stop-after"[^>]* checked>/, 'the one-off box is not restored')
   assert.match(restoredHtml, /id="playback-stop"[^>]*value="45"/)
   assert.doesNotMatch(restoredHtml, /id="playback-stop-toggle"[^>]* checked/, 'saved minutes never start a timer by themselves')
-  for (const savedPlayback of ['{not json', JSON.stringify({ queueMode: 'shuffle', stopAfterItem: 'yes', stopMinutes: 'x' })]) {
+  for (const savedPlayback of ['{not json', JSON.stringify({ queueMode: 'shuffle', stopMinutes: 'x' })]) {
     const fallback = bootApp(null, { savedTabs, videos, savedPlayback })
     await settle()
     clickDataAction(fallback, { action: 'play', videoId: 'v1' })
     restoredHtml = fallback.elements.get('content').innerHTML
     assert.match(restoredHtml, /<option value="off" selected>/)
-    assert.doesNotMatch(restoredHtml, /id="playback-stop-after"[^>]* checked>/)
     assert.match(restoredHtml, /id="playback-stop"[^>]*value="30"/)
   }
-  const outOfRange = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopAfterItem: true, stopMinutes: 5000 }) })
+  const outOfRange = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'loop', stopMinutes: 5000 }) })
   await settle()
   clickDataAction(outOfRange, { action: 'play', videoId: 'v1' })
   assert.match(outOfRange.elements.get('content').innerHTML, /<option value="loop" selected>/)
@@ -2127,7 +2118,7 @@ test('sleep timer runs only while its box is ticked, for any number of minutes',
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*min="1"[^>]*max="1440"[^>]*value="30"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
-  assert.doesNotMatch(elements.get('content').innerHTML, /playback-schedule|playback-start/, 'scheduled start is gone')
+  assert.doesNotMatch(elements.get('content').innerHTML, /playback-schedule|playback-start|data-playback-option="stopAfter"/, 'scheduled start and the item box are gone')
 
   // Minutes can be prepared without starting anything.
   setStopMinutes(booted, '7')
@@ -2183,24 +2174,16 @@ test('sleep timer runs only while its box is ticked, for any number of minutes',
   booted.listeners.timeupdate({ target: media })
   assert.equal(pauses, 1)
 
-  // With "stop after this item" the item plays to the end and the queue does not advance.
+  // The deadline pauses mid-item and leaves the player where it is.
   setStopMinutes(booted, '15')
-  setStopAfter(booted, true)
-  assert.deepEqual(lastSavedPlayback(booted), { queueMode: 'sequential', stopMinutes: 15 }, 'the one-off box is not saved')
   setStopToggle(booted, true)
   clock.advance(15 * 60_000)
   booted.listeners.timeupdate({ target: media })
-  assert.equal(pauses, 1)
-  assert.equal(elements.get('live-status').textContent, '定时停止：本项播完后停止。')
-  assert.match(controls.innerHTML, /id="playback-stop-status">本项播完后停止</)
+  assert.equal(pauses, 2)
+  assert.equal(elements.get('live-status').textContent, '定时停止：已暂停播放。')
   assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/, 'the timer box clears once the deadline passes')
-  assert.match(controls.innerHTML, /id="playback-stop-after"[^>]* checked/, 'the one-off box stays until the item ends')
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Second</)
   assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-after"[^>]* checked>/)
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Third</, 'the next end advances again')
+  assert.match(elements.get('content').innerHTML, /class="player-title">Second</)
 
   // Leaving the player stops the timer but keeps the minutes for next time.
   setStopToggle(booted, true)
@@ -2210,71 +2193,4 @@ test('sleep timer runs only while its box is ticked, for any number of minutes',
   assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*value="15"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
-})
-
-test('"stop after this item" works on its own and only softens a running timer', async () => {
-  const videos = [
-    { id: 'v1', type: 'video', title: 'First', createdAt: '2026-03-01T00:00:00.000Z', size: 1, hasSummary: false },
-    { id: 'v2', type: 'video', title: 'Second', createdAt: '2026-02-01T00:00:00.000Z', size: 1, hasSummary: false },
-    { id: 'v3', type: 'video', title: 'Third', createdAt: '2026-01-01T00:00:00.000Z', size: 1, hasSummary: false },
-  ]
-  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'video', searchType: 'all' })
-  const booted = bootApp(null, { savedTabs, videos, savedPlayback: JSON.stringify({ queueMode: 'sequential' }) })
-  const { elements } = booted
-  const clock = mockDate(booted, new Date(2026, 0, 1, 10, 0, 0))
-  await settle()
-  clickDataAction(booted, { action: 'play', videoId: 'v2' })
-  const controls = mountPlaybackControls(booted)
-  const media = new FakeMediaElement('player-video')
-  let pauses = 0
-  media.pause = () => { pauses += 1 }
-  elements.set('player-video', media)
-
-  // Ticked on its own it stops at the end of the current item, with no timer involved.
-  setStopAfter(booted, true)
-  assert.match(controls.innerHTML, /id="playback-stop-after"[^>]* checked/)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/)
-  assert.match(controls.innerHTML, /id="playback-stop-status">本项播完后停止</)
-  assert.equal(booted.writes.filter(([key]) => key === 'ytb-viewer-playback').length, 0, 'a one-off is not saved')
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Second</, 'does not advance')
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-after"[^>]* checked/, 'the one-off box clears itself')
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Third</, 'the next end advances again')
-
-  // Unticking before the end cancels the stop.
-  clickDataAction(booted, { action: 'playback-step', step: '-1' })
-  setStopAfter(booted, true)
-  setStopAfter(booted, false)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Third</)
-
-  // Beside a running timer the box only softens the deadline: nothing waits for the end until the timer runs out.
-  clickDataAction(booted, { action: 'playback-step', step: '-1' })
-  setStopAfter(booted, true)
-  setStopToggle(booted, true)
-  assert.match(controls.innerHTML, /id="playback-stop-status">还剩 30:00</)
-  clock.advance(30 * 60_000)
-  booted.listeners.timeupdate({ target: media })
-  assert.equal(pauses, 0, 'the deadline does not cut the item')
-  assert.match(controls.innerHTML, /id="playback-stop-status">本项播完后停止</)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-toggle"[^>]* checked/, 'the timer box is done')
-  assert.match(controls.innerHTML, /id="playback-stop-after"[^>]* checked/, 'the box carries the stop-at-end intent')
-  // Unticking the box resumes the queue.
-  setStopAfter(booted, false)
-  assert.doesNotMatch(controls.innerHTML, /id="playback-stop-status"/)
-  booted.listeners.ended({ target: media })
-  assert.match(elements.get('content').innerHTML, /class="player-title">Third</)
-
-  // Leaving the player drops the one-off, and it is never restored from storage.
-  clickDataAction(booted, { action: 'playback-step', step: '-1' })
-  setStopAfter(booted, true)
-  clickDataAction(booted, { action: 'back' })
-  clickDataAction(booted, { action: 'play', videoId: 'v1' })
-  const html = elements.get('content').innerHTML
-  assert.doesNotMatch(html, /id="playback-stop-after"[^>]* checked/)
-  assert.doesNotMatch(html, /id="playback-stop-status"/)
-  assert.equal(booted.writes.filter(([key]) => key === 'ytb-viewer-playback').length, 0)
 })

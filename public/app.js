@@ -231,8 +231,7 @@
       queueMode: playbackPreferences.queueMode,
       // The minutes are a saved preference; the running timer is session-only so a reloaded page never inherits a stale deadline.
       stopMinutes: playbackPreferences.stopMinutes,
-      // "Stop after this item" is a one-off for the current item, never restored from storage.
-      stopAfterItem: false,
+      // The running timer is session-only so a reloaded page never inherits a stale deadline.
       stopAt: null,
     },
     search: {
@@ -3890,11 +3889,9 @@
     const position = index < 0
       ? ''
       : `<span class="playback-position" id="playback-position" aria-label="${escapeHtml(t('playback.positionLabel', { index: index + 1, total: queue.length }))}">${index + 1} / ${queue.length}</span>`
-    const stopStatus = playback.stopAt !== null
-      ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt) }))}</span>`
-      : stopPending()
-        ? `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopAtEndPending'))}</span>`
-        : ''
+    const stopStatus = playback.stopAt === null
+      ? ''
+      : `<span class="playback-status" id="playback-stop-status">${escapeHtml(t('playback.stopRemaining', { time: playbackCountdown(playback.stopAt) }))}</span>`
     // The timer box mirrors the running timer: ticking it arms the timer for the minutes shown, clearing it cancels.
     const stopActive = playback.stopAt !== null
     // One toolbar row on wide screens; the stylesheet stacks the groups when the row would not fit.
@@ -3932,10 +3929,6 @@
             >
             <span class="playback-unit">${escapeHtml(t('playback.stopUnit'))}</span>
           </div>
-          <label class="check-label playback-check">
-            <input type="checkbox" id="playback-stop-after" class="checkbox" data-playback-option="stopAfter" data-focus="playback-stop-after"${playback.stopAfterItem ? ' checked' : ''}>
-            <span>${escapeHtml(t('playback.stopAfterItem'))}</span>
-          </label>
           ${stopStatus}
         </div>
       </div>
@@ -3966,13 +3959,9 @@
       // The minutes stay as entered; only the running timer ends, which also clears the timer box.
       playback.stopAt = null
       rebuilt = true
-      if (playback.stopAfterItem) {
-        applyNotice('success', message('playback.stopAtEndNotice'))
-      } else {
-        const player = currentMedia()
-        if (player) player.pause()
-        applyNotice('success', message('playback.stoppedNotice'))
-      }
+      const player = currentMedia()
+      if (player) player.pause()
+      applyNotice('success', message('playback.stoppedNotice'))
     }
     if (!rebuilt) {
       updatePlaybackCountdown(now)
@@ -3984,12 +3973,6 @@
 
   function finishPlaybackItem(player) {
     const playback = state.playback
-    if (stopPending()) {
-      // The sleep timer ran out during this item or the box was ticked on its own: playback ends here instead of advancing.
-      playback.stopAfterItem = false
-      updatePlaybackControls()
-      return
-    }
     if (playback.queueMode === 'off') return
     if (playback.queueMode === 'repeat') {
       restartMedia(player)
@@ -4018,11 +4001,6 @@
     updatePlaybackControls()
   }
 
-  // Playback stops when this item ends: the box was ticked on its own, or the timer ran out with it ticked.
-  function stopPending() {
-    return state.playback.stopAfterItem && state.playback.stopAt === null
-  }
-
   function setStopEnabled(enabled) {
     const playback = state.playback
     if (enabled === (playback.stopAt !== null)) return
@@ -4045,15 +4023,8 @@
     updatePlaybackControls()
   }
 
-  function setStopAfterItem(enabled) {
-    const playback = state.playback
-    if (enabled === playback.stopAfterItem) return
-    playback.stopAfterItem = enabled
-    updatePlaybackControls()
-  }
-
   function resetPlaybackTimers() {
-    Object.assign(state.playback, { stopAt: null, stopAfterItem: false })
+    state.playback.stopAt = null
   }
 
   function handleMediaEnded(event) {
@@ -4515,10 +4486,6 @@
     }
     if (target.dataset.playbackOption === 'stop') {
       setStopMinutes(target.value)
-      return
-    }
-    if (target.dataset.playbackOption === 'stopAfter') {
-      setStopAfterItem(target.checked)
       return
     }
     if (target.id === 'download-auto-sync') {
