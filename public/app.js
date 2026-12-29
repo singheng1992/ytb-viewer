@@ -217,6 +217,7 @@
     pollFailed: false,
     summary: null,
     summaryRun: 0,
+    // 提问对话只保存在页面内存中，不写入 localStorage 或服务端，刷新后自然清空。
     questions: new Map(),
     dub: null,
     dubRun: 0,

@@ -1974,12 +1974,30 @@ test('video and audio question tabs stream answers from timestamped subtitles an
     answer: '根据字幕，答案是 **42**。',
   }])
 
+  // Switching away from the tab keeps the conversation in page memory.
+  booted.listeners.click({ target: elements.get('player-section-summary') })
+  booted.listeners.click({ target: elements.get('player-section-question') })
+  assert.match(panel.innerHTML, /这期讲了什么？/)
+  assert.match(panel.innerHTML, /根据字幕，答案是 <strong>42<\/strong>。/)
+
   clickDataAction(booted, { action: 'back' })
   clickDataAction(booted, { action: 'library-type', libraryType: 'video' })
   clickDataAction(booted, { action: 'play', videoId: 'v1' })
   mountPlayerAnalysis(booted)
   await settle()
   assert.match(elements.get('content').innerHTML, /视频提问/)
+
+  // A refreshed page starts without the previous conversation and never stores it in localStorage.
+  const refreshed = bootApp(null, { savedTabs, videos, playerSummary, questionEvents })
+  await settle()
+  clickDataAction(refreshed, { action: 'play', videoId: 'a1' })
+  const refreshedPanel = mountPlayerAnalysis(refreshed)
+  await settle()
+  refreshed.listeners.click({ target: refreshed.elements.get('player-section-question') })
+  assert.match(refreshedPanel.innerHTML, /根据时间戳字幕提问/)
+  assert.doesNotMatch(refreshedPanel.innerHTML, /这期讲了什么？/)
+  assert.equal(refreshed.writes.some(([key]) => /question|answer/i.test(key)), false)
+  assert.equal(refreshed.questionRequests.length, 0)
 })
 
 test('subtitle auto-scroll moves the subtitle container to reveal the active line', () => {
