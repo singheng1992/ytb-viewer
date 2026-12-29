@@ -160,6 +160,10 @@ const MIME_BY_EXTENSION = new Map([
   ['.txt', 'text/plain; charset=utf-8'],
 ])
 const IMAGE_EXTENSIONS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.gif'])
+// Subtitles + summaries for long videos can reach tens of MB, so they travel in
+// the request body rather than the x-media header (Node/proxies cap headers near 16 KB).
+const MAX_RECOGNITION_UPLOAD_BYTES = 64 * 1024 * 1024
+let atomicWriteSequence = 0
 
 class AppError extends Error {
   constructor(code, detail = null, status = 400) {
@@ -1234,6 +1238,44 @@ export function createApp(overrides = {}) {
     writeFileSync(temporary, JSON.stringify(saved, null, 2), 'utf8')
     renameSync(temporary, file)
     return saved
+  }
+
+  function writeFileAtomic(file, content) {
+    atomicWriteSequence += 1
+    const temporary = `${file}.${process.pid}.${atomicWriteSequence}.tmp`
+    try {
+      writeFileSync(temporary, content, 'utf8')
+      renameSync(temporary, file)
+    } finally {
+      rmSync(temporary, { force: true })
+    }
+  }
+
+  function parseImportedRecognition(id, value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new AppError('invalid_upload')
+    }
+    const subtitles = Array.isArray(value.subtitles)
+      ? value.subtitles.map(segment => ({
+          start: Number.isFinite(segment?.start) ? Math.max(0, segment.start) : null,
+          end: Number.isFinite(segment?.end) ? Math.max(0, segment.end) : null,
+          text: typeof segment?.text === 'string' ? segment.text : '',
+        })).filter(segment => segment.text.trim())
+      : []
+    return {
+      record: {
+        version: 1,
+        id,
+        subtitles,
+        summary: typeof value.summary === 'string' ? value.summary : '',
+        chapterSummary: typeof value.chapterSummary === 'string' ? value.chapterSummary : '',
+        mindmap: typeof value.mindmap === 'string' ? value.mindmap : '',
+        updatedAt: typeof value.updatedAt === 'string' ? value.updatedAt : new Date().toISOString(),
+        asrModel: typeof value.asrModel === 'string' ? value.asrModel : null,
+        chatModel: typeof value.chatModel === 'string' ? value.chatModel : null,
+      },
+      srt: typeof value.srt === 'string' && value.srt.length > 0 ? value.srt : '',
+    }
   }
 
   function publicVideo(record) {
@@ -2519,27 +2561,36 @@ export function createApp(overrides = {}) {
       ...publicVideo(record), ext: path.extname(file), size: statSync(file).size,
       coverExt: cover ? path.extname(cover) : '', coverSize: cover ? statSync(cover).size : 0,
     }
-    // Read the recognition result (subtitles, summary, chapter summary, mindmap) and include it in the metadata.
-    const recognitionFile = summaryPath(id)
-    if (existsSync(recognitionFile)) {
-      try {
-        const recognition = JSON.parse(readFileSync(recognitionFile, 'utf8'))
-        meta.recognition = {
-          subtitles: Array.isArray(recognition.subtitles) ? recognition.subtitles : [],
-          summary: typeof recognition.summary === 'string' ? recognition.summary : '',
-          chapterSummary: typeof recognition.chapterSummary === 'string' ? recognition.chapterSummary : '',
-          mindmap: typeof recognition.mindmap === 'string' ? recognition.mindmap : '',
-          updatedAt: typeof recognition.updatedAt === 'string' ? recognition.updatedAt : null,
-          asrModel: typeof recognition.asrModel === 'string' ? recognition.asrModel : null,
-          chatModel: typeof recognition.chatModel === 'string' ? recognition.chatModel : null,
-        }
-      } catch {
-        // If the recognition file is corrupt, skip it and continue with the media upload.
+    // Send subtitles, summary, chapter summary and mindmap as a trailing JSON segment
+    // after cover + media. Keeping them out of x-media avoids HTTP header size limits.
+    let recognitionBytes = 0
+    let recognitionPayload = null
+    if (existsSync(summaryPath(id))) {
+      const saved = readSavedSummary(id)
+      const recognition = {
+        subtitles: saved.subtitles,
+        summary: saved.summary,
+        chapterSummary: saved.chapterSummary,
+        mindmap: saved.mindmap,
+        updatedAt: saved.updatedAt,
+        asrModel: saved.asrModel,
+        chatModel: saved.chatModel,
       }
+      const srtFile = chineseSubtitlePath(id)
+      if (existsSync(srtFile)) {
+        const srt = readFileSync(srtFile, 'utf8')
+        if (srt) recognition.srt = srt
+      }
+      const serialized = Buffer.from(JSON.stringify(recognition), 'utf8')
+      if (serialized.length > MAX_RECOGNITION_UPLOAD_BYTES) throw new AppError('upload_size', null, 413)
+      recognitionPayload = serialized
+      recognitionBytes = serialized.length
+      meta.recognitionSize = recognitionBytes
     }
     async function* body() {
       if (cover) yield* createReadStream(cover)
       yield* createReadStream(file)
+      if (recognitionPayload) yield recognitionPayload
     }
     try {
       const response = await fetch(endpoint, {
@@ -2547,7 +2598,7 @@ export function createApp(overrides = {}) {
         signal: AbortSignal.timeout(3600000),
         headers: {
           authorization: `Bearer ${options.uploadToken}`,
-          'content-length': String(meta.size + meta.coverSize),
+          'content-length': String(meta.size + meta.coverSize + recognitionBytes),
           'x-media': Buffer.from(JSON.stringify(meta)).toString('base64url'),
         },
       })
@@ -2556,7 +2607,9 @@ export function createApp(overrides = {}) {
       if (!response.ok) throw new AppError('upload_failed')
       const result = await response.json()
       if (result.id !== id) throw new AppError('upload_failed')
-      return { existing: result.existing === true }
+      const recognitionUpdated = result.recognitionUpdated === true
+      if (recognitionBytes > 0 && !recognitionUpdated) throw new AppError('upload_failed')
+      return { existing: result.existing === true, recognitionUpdated }
     } catch (error) {
       if (error instanceof AppError) throw error
       throw new AppError('upload_failed', null, 502)
@@ -2570,21 +2623,23 @@ export function createApp(overrides = {}) {
     let meta
     try { meta = JSON.parse(Buffer.from(req.headers['x-media'], 'base64url').toString()) }
     catch { throw new AppError('invalid_upload') }
-    const source = parseVideo(meta?.url)
+    if (!meta || typeof meta !== 'object' || Array.isArray(meta)) throw new AppError('invalid_upload')
+    const source = parseVideo(meta.url)
     const { type, size, ext, coverSize, coverExt } = meta
+    const recognitionSize = meta.recognitionSize ?? 0
     const id = type === 'audio' ? `audio-${source.videoId}` : source.videoId
     const mime = MIME_BY_EXTENSION.get(ext)
     if (id !== meta.id || !cleanText(meta.title, 300) || !['video', 'audio'].includes(type)
       || !mime?.startsWith(`${type}/`) || !Number.isSafeInteger(size) || size < 1
       || !Number.isSafeInteger(coverSize) || coverSize < 0 || coverSize > 10 * 1024 * 1024
-      || (coverSize && !IMAGE_EXTENSIONS.has(coverExt)) || req.headers['transfer-encoding']
-      || Number(req.headers['content-length']) !== size + coverSize) throw new AppError('invalid_upload')
-    if (size > 20 * 1024 ** 3) throw new AppError('upload_size', null, 413)
-    if (findVideo(id)) {
-      req.resume()
-      return sendJson(res, 200, { id, existing: true })
+      || (coverSize && !IMAGE_EXTENSIONS.has(coverExt))
+      || !Number.isSafeInteger(recognitionSize) || recognitionSize < 0) throw new AppError('invalid_upload')
+    if (size > 20 * 1024 ** 3 || recognitionSize > MAX_RECOGNITION_UPLOAD_BYTES) throw new AppError('upload_size', null, 413)
+    if (req.headers['transfer-encoding'] || Number(req.headers['content-length']) !== size + coverSize + recognitionSize) {
+      throw new AppError('invalid_upload')
     }
-    if (receiving.has(id) || activeConversionControllers.has(id)
+    const existingRecord = findVideo(id)
+    if (receiving.has(id) || activeConversionControllers.has(id) || activeSummaryControllers.has(id)
       || [...jobs.values()].some(job => job.videoId === id && ['running', 'queued'].includes(job.status))) {
       throw new AppError('job_active', null, 409)
     }
@@ -2595,56 +2650,81 @@ export function createApp(overrides = {}) {
     const thumbnail = coverSize ? `thumbnails/${id}${coverExt}` : null
     const saved = []
     try {
-      // The optional bounded cover precedes the media stream.
-      const cover = Buffer.alloc(coverSize)
-      let offset = 0
-      async function* media() {
-        for await (const chunk of req) {
-          const n = Math.min(chunk.length, coverSize - offset)
-          if (n) offset += chunk.copy(cover, offset, 0, n)
-          if (n < chunk.length) yield chunk.subarray(n)
+      // Body layout: cover (coverSize) | media (size) | recognition JSON (recognitionSize).
+      // Consume cover, media and recognition sequentially from one shared cursor so
+      // leftover bytes in a chunk carry over to the next segment.
+      const stream = req[Symbol.asyncIterator]()
+      let pending = Buffer.alloc(0)
+      async function* sliceStream(count) {
+        let remaining = count
+        while (remaining > 0) {
+          if (pending.length === 0) {
+            const next = await stream.next()
+            if (next.done) throw new AppError('invalid_upload')
+            pending = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value)
+            continue
+          }
+          const n = Math.min(remaining, pending.length)
+          const part = pending.subarray(0, n)
+          pending = pending.subarray(n)
+          remaining -= n
+          yield part
         }
       }
+      async function readBuffer(count) {
+        const chunks = []
+        for await (const chunk of sliceStream(count)) chunks.push(Buffer.from(chunk))
+        return Buffer.concat(chunks, count)
+      }
+
+      const cover = await readBuffer(coverSize)
       const tempFile = path.join(tmp, 'media')
-      await pipeline(media(), createWriteStream(tempFile))
-      if (statSync(tempFile).size !== size) throw new AppError('invalid_upload')
-      const target = resolveInside(dirs.root, filename)
-      if (existsSync(target) || (thumbnail && existsSync(resolveInside(dirs.root, thumbnail)))) throw new AppError('file_exists', null, 409)
-      await storeTemporaryFile(tempFile, target)
-      saved.push(target)
-      if (thumbnail) {
-        const image = resolveInside(dirs.root, thumbnail)
-        writeFileSync(image, cover, { flag: 'wx' })
-        saved.push(image)
+      if (existingRecord) {
+        // Keep the receiver's media and cover untouched, but drain the media bytes so
+        // the trailing recognition segment is still read from the request stream.
+        for await (const chunk of sliceStream(size)) { void chunk }
+      } else {
+        await pipeline(sliceStream(size), createWriteStream(tempFile))
+        if (statSync(tempFile).size !== size) throw new AppError('invalid_upload')
       }
-      writeLibrary([...readLibrary(), {
-        id, type, url: source.url, mime, size, filename, thumbnail,
-        title: cleanText(meta.title, 300), channel: cleanText(meta.channel, 200) || null,
-        duration: Number.isFinite(meta.duration) ? meta.duration : null, createdAt: new Date().toISOString(),
-      }])
-      // Save the recognition result (subtitles, summary, chapter summary, mindmap) if present.
-      if (meta.recognition && typeof meta.recognition === 'object') {
-        const recognition = meta.recognition
-        const savedRecognition = {
-          version: 1,
-          id,
-          subtitles: Array.isArray(recognition.subtitles) ? recognition.subtitles : [],
-          summary: typeof recognition.summary === 'string' ? recognition.summary : '',
-          chapterSummary: typeof recognition.chapterSummary === 'string' ? recognition.chapterSummary : '',
-          mindmap: typeof recognition.mindmap === 'string' ? recognition.mindmap : '',
-          updatedAt: typeof recognition.updatedAt === 'string' ? recognition.updatedAt : new Date().toISOString(),
-          asrModel: typeof recognition.asrModel === 'string' ? recognition.asrModel : null,
-          chatModel: typeof recognition.chatModel === 'string' ? recognition.chatModel : null,
+      const recognitionRaw = recognitionSize > 0 ? await readBuffer(recognitionSize) : null
+      if (pending.length > 0 || !(await stream.next()).done) throw new AppError('invalid_upload')
+
+      // Validate recognition before touching media, library.json, or saved summaries.
+      let importedRecognition = null
+      if (recognitionRaw) {
+        let parsed
+        try { parsed = JSON.parse(recognitionRaw.toString('utf8')) } catch { throw new AppError('invalid_upload') }
+        importedRecognition = parseImportedRecognition(id, parsed)
+      }
+
+      if (!existingRecord) {
+        const target = resolveInside(dirs.root, filename)
+        if (existsSync(target) || (thumbnail && existsSync(resolveInside(dirs.root, thumbnail)))) throw new AppError('file_exists', null, 409)
+        await storeTemporaryFile(tempFile, target)
+        saved.push(target)
+        if (thumbnail) {
+          const image = resolveInside(dirs.root, thumbnail)
+          writeFileSync(image, cover, { flag: 'wx' })
+          saved.push(image)
         }
+      }
+      if (importedRecognition) {
         const recognitionFile = summaryPath(id)
-        const temporary = `${recognitionFile}.${process.pid}.tmp`
-        try {
-          writeFileSync(temporary, JSON.stringify(savedRecognition, null, 2), 'utf8')
-          renameSync(temporary, recognitionFile)
-          saved.push(recognitionFile)
-        } finally {
-          rmSync(temporary, { force: true })
+        writeFileAtomic(recognitionFile, `${JSON.stringify(importedRecognition.record, null, 2)}\n`)
+        if (!existingRecord) saved.push(recognitionFile)
+        if (importedRecognition.srt) {
+          const srtFile = chineseSubtitlePath(id)
+          writeFileAtomic(srtFile, importedRecognition.srt)
+          if (!existingRecord) saved.push(srtFile)
         }
+      }
+      if (!existingRecord) {
+        writeLibrary([...readLibrary(), {
+          id, type, url: source.url, mime, size, filename, thumbnail,
+          title: cleanText(meta.title, 300), channel: cleanText(meta.channel, 200) || null,
+          duration: Number.isFinite(meta.duration) ? meta.duration : null, createdAt: new Date().toISOString(),
+        }])
       }
     } catch (error) {
       for (const file of saved) rmSync(file, { force: true })
@@ -2653,7 +2733,9 @@ export function createApp(overrides = {}) {
       receiving.delete(id)
       rmSync(tmp, { recursive: true, force: true })
     }
-    sendJson(res, 201, { id, existing: false })
+    sendJson(res, existingRecord ? 200 : 201, {
+      id, existing: Boolean(existingRecord), recognitionUpdated: recognitionSize > 0,
+    })
   }
 
   async function importChannel(req, res) {

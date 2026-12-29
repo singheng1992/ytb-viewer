@@ -150,7 +150,7 @@ docker compose down                 # 停止服务，保留 ./data 目录
 
 两台机器部署同一版本，不需要切换模式。两端都可下载和播放。在两端的 Compose 环境中设置相同的 `UPLOAD_TOKEN`（可用 `openssl rand -hex 32` 生成一次，私下保存，不要提交）。仅发送端需要设置 `CLOUD_URL=https://video.example.com`，替换为接收端的 HTTPS 站点根地址。设置后重新创建容器。
 
-在发送端库存中勾选一项或多项，点击「同步云端」。保持页面打开，文件按顺序发送，包含封面和标题。已存在的同一媒体 ID 会跳过，不覆盖、不删除本地文件。刷新接收端库存即可播放。未设置令牌时接收接口关闭。
+在发送端库存中勾选一项或多项，点击「同步云端」。保持页面打开，文件按顺序发送，包含封面、标题，以及已识别保存的字幕、总结摘要、章节总结、思维导图（若有中文字幕 SRT 也一并带上）。若云端已有同一媒体 ID，媒体文件、封面和库存记录不覆盖、不重复添加，但会补传或更新发送端当前的识别结果；发送端尚未识别的项目不会清空云端已有的识别结果。识别结果随请求体尾部传输（单项目上限 64 MiB），不放进请求头，刷新接收端库存即可播放和查看字幕摘要。未设置令牌时接收接口关闭。
 
 「常看」页的频道收藏也会使用同一云端配置。**收藏和取消收藏都只改本地，不会主动同步云端**；点击「同步云端」才会把本地收藏补传到云端，已有频道会跳过，补传不会删除云端额外项目。因此取消收藏后云端可能仍保留该频道，需要时在云端处理。云端失败不影响本地收藏，可稍后重试。
 
@@ -367,7 +367,9 @@ npm test
 - `GET /api/channel-thumbnail?url=…`（代理 YouTube、B 站频道头像和视频封面，仅允许 `ytimg.com`、`hdslb.com`、`ggpht.com`、`googleusercontent.com` 的 HTTPS 图片）
 - `DELETE /api/channels/:key`（取消本机收藏，不请求云端）
 - `POST /api/channels/sync`（把本机收藏补传到云端，不删除云端额外项目）
+- `POST /api/upload`（`{ "id": "…" }`，把库存媒体、封面及已保存的识别结果同步到 `CLOUD_URL`，返回 `{ existing, recognitionUpdated }`）
 - `POST /api/channel-import`、`DELETE /api/channel-import`（云端接收端，使用独立 Bearer `UPLOAD_TOKEN`）
+- `POST /api/import`（云端媒体与识别结果接收端，使用独立 Bearer `UPLOAD_TOKEN`；`x-media` 头携带元数据与 `recognitionSize`，请求体依次为封面、媒体、识别结果 JSON）
 
 搜索接口忽略大小写，`q` 中用空格分隔的多个关键词需全部命中，最多 100 个字符、8 个关键词，一次最多返回 50 条；每条结果带有各字段的命中次数、高亮区间，以及字幕片段所属的时间点。关键词为空或超出限制时返回 `invalid_query`，`type` 不合法时返回 `invalid_type`。
 

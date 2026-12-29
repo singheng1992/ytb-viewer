@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
@@ -608,13 +608,264 @@ test('manual uploads transfer media and cover between libraries without replacin
       const { job } = await (await post('download', { url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type })).json()
       assert.equal((await waitForJob(src.url, job.id)).status, 'done')
       const id = job.videoId
-      assert.deepEqual(await (await post('upload', { id })).json(), { existing: false })
-      assert.deepEqual(await (await post('upload', { id })).json(), { existing: true })
+      assert.deepEqual(await (await post('upload', { id })).json(), { existing: false, recognitionUpdated: false })
+      assert.deepEqual(await (await post('upload', { id })).json(), { existing: true, recognitionUpdated: false })
       assert.deepEqual(Buffer.from(await (await get(`/${id}/stream`)).arrayBuffer()), type === 'video' ? FAKE_VIDEO : Buffer.from('FAKE-MP3'))
       assert.deepEqual(Buffer.from(await (await get(`/${id}/thumbnail`)).arrayBuffer()), FAKE_THUMBNAIL)
     }
     assert.equal((await (await get('')).json()).videos.length, 2)
     assert.equal((await (await fetch(`${src.url}/api/videos`)).json()).videos.length, 2)
+  } finally {
+    await src.close()
+    await dest.close()
+  }
+})
+
+test('manual cloud sync uploads large subtitles and summaries and backfills existing cloud media', async t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-sync-recognition-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const uploadToken = 'test-recognition-sync'
+  let round = 1
+  let segmentCount = 1200
+  const provider = createServer(async (req, res) => {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    if (req.url === '/v1/audio/transcriptions') {
+      const segments = Array.from({ length: segmentCount }, (_, i) => ({
+        start: i * 1.5,
+        end: i * 1.5 + 1.4,
+        text: `第${i}段识别字幕带云搜暗号${round}，用于验证字幕通过请求体完整上传。`,
+      }))
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ text: segments.map(segment => segment.text).join(''), segments }))
+      return
+    }
+    if (req.url === '/v1/chat/completions') {
+      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      const systemPrompt = payload.messages?.[0]?.content ?? ''
+      const content = systemPrompt.includes('思维导图')
+        ? `<div class="mind-map-root"><strong>第${round}轮导图</strong></div>`
+        : systemPrompt.includes('章节')
+          ? `## 第${round}轮章节\n章节要点${round}`
+          : `第${round}轮总结摘要 SUMMARY-MARK-${round}`
+      res.writeHead(200, { 'content-type': 'text/event-stream' })
+      res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`)
+      res.end('data: [DONE]\n\n')
+      return
+    }
+    res.writeHead(404).end()
+  })
+  await new Promise(resolve => provider.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => provider.close(resolve)))
+  const modelBaseUrl = `http://127.0.0.1:${provider.address().port}/v1`
+  const fakeFfmpeg = writeExecutable(base, 'fake-ffmpeg', `#!${process.execPath}
+const { writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args.includes('-version')) process.exit(0)
+writeFileSync(args[args.length - 1], 'FAKE-EXTRACTED-MP3')
+`)
+
+  const destDataDir = path.join(base, 'dest')
+  const srcDataDir = path.join(base, 'src')
+  const dest = await launch({ dataDir: destDataDir, uploadToken })
+  const src = await launch({
+    dataDir: srcDataDir, uploadToken, cloudUrl: dest.url,
+    ytDlpPath: writeExecutable(base, 'fake-yt-dlp', fakeYtDlpSource()),
+    ffmpegPath: fakeFfmpeg,
+    asrBaseUrl: modelBaseUrl, asrApiKey: 'asr-secret', asrModel: 'whisper-1',
+    chatBaseUrl: modelBaseUrl, chatApiKey: 'test-chat-key', chatModel: 'gpt-4o-mini',
+  })
+  const post = (root, route, body) => fetch(`${root}/api/${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const runRecognition = async id => {
+    const response = await fetch(`${src.url}/api/videos/${id}/summary`, { method: 'POST' })
+    assert.equal(response.status, 200)
+    const events = (await response.text()).trim().split('\n').map(line => JSON.parse(line))
+    assert.equal(events.at(-1).type, 'done', JSON.stringify(events.at(-1)))
+  }
+  const getSummary = async (root, id) => {
+    const response = await fetch(`${root}/api/videos/${id}/summary`)
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+
+  try {
+    const downloadedIds = {}
+    for (const type of ['video', 'audio']) {
+      const { job } = await (await post(src.url, 'download', { url: 'https://www.bilibili.com/video/BV18Ekxz5ENM', type })).json()
+      assert.equal((await waitForJob(src.url, job.id)).status, 'done')
+      downloadedIds[type] = job.videoId
+    }
+    const audioId = downloadedIds.audio
+    const videoId = downloadedIds.video
+
+    // 1. Media reaches the cloud before recognition exists; no summary is uploaded yet.
+    assert.deepEqual(await (await post(src.url, 'upload', { id: audioId })).json(), {
+      existing: false, recognitionUpdated: false,
+    })
+    assert.equal((await fetch(`${dest.url}/api/videos/${audioId}/summary`)).status, 404)
+    const cloudMediaFile = path.join(destDataDir, 'videos', `${audioId}.mp3`)
+    const cloudMediaIno = statSync(cloudMediaFile).ino
+    const cloudLibraryBefore = readFileSync(path.join(destDataDir, 'library.json'), 'utf8')
+
+    // 2. Recognition runs locally (>100 KB JSON, far beyond the ~16 KB HTTP header limit),
+    //    then manual cloud sync backfills recognition onto the already-existing cloud media.
+    await runRecognition(audioId)
+    assert.ok(statSync(path.join(srcDataDir, 'summaries', `${audioId}.json`)).size > 100 * 1024)
+    const srtContent = '1\n00:00:00,000 --> 00:00:01,400\n第0段中文字幕\n'
+    writeFileSync(path.join(srcDataDir, 'subtitles', `${audioId}.zh-CN.srt`), srtContent, 'utf8')
+
+    assert.deepEqual(await (await post(src.url, 'upload', { id: audioId })).json(), {
+      existing: true, recognitionUpdated: true,
+    })
+    const localAudioSummary = await getSummary(src.url, audioId)
+    assert.equal(localAudioSummary.subtitles.length, 1200)
+    assert.deepEqual(await getSummary(dest.url, audioId), localAudioSummary)
+
+    // Media bytes, cover, and library.json on the receiver were not rewritten or duplicated.
+    assert.equal(statSync(cloudMediaFile).ino, cloudMediaIno)
+    assert.equal(readFileSync(path.join(destDataDir, 'library.json'), 'utf8'), cloudLibraryBefore)
+    assert.equal(readFileSync(path.join(destDataDir, 'subtitles', `${audioId}.zh-CN.srt`), 'utf8'), srtContent)
+    const cloudList = (await (await fetch(`${dest.url}/api/videos`)).json()).videos
+    assert.equal(cloudList.length, 1)
+    assert.equal(cloudList[0].hasSummary, true)
+
+    // Search on the receiver matches the synced subtitles.
+    const search = await (await fetch(`${dest.url}/api/search?q=${encodeURIComponent('云搜暗号1')}`)).json()
+    assert.deepEqual(search.results.map(item => item.id), [audioId])
+
+    // 3. A brand-new video with recognition uploads media, cover, and recognition together.
+    await runRecognition(videoId)
+    assert.deepEqual(await (await post(src.url, 'upload', { id: videoId })).json(), {
+      existing: false, recognitionUpdated: true,
+    })
+    assert.deepEqual(await getSummary(dest.url, videoId), await getSummary(src.url, videoId))
+    assert.deepEqual(Buffer.from(await (await fetch(`${dest.url}/api/videos/${videoId}/stream`)).arrayBuffer()), FAKE_VIDEO)
+    assert.deepEqual(Buffer.from(await (await fetch(`${dest.url}/api/videos/${videoId}/thumbnail`)).arrayBuffer()), FAKE_THUMBNAIL)
+    assert.equal(JSON.parse(readFileSync(path.join(destDataDir, 'summaries', `${videoId}.json`), 'utf8')).version, 1)
+
+    // 4. Re-running recognition and syncing again replaces the cloud copy with fresh results.
+    round = 2
+    segmentCount = 3
+    await runRecognition(audioId)
+    assert.deepEqual(await (await post(src.url, 'upload', { id: audioId })).json(), {
+      existing: true, recognitionUpdated: true,
+    })
+    const refreshedCloudSummary = await getSummary(dest.url, audioId)
+    assert.deepEqual(refreshedCloudSummary, await getSummary(src.url, audioId))
+    assert.equal(refreshedCloudSummary.subtitles.length, 3)
+    assert.match(refreshedCloudSummary.summary, /第2轮总结摘要/)
+  } finally {
+    await src.close()
+    await dest.close()
+  }
+})
+
+test('cloud recognition sync never clears receiver data with empty results and rejects bad payloads atomically', async t => {
+  const base = mkdtempSync(path.join(os.tmpdir(), 'ytb-sync-recognition-guard-'))
+  t.after(() => rmSync(base, { recursive: true, force: true }))
+  const uploadToken = 'test-recognition-guard'
+  const destDataDir = path.join(base, 'dest')
+  const srcDataDir = path.join(base, 'src')
+  const dest = await launch({ dataDir: destDataDir, uploadToken })
+  const src = await launch({
+    dataDir: srcDataDir, uploadToken, cloudUrl: dest.url,
+    ytDlpPath: writeExecutable(base, 'fake-yt-dlp', fakeYtDlpSource()),
+  })
+  const post = (root, route, body) => fetch(`${root}/api/${route}`, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  })
+  const cloudSummaryFile = path.join(destDataDir, 'summaries', `${TEST_VIDEO_ID}.json`)
+  const readCloudSummary = async () => {
+    const response = await fetch(`${dest.url}/api/videos/${TEST_VIDEO_ID}/summary`)
+    assert.equal(response.status, 200)
+    return response.json()
+  }
+  const importRaw = (meta, body) => fetch(`${dest.url}/api/import`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${uploadToken}`,
+      'x-media': Buffer.from(JSON.stringify(meta)).toString('base64url'),
+      'content-length': String(body.length),
+    },
+    body,
+  })
+
+  try {
+    const { job } = await (await post(src.url, 'download', { url: `https://youtu.be/${TEST_VIDEO_ID}`, type: 'video' })).json()
+    assert.equal((await waitForJob(src.url, job.id)).status, 'done')
+    assert.deepEqual(await (await post(src.url, 'upload', { id: TEST_VIDEO_ID })).json(), {
+      existing: false, recognitionUpdated: false,
+    })
+
+    // Recognition exists only on the receiver. Syncing a sender without recognition must not wipe it.
+    writeFileSync(cloudSummaryFile, JSON.stringify({
+      version: 1, id: TEST_VIDEO_ID, subtitles: [{ start: 0, end: 2, text: '云端本地字幕' }],
+      summary: '仅云端存在的识别结果', chapterSummary: '', mindmap: '', updatedAt: '2026-12-29T00:00:00.000Z',
+    }), 'utf8')
+    assert.deepEqual(await (await post(src.url, 'upload', { id: TEST_VIDEO_ID })).json(), {
+      existing: true, recognitionUpdated: false,
+    })
+    assert.equal((await readCloudSummary()).summary, '仅云端存在的识别结果')
+
+    // A corrupt local recognition file fails visibly instead of silently uploading media without subtitles.
+    const srcSummaryFile = path.join(srcDataDir, 'summaries', `${TEST_VIDEO_ID}.json`)
+    writeFileSync(srcSummaryFile, '{not-json', 'utf8')
+    const corruptUpload = await post(src.url, 'upload', { id: TEST_VIDEO_ID })
+    assert.equal(corruptUpload.status, 500)
+    assert.equal((await corruptUpload.json()).error.code, 'summary_corrupt')
+    assert.equal((await readCloudSummary()).summary, '仅云端存在的识别结果')
+    rmSync(srcSummaryFile, { force: true })
+
+    const baseMeta = {
+      id: TEST_VIDEO_ID, type: 'video', title: 'Test video', url: `https://www.youtube.com/watch?v=${TEST_VIDEO_ID}`,
+      ext: '.mp4', size: FAKE_VIDEO.length, coverExt: '.webp', coverSize: FAKE_THUMBNAIL.length,
+    }
+    // Malformed recognition JSON for an existing cloud item is rejected before touching saved data.
+    const badSegment = Buffer.from('{"summary": broken', 'utf8')
+    const badExisting = await importRaw(
+      { ...baseMeta, recognitionSize: badSegment.length },
+      Buffer.concat([FAKE_THUMBNAIL, FAKE_VIDEO, badSegment]),
+    )
+    assert.equal(badExisting.status, 400)
+    assert.equal((await badExisting.json()).error.code, 'invalid_upload')
+    assert.equal((await readCloudSummary()).summary, '仅云端存在的识别结果')
+
+    // Malformed recognition JSON for a brand-new item must not leave media, library rows, or temp files behind.
+    const otherId = 'TestVideo02'
+    const badNew = await importRaw(
+      {
+        ...baseMeta, id: otherId, url: `https://youtu.be/${otherId}`, recognitionSize: badSegment.length,
+      },
+      Buffer.concat([FAKE_THUMBNAIL, FAKE_VIDEO, badSegment]),
+    )
+    assert.equal(badNew.status, 400)
+    assert.equal((await badNew.json()).error.code, 'invalid_upload')
+    assert.equal((await (await fetch(`${dest.url}/api/videos`)).json()).videos.length, 1)
+    assert.equal(existsSync(path.join(destDataDir, 'videos', `${otherId}.mp4`)), false)
+    assert.equal(existsSync(path.join(destDataDir, 'summaries', `${otherId}.json`)), false)
+    assert.deepEqual(readdirSync(path.join(destDataDir, 'tmp')), [])
+    assert.ok(readdirSync(path.join(destDataDir, 'summaries')).every(name => !name.endsWith('.tmp')))
+
+    // Invalid recognitionSize and spoofed inner id are rejected / normalized to the URL-derived id.
+    const negativeSize = await importRaw({ ...baseMeta, recognitionSize: -1 }, Buffer.concat([FAKE_THUMBNAIL, FAKE_VIDEO]))
+    assert.equal(negativeSize.status, 400)
+
+    const goodSegment = Buffer.from(JSON.stringify({
+      id: 'spoofed-id', summary: '更新后的摘要',
+      subtitles: [{ start: -4, end: 3, text: '有效字幕' }, { start: null, end: null, text: '   ' }],
+    }), 'utf8')
+    const goodImport = await importRaw(
+      { ...baseMeta, recognitionSize: goodSegment.length },
+      Buffer.concat([FAKE_THUMBNAIL, FAKE_VIDEO, goodSegment]),
+    )
+    assert.equal(goodImport.status, 200)
+    assert.deepEqual(await goodImport.json(), { id: TEST_VIDEO_ID, existing: true, recognitionUpdated: true })
+    const normalized = await readCloudSummary()
+    assert.equal(normalized.summary, '更新后的摘要')
+    assert.deepEqual(normalized.subtitles, [{ start: 0, end: 3, text: '有效字幕' }])
+    assert.equal(JSON.parse(readFileSync(cloudSummaryFile, 'utf8')).id, TEST_VIDEO_ID)
   } finally {
     await src.close()
     await dest.close()

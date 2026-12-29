@@ -165,6 +165,7 @@ function bootApp(savedLanguage = null, {
   summaryEvents = null,
   questionEvents = null,
   playerSummary = null,
+  uploadResults = null,
   settingsServer = {},
 } = {}) {
   const ids = [
@@ -229,6 +230,7 @@ function bootApp(savedLanguage = null, {
   const summaryRequests = []
   const dubRequests = []
   const questionRequests = []
+  const uploadRequests = []
   const respond = (body, status = 200) => Promise.resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -419,6 +421,11 @@ function bootApp(savedLanguage = null, {
       }
       if (url === '/api/jobs' && jobs !== null) return respond({ jobs })
       if (url === '/api/videos' && videos !== null) return respond({ videos })
+      if (url === '/api/upload' && method === 'POST' && uploadResults !== null) {
+        uploadRequests.push(body)
+        const next = uploadResults.shift() || { existing: true, recognitionUpdated: false }
+        return next.error ? apiError(next.error, next.status || 500) : respond(next)
+      }
       const dubMatch = /^\/api\/videos\/([^/]+)\/dub(\?refresh=1)?$/.exec(url)
       if (method === 'POST' && dubMatch && dubEvents !== null) {
         dubRequests.push({ id: decodeURIComponent(dubMatch[1]), refresh: dubMatch[2] === '?refresh=1' })
@@ -441,7 +448,7 @@ function bootApp(savedLanguage = null, {
   vm.runInNewContext(source, context)
   vm.runInNewContext(channelSource, context)
   vm.runInNewContext(appSource, context)
-  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests, summaryRequests, dubRequests, questionRequests }
+  return { context, elements, listeners, writes, removals, channelApi, settingsApi, downloadRequests, playerSummaryRequests, summaryRequests, dubRequests, questionRequests, uploadRequests }
 }
 
 // The summary and dubbing endpoints stream NDJSON progress events.
@@ -2319,4 +2326,47 @@ test('sleep timer runs only while its box is ticked, for any number of minutes',
   assert.match(elements.get('content').innerHTML, /id="playback-stop"[^>]*value="15"/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-toggle"[^>]* checked/)
   assert.doesNotMatch(elements.get('content').innerHTML, /id="playback-stop-status"/)
+})
+
+test('library cloud sync reports synced subtitles and summaries alongside uploaded and skipped items', async () => {
+  const videos = [
+    { id: 'v1', type: 'video', title: 'Video one', createdAt: '2026-01-03T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: true },
+    { id: 'v2', type: 'video', title: 'Video two', createdAt: '2026-01-02T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: true },
+    { id: 'v3', type: 'video', title: 'Video three', createdAt: '2026-01-01T00:00:00.000Z', size: 1024, hasThumbnail: false, hasSummary: false },
+  ]
+  const savedTabs = JSON.stringify({ tab: 'library', libraryType: 'video', searchType: 'all' })
+  const uploadResults = [
+    { existing: false, recognitionUpdated: true },
+    { existing: true, recognitionUpdated: true },
+    { existing: true, recognitionUpdated: false },
+  ]
+  const booted = bootApp(null, { savedTabs, videos, uploadResults })
+  await settle()
+  for (const id of ['v1', 'v2', 'v3']) {
+    const checkbox = new FakeInputElement()
+    checkbox.dataset = { select: 'video', videoId: id }
+    checkbox.checked = true
+    booted.listeners.change({ target: checkbox })
+  }
+  clickDataAction(booted, { action: 'upload-selected' })
+  await settle()
+  assert.deepEqual(booted.uploadRequests, [{ id: 'v1' }, { id: 'v2' }, { id: 'v3' }])
+  assert.match(booted.elements.get('notice-area').innerHTML, /已上传媒体 1 项，补传字幕与摘要 1 项，跳过已有 1 项。/)
+
+  clickLanguage(booted)
+  await settle()
+  assert.match(booted.elements.get('notice-area').innerHTML, /Uploaded 1 media items, backfilled 1 subtitle\/summary results, and skipped 1 existing items\./)
+
+  const plainBoot = bootApp(null, {
+    savedTabs, videos,
+    uploadResults: [{ existing: false, recognitionUpdated: false }],
+  })
+  await settle()
+  const checkbox = new FakeInputElement()
+  checkbox.dataset = { select: 'video', videoId: 'v1' }
+  checkbox.checked = true
+  plainBoot.listeners.change({ target: checkbox })
+  clickDataAction(plainBoot, { action: 'upload-selected' })
+  await settle()
+  assert.match(plainBoot.elements.get('notice-area').innerHTML, /已上传 1 项，跳过已有 0 项。/)
 })

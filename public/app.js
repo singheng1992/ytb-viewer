@@ -3933,6 +3933,7 @@
     const ids = selectedLibraryIds()
     let uploaded = 0
     let skipped = 0
+    let recognition = 0
     let failure = null
     clearNotice()
     for (const [i, id] of ids.entries()) {
@@ -3940,8 +3941,9 @@
       renderBackground()
       try {
         const result = await api('/upload', postJson({ id }))
-        if (result.existing) skipped++
-        else uploaded++
+        if (!result.existing) uploaded++
+        else if (result.recognitionUpdated) recognition++
+        else skipped++
         state.selected.delete(id)
       } catch (error) {
         failure = error
@@ -3949,12 +3951,14 @@
       }
     }
     state.uploadProgress = ''
-    const remaining = ids.length - uploaded - skipped
+    const remaining = ids.length - uploaded - skipped - recognition
     applyNotice(
       failure ? 'error' : 'success',
       remaining
-        ? message('notice.uploadRemaining', { uploaded, skipped, remaining, failure: errorMessage(failure) })
-        : message('notice.uploadSummary', { uploaded, skipped }),
+        ? message('notice.uploadRemaining', { uploaded, skipped: skipped + recognition, remaining, failure: errorMessage(failure) })
+        : recognition > 0
+          ? message('notice.uploadWithRecognition', { uploaded, recognition, skipped })
+          : message('notice.uploadSummary', { uploaded, skipped }),
     )
     renderBackground()
   }
